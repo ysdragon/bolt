@@ -36,6 +36,42 @@ gets its own port (`8801`–`8829`, see `_MODULE_PORTS` in `conftest.py`), so
 modules can run in parallel; servers are health-checked via `GET /health`
 before tests start.
 
+## Running from a bare clone
+
+The suite does not run from a fresh checkout without setup. The servers `load "bolt.ring"`, and the native library must be
+loadable by the Ring binary:
+
+1. Build the Rust library:
+
+   ```bash
+   cd src/rust_src
+   RING=/path/to/ring cargo build --release
+   ```
+
+   `RING` must point at a Ring source tree (build.rs needs its headers).
+
+2. Make `load "bolt.ring"` resolve. Either install the package into Ring's
+   load path (ringpm-style: a `bolt` folder in Ring's `load` directory
+   containing `package.ring`, `src/bolt.ring`, and a `loadlib` call for the
+   built library), or point `RING_LOAD` at a directory laid out the same
+   way.
+
+3. Put the Ring shared library and the built Bolt library on
+   `LD_LIBRARY_PATH`:
+
+   ```bash
+   export LD_LIBRARY_PATH=/path/to/ring/lib:$PWD/src/rust_src/target/release
+   ```
+
+   `cargo test` needs the same `LD_LIBRARY_PATH` (the unit tests link
+   against `libring`).
+
+4. Unset proxy variables (`http_proxy`, `https_proxy`, `HTTP_PROXY`,
+   `HTTPS_PROXY`) if your environment sets them: they break `httpx` URL
+   parsing against the local test servers.
+
+Then run `python -m pytest` from `tests/` as above.
+
 ## Writing a Test
 
 1. Add a fixture `servers/<name>.ring` that reads `BOLT_TEST_PORT`,

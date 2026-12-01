@@ -22,6 +22,12 @@
 //! Decoding backslash-prefixes sentinel strings so re-encoding round-trips
 //! them as literals; `bolt_json_is_true` only accepts the raw sentinel, so
 //! escaped strings never pass as booleans.
+//!
+//! The sentinel values are SECRETS. Any string equal to a
+//! sentinel placed in a Ring list encodes as a JSON boolean, so leaking a
+//! sentinel (logging it, echoing `jsonTrue()`/`jsonFalse()` in a response)
+//! lets whoever learns it forge booleans in encoded output. Treat them
+//! like keys: never print, log, or return them to clients.
 
 // ring_func! expands to code that calls the crate's free functions; glob keeps every helper in scope.
 #[allow(
@@ -38,11 +44,32 @@ const MAX_JSON_DEPTH: usize = 128;
 /// marker is RANDOM per process, so raw user input (query strings, JSON
 /// bodies) can never collide with it and be coerced into a boolean. The
 /// old fixed strings `__JSON_TRUE__`/`__JSON_FALSE__` are ordinary strings.
-pub static JSON_TRUE: std::sync::LazyLock<String> =
+/// Crate-private; the value is a secret (see the
+/// module doc) and must not be reachable through the public API.
+pub(crate) static JSON_TRUE: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| format!("__BOLT_TRUE_{}__", uuid::Uuid::new_v4()));
 /// Sentinel representing JSON `false` in Ring lists (random per process).
-pub static JSON_FALSE: std::sync::LazyLock<String> =
+pub(crate) static JSON_FALSE: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| format!("__BOLT_FALSE_{}__", uuid::Uuid::new_v4()));
+
+/// If `s` is exactly `k` backslashes followed by a boolean sentinel,
+/// return `(k, sentinel)`; otherwise `None`.
+///
+/// The escape must be symmetric. Encoding strips one
+/// backslash level (k>=1 means "literal string with k-1 backslashes"),
+/// decoding adds one level, so JSON strings that themselves start with
+/// backslash+sentinel round-trip unchanged.
+fn sentinel_suffix(s: &str) -> Option<(usize, &'static str)> {
+    let backslashes = s.bytes().take_while(|b| *b == b'\\').count();
+    let rest = &s[backslashes..];
+    if rest == JSON_TRUE.as_str() {
+        Some((backslashes, JSON_TRUE.as_str()))
+    } else if rest == JSON_FALSE.as_str() {
+        Some((backslashes, JSON_FALSE.as_str()))
+    } else {
+        None
+    }
+}
 
 /// bolt_json_encode(ring_list) → json_string
 /// Converts a Ring list to JSON string
@@ -124,9 +151,9 @@ ring_func!(bolt_json_false, |p| {
 
 /// bolt_json_is_true(value) → 1.0 if value is JSON true, else 0.0
 ///
-/// Only the raw sentinel string (`__JSON_TRUE__`) counts; the backslash-
-/// escaped literal (`\__JSON_TRUE__`, as produced by `bolt_json_decode` for
-/// a JSON string) never passes.
+/// Only the raw (random per-process) true sentinel counts; a
+/// backslash-escaped literal sentinel, as produced by `bolt_json_decode`
+/// for a JSON string, never passes.
 ring_func!(bolt_json_is_true, |p| {
     ring_check_paracount!(p, 1);
     if ring_api_isstring(p, 1) {
@@ -191,7 +218,8 @@ fn ring_list_to_json_inner(list: RingList, depth: usize) -> Result<Value, String
     let mut is_object = true;
     let mut items: Vec<(String, Value)> = Vec::new();
 
-    for i in 1..=size {
+    let mut i = 1;
+    while i <= size {
         let idx = i;
         if ring_list_islist(list, idx) {
             let inner = ring_list_getlist(list, idx);
@@ -205,20 +233,23 @@ fn ring_list_to_json_inner(list: RingList, depth: usize) -> Result<Value, String
 
                 let val = get_list_item_as_json(inner, 2, depth + 1)?;
                 items.push((clean_key, val));
+                i += 1;
             } else {
                 is_object = false;
                 break;
             }
         } else if ring_list_isstring(list, idx) {
-            // Check if it looks like a key (starts with :)
+            // Flat `:key, value, :key, value` object form.
             let s = ring_list_getstring_str(list, idx);
             if s.starts_with(':') && i < size {
                 let key = s.strip_prefix(':').unwrap_or(&s).to_string();
                 let val = get_list_item_as_json(list, i + 1, depth + 1)?;
                 items.push((key, val));
+                i += 2;
+            } else {
+                is_object = false;
+                break;
             }
-            is_object = false;
-            break;
         } else {
             is_object = false;
             break;
@@ -241,18 +272,17 @@ fn ring_list_to_json_inner(list: RingList, depth: usize) -> Result<Value, String
 fn get_list_item_as_json(list: RingList, index: u32, depth: usize) -> Result<Value, String> {
     if ring_list_isstring(list, index) {
         let s = ring_list_getstring_str(list, index);
-        // A leading backslash followed by a sentinel means "literal string"
-        // (backslash-prefix escaping, see module doc).
-        if let Some(rest) = s.strip_prefix('\\')
-            && (rest == JSON_TRUE.as_str() || rest == JSON_FALSE.as_str())
-        {
-            return Ok(Value::String(rest.to_string()));
-        }
-        if s == JSON_TRUE.as_str() {
-            return Ok(Value::Bool(true));
-        }
-        if s == JSON_FALSE.as_str() {
-            return Ok(Value::Bool(false));
+        // Backslash-prefix escaping (see module doc): k backslashes +
+        // sentinel encodes as a literal string with k-1 backslashes;
+        // k=0 is the boolean itself.
+        if let Some((backslashes, sentinel)) = sentinel_suffix(&s) {
+            if backslashes == 0 {
+                return Ok(Value::Bool(sentinel == JSON_TRUE.as_str()));
+            }
+            return Ok(Value::String(format!(
+                "{}{sentinel}",
+                "\\".repeat(backslashes - 1)
+            )));
         }
         Ok(Value::String(s))
     } else if ring_list_isnumber(list, index) {
@@ -326,12 +356,23 @@ fn add_json_value_to_list(list: RingList, value: &Value, depth: usize) -> Result
             );
         }
         Value::Number(n) => {
-            ring_list_adddouble(list, n.as_f64().unwrap_or(0.0));
+            // A number with no f64 form is an
+            // error, not a silent 0.0.
+            let value = n
+                .as_f64()
+                .ok_or_else(|| format!("JSON number {n} has no f64 representation"))?;
+            ring_list_adddouble(list, value);
         }
         Value::String(s) => {
-            // Backslash-prefix sentinels so they survive a re-encode as literals.
-            if s == JSON_TRUE.as_str() || s == JSON_FALSE.as_str() {
-                ring_list_addstring_str(list, &format!("\\{s}"));
+            // Backslash-prefix sentinels so they survive a re-encode as
+            // literals. Add one level for strings that
+            // already start with backslash+sentinel, so they round-trip
+            // unchanged instead of losing a backslash per cycle.
+            if let Some((backslashes, sentinel)) = sentinel_suffix(s) {
+                ring_list_addstring_str(
+                    list,
+                    &format!("{}{sentinel}", "\\".repeat(backslashes + 1)),
+                );
             } else {
                 ring_list_addstring_str(list, s);
             }
@@ -430,6 +471,25 @@ mod tests {
     }
 
     #[test]
+    fn test_round_trip_backslash_sentinel_strings() {
+        // JSON strings equal to a sentinel, or to
+        // backslash+sentinel, must round-trip as literal strings (the
+        // old decode lost one backslash per cycle).
+        for literal in [
+            JSON_TRUE.as_str().to_string(),
+            format!("\\{}", JSON_TRUE.as_str()),
+            format!("\\\\{}", JSON_FALSE.as_str()),
+        ] {
+            let original = serde_json::to_string(&serde_json::json!([literal])).unwrap();
+            let list = decode(&original);
+            let restored = encode(list);
+            let a: Value = serde_json::from_str(&original).unwrap();
+            let b: Value = serde_json::from_str(&restored).unwrap();
+            assert_eq!(a, b, "round-trip changed {literal:?}");
+        }
+    }
+
+    #[test]
     fn test_encode_number_not_boolean() {
         let list = ring_list_new(0);
         let pair = ring_list_newlist(list);
@@ -476,10 +536,17 @@ mod tests {
 
     #[test]
     fn test_double_backslash_round_trip() {
-        // `\\<marker>` (two backslashes) is a plain string: both
-        // backslashes are preserved through encode and JSON-escaped.
+        // Escaping is level-counted and symmetric.
+        // `\\<marker>` (two backslashes) in a Ring list encodes as the
+        // literal string `\<marker>` (one level stripped); three
+        // backslashes encode as `\\<marker>`. Decoding adds one level
+        // back, so both directions round-trip.
         let list = ring_list_new(0);
         ring_list_addstring_str(list, &format!("\\\\{}", JSON_TRUE.as_str()));
+        assert_eq!(encode(list), format!(r#"["\\{}"]"#, JSON_TRUE.as_str()));
+
+        let list = ring_list_new(0);
+        ring_list_addstring_str(list, &format!("\\\\\\{}", JSON_TRUE.as_str()));
         assert_eq!(encode(list), format!(r#"["\\\\{}"]"#, JSON_TRUE.as_str()));
     }
 

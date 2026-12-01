@@ -2,7 +2,9 @@
 name = "ring-bolt"
 version = "1.0.0"
 edition = "2024"
-rust-version = "1.85"
+# Actix-web 4.20 requires 1.89; the old 1.85 claim
+# was unbuildable against the locked dependency set.
+rust-version = "1.89"
 authors = ["Youssef Saeed"]
 description = "Bolt - A blazing-fast HTTP framework for Ring programming language"
 license = "MIT"
@@ -19,6 +21,13 @@ cc = "1"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+# Panic=unwind is REQUIRED. Handler dispatch wraps
+# ring_vm_callfunction in catch_unwind (server/mod.rs), which only
+# works with unwinding panics. Known boundary: a panic raised inside a
+# ring_func callback itself unwinds through Ring's C frames before
+# reaching that catch_unwind; ring-lang-rs does not wrap callbacks, so
+# ring_func bodies must stay panic-free (they return errors instead).
+# Do not switch this to "abort".
 panic = "unwind"
 strip = true
 overflow-checks = false
@@ -36,7 +45,7 @@ base64 = "0.22"
 bytes = "1"
 bcrypt = "0.19"
 chrono = "0.4"
-cookie = { version = "0.18", features = ["signed", "key-expansion"] }
+cookie = { version = "0.18", features = ["signed", "key-expansion", "percent-encode"] }
 dashmap = "6.2"
 dotenvy = "0.15"
 futures-util = "0.3"

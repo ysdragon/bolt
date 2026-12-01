@@ -32,7 +32,7 @@ new Bolt() {
     
     $bolt.rateLimit(1000, 60)  # 1000 req/min
     
-    enableCsrf("my-csrf-secret")
+    enableCsrf("my-csrf-secret-0123456789abcdefgh")
     setCookieSecret("my-cookie-secret-key-32chars!")
     
     # Features

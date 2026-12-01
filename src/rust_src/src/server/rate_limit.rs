@@ -26,7 +26,7 @@ use ring_lang_rs::{
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{HttpServer, resolve_client_ip};
+use super::HttpServer;
 use crate::HTTP_SERVER_TYPE;
 
 /// Per-IP limiter state packed into one atomic:
@@ -98,12 +98,14 @@ fn validate_rate_limit_args(max: f64, win: f64) -> Result<(), &'static str> {
     if !max.is_finite()
         || max < 0.0
         || max > f64::from(u32::MAX)
+        || max.fract() != 0.0
         || !win.is_finite()
         || win <= 0.0
         || win > f64::from(u32::MAX)
+        || win.fract() != 0.0
     {
         return Err(
-            "rate limit: max_requests must be 0..=4294967295 and window_seconds must be positive and at most 4294967295",
+            "rate limit: max_requests must be an integer 0..=4294967295 and window_seconds must be a positive integer at most 4294967295",
         );
     }
     Ok(())
@@ -202,8 +204,7 @@ ring_func!(bolt_check_rate_limit, |p| {
                 let server = &*(ptr as *const HttpServer);
                 let guard = server.current_request.lock();
                 if let Some(ref ctx) = *guard {
-                    let proxy_whitelist = &server.config.proxy_whitelist;
-                    resolve_client_ip(&ctx.peer_addr, &ctx.headers, proxy_whitelist)
+                    ctx.client_ip.clone()
                 } else {
                     String::new()
                 }
@@ -216,7 +217,7 @@ ring_func!(bolt_check_rate_limit, |p| {
     let ip_key = if client_ip.is_empty() {
         "unknown".to_string()
     } else {
-        client_ip
+        super::rate_limit_key(&client_ip).into_owned()
     };
 
     // Hard cap on map growth: past the cap, requests are DENIED
@@ -279,14 +280,23 @@ ring_func!(bolt_route_rate_limit, |p| {
     let window_seconds = window_sec_f as u64;
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
-    unsafe {
+    let found = unsafe {
         let server = &mut *ptr.cast::<HttpServer>();
+        let mut found = false;
+        // A named handler may be reused by several routes; every route must
+        // get the limit, otherwise the later ones are silently unthrottled.
         for route in &mut server.routes {
             if route.handler_name == handler_name {
                 route.rate_limit = Some((max_requests, window_seconds));
-                break;
+                found = true;
             }
         }
+        found
+    };
+
+    if !found {
+        ring_error!(p, "routeRateLimit: no route with that handler name");
+        return;
     }
 
     ring_ret_number!(p, 1.0);

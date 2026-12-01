@@ -15,8 +15,8 @@
     reason = "TTL from Ring f64 is validated before use"
 )]
 use ring_lang_rs::{
-    ring_api_getcpointer, ring_api_isnumber, ring_api_paracount, ring_check_cpointer,
-    ring_check_paracount, ring_check_paracount_range, ring_check_string, ring_func,
+    ring_api_getcpointer, ring_api_paracount, ring_check_cpointer, ring_check_number,
+    ring_check_paracount, ring_check_paracount_range, ring_check_string, ring_error, ring_func,
     ring_get_number, ring_get_string, ring_ret_number, ring_ret_string,
 };
 
@@ -32,14 +32,30 @@ ring_func!(bolt_cache_set, |p| {
     ring_check_string!(p, 3);
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    // Failures must be visible, not silent undefined
+    // return values.
     if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
         return;
     }
 
     let key = ring_get_string!(p, 2);
     let value = ring_get_string!(p, 3);
-    let ttl_seconds = if ring_api_paracount(p) >= 4 && ring_api_isnumber(p, 4) {
-        ring_get_number!(p, 4) as u64
+    // A non-number 4th argument used to be silently
+    // treated as TTL 0; type-check it like every other numeric param.
+    if ring_api_paracount(p) >= 4 {
+        ring_check_number!(p, 4);
+    }
+    let ttl_seconds = if ring_api_paracount(p) >= 4 {
+        let ttl = ring_get_number!(p, 4);
+        if !super::valid_config_count(ttl) {
+            ring_error!(
+                p,
+                "cacheSet: ttl must be a finite number between 0 and 4294967295"
+            );
+            return;
+        }
+        ttl as u64
     } else {
         0
     };
@@ -62,7 +78,10 @@ ring_func!(bolt_cache_get, |p| {
     ring_check_string!(p, 2);
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    // Failures must be visible, not silent undefined
+    // return values.
     if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
         return;
     }
 
@@ -87,7 +106,10 @@ ring_func!(bolt_cache_delete, |p| {
     ring_check_string!(p, 2);
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    // Failures must be visible, not silent undefined
+    // return values.
     if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
         return;
     }
 
@@ -108,7 +130,10 @@ ring_func!(bolt_cache_clear, |p| {
     ring_check_cpointer!(p, 1);
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    // Failures must be visible, not silent undefined
+    // return values.
     if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
         return;
     }
 

@@ -12,7 +12,7 @@ Manual verification:
 new Bolt() {
     port = 3000
     
-    enableCsrf("csrf-secret-key")
+    enableCsrf("csrf-secret-key-0123456789abcdefgh")
     
     # Form with CSRF token
     @get("/form", func {
@@ -46,7 +46,7 @@ Automatic verification (all POST/PUT/DELETE/PATCH requests checked automatically
 new Bolt() {
     port = 3000
     
-    enableCsrf("csrf-secret-key")
+    enableCsrf("csrf-secret-key-0123456789abcdefgh")
     csrfAutoVerify()
     
     @get("/csrf-token", func {

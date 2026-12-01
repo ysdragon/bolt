@@ -50,22 +50,24 @@ pub(crate) fn bolt_escape_html_str(input: &str) -> String {
     html_escape::encode_safe(input).to_string()
 }
 
-/// Which JavaScript string-literal quoting context to escape for.
-#[derive(Clone, Copy, Debug)]
-enum JsQuote {
-    Single,
-    Double,
-}
-
-fn escape_js_common(input: &str, quote: JsQuote) -> String {
+/// Escape for embedding in a JavaScript string literal (single- or
+/// double-quoted) inside a `<script>` element.
+///
+/// Both quote variants use
+/// `encode_script_quoted_text`, which escapes BOTH quote characters.
+/// The previous single/double-specific encoders each escaped only
+/// their own quote, so using the wrong variant for the embedding
+/// context (or refactoring the JS quotes later) allowed breakout.
+///
+/// Limitation: this is NOT safe for backtick template literals
+/// (backticks and `${...}` are not escaped) or for JS code contexts
+/// outside string literals.
+fn escape_js_common(input: &str) -> String {
     // 1) double backslashes FIRST (html-escape's script encoders don't),
     // 2) let the encoder handle quotes / </script / <!--,
     // 3) escape line terminators LAST (their backslashes must not re-double).
     let doubled = input.replace('\\', "\\\\");
-    let encoded = match quote {
-        JsQuote::Double => html_escape::encode_script_double_quoted_text(&doubled),
-        JsQuote::Single => html_escape::encode_script_single_quoted_text(&doubled),
-    };
+    let encoded = html_escape::encode_script_quoted_text(&doubled);
     encoded
         .replace('\n', "\\n")
         .replace('\r', "\\r")
@@ -74,11 +76,11 @@ fn escape_js_common(input: &str, quote: JsQuote) -> String {
 }
 
 pub(crate) fn bolt_escape_js_str(input: &str) -> String {
-    escape_js_common(input, JsQuote::Single)
+    escape_js_common(input)
 }
 
 pub(crate) fn bolt_escape_js_dq_str(input: &str) -> String {
-    escape_js_common(input, JsQuote::Double)
+    escape_js_common(input)
 }
 
 /// bolt_escape_html(input) → string (escapes for HTML body context)
@@ -99,7 +101,7 @@ ring_func!(bolt_escape_attr, |p| {
     ring_ret_string!(p, &escaped);
 });
 
-/// bolt_escape_js(input) → string (safe for embedding in single-quoted JavaScript string literals)
+/// bolt_escape_js(input) → string (safe for single- or double-quoted JavaScript string literals; NOT for backtick template literals)
 ring_func!(bolt_escape_js, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
@@ -108,7 +110,7 @@ ring_func!(bolt_escape_js, |p| {
     ring_ret_string!(p, &escaped);
 });
 
-/// bolt_escape_js_dq(input) → string (safe for embedding in double-quoted JavaScript string literals)
+/// bolt_escape_js_dq(input) → string (safe for single- or double-quoted JavaScript string literals; NOT for backtick template literals)
 ring_func!(bolt_escape_js_dq, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
@@ -197,6 +199,33 @@ mod tests {
         let escapers: [fn(&str) -> String; 2] = [bolt_escape_js_str, bolt_escape_js_dq_str];
         for f in escapers {
             assert!(!f("</script><script>alert(1)</script>").contains("</script>"));
+        }
+    }
+
+    #[test]
+    fn test_escape_js_both_quotes_escaped_in_both_variants() {
+        // The single-quote variant must also escape
+        // double quotes and vice versa, so either output is safe in
+        // either JS string context.
+        let escapers: [fn(&str) -> String; 2] = [bolt_escape_js_str, bolt_escape_js_dq_str];
+        for f in escapers {
+            let out = f(r#"a'b"c"#);
+            assert!(out.contains(r"\'"), "single quote unescaped: {out:?}");
+            assert!(out.contains(r#"\""#), "double quote unescaped: {out:?}");
+            assert!(!out.contains("a'b"), "raw single quote survived: {out:?}");
+            assert!(!out.contains("b\"c"), "raw double quote survived: {out:?}");
+        }
+    }
+
+    #[test]
+    fn test_escape_js_mixed_case_script_breakout() {
+        let escapers: [fn(&str) -> String; 2] = [bolt_escape_js_str, bolt_escape_js_dq_str];
+        for f in escapers {
+            let out = f("</ScRiPt><script>alert(1)</script>");
+            assert!(
+                !out.to_ascii_lowercase().contains("</script>"),
+                "mixed-case breakout survived: {out:?}"
+            );
         }
     }
 }

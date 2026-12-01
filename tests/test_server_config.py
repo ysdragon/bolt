@@ -83,6 +83,8 @@ POST_START_SETTERS = [
     "cache-capacity",
     "cache-ttl",
     "request-id-uuid",
+    "multipart-fields",
+    "multipart-size",
 ]
 
 

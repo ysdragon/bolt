@@ -21,6 +21,7 @@ def test_free_after_stop_releases_server(tmp_path):
         '}\n'
         '# bolt_listen has returned here (SIGTERM stopped the server)\n'
         'b.free()\n'
+        'b.free()\n'  # idempotent: handle is nulled after the first free
         '? "FREED-OK"\n'
     )
     bolt_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

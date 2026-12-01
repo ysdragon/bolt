@@ -665,7 +665,10 @@ class Bolt {
         return bolt_req_cookie(pHandle, cName)
     }
 
-    /// @brief Sets a cookie with default path ("/").
+    /// @brief Sets a cookie with secure defaults: Path=/; HttpOnly; SameSite=Lax.
+    /// @details HttpOnly means JavaScript cannot read the cookie. Use
+    ///          setCookieEx() with custom options when a JS-readable
+    ///          cookie is required.
     /// @param cName Cookie name.
     /// @param cValue Cookie value.
     func setCookie(cName, cValue) {
@@ -957,12 +960,20 @@ class Bolt {
     }
 
     /// @brief Creates a JSON true boolean value.
+    /// @details The returned sentinel string is a per-process SECRET:
+    ///          any string equal to it encodes as JSON `true`. Never
+    ///          log it or send it to clients, or they can forge
+    ///          booleans in encoded output.
     /// @return JSON true sentinel (encodes as `true` in JSON).
     func jsonTrue() {
         return bolt_json_true()
     }
 
     /// @brief Creates a JSON false boolean value.
+    /// @details The returned sentinel string is a per-process SECRET:
+    ///          any string equal to it encodes as JSON `false`. Never
+    ///          log it or send it to clients, or they can forge
+    ///          booleans in encoded output.
     /// @return JSON false sentinel (encodes as `false` in JSON).
     func jsonFalse() {
         return bolt_json_false()
@@ -1071,37 +1082,37 @@ class Bolt {
     }
 
     /// @brief Sets the maximum number of multipart form fields.
-    /// @param nMaxFields Maximum number of fields (default: 1000).
+    /// @param nMaxFields Maximum number of fields (default: 1000). 0–4294967295; out-of-range raises.
     func setMultipartFieldCountLimit(nMaxFields) {
         bolt_set_multipart_field_count_limit(pHandle, nMaxFields)
     }
 
     /// @brief Sets the maximum size per multipart form field.
-    /// @param nBytes Maximum field size in bytes (default: 10MB).
+    /// @param nBytes Maximum field size in bytes (default: 10MB). 0–4294967295; out-of-range raises.
     func setMultipartFieldSizeLimit(nBytes) {
         bolt_set_multipart_field_size_limit(pHandle, nBytes)
     }
 
     /// @brief Sets the maximum number of session entries.
-    /// @param nMaxEntries Maximum session count.
+    /// @param nMaxEntries Maximum session count. 0–4294967295; out-of-range raises.
     func setSessionCapacity(nMaxEntries) {
         bolt_set_session_capacity(pHandle, nMaxEntries)
     }
 
     /// @brief Sets the session time-to-live.
-    /// @param nSeconds Session TTL in seconds.
+    /// @param nSeconds Session TTL in seconds. 0–4294967295; out-of-range raises.
     func setSessionTTL(nSeconds) {
         bolt_set_session_ttl(pHandle, nSeconds)
     }
 
     /// @brief Sets the maximum number of cache entries.
-    /// @param nCapacity Maximum cache count.
+    /// @param nCapacity Maximum cache count. 0–4294967295; out-of-range raises.
     func setCacheCapacity(nCapacity) {
         bolt_set_cache_capacity(pHandle, nCapacity)
     }
 
     /// @brief Sets the cache time-to-live.
-    /// @param nSeconds Cache TTL in seconds.
+    /// @param nSeconds Cache TTL in seconds. 0–4294967295; out-of-range raises.
     func setCacheTTL(nSeconds) {
         bolt_set_cache_ttl(pHandle, nSeconds)
     }
@@ -1125,13 +1136,13 @@ class Bolt {
     }
 
     /// @brief Sets the maximum number of concurrent WebSocket connections.
-    /// @param nMax Maximum total connections (default: 1000).
+    /// @param nMax Maximum total connections (default: 1000). 0–4294967295; out-of-range raises.
     func setWsMaxConnections(nMax) {
         bolt_ws_max_connections(pHandle, nMax)
     }
 
-    /// @brief Sets the maximum WebSocket connections per client IP.
-    /// @param nMax Maximum connections per IP (default: 10).
+    /// @brief Sets the maximum WebSocket connections per IP (IPv6 clients are aggregated by /64).
+    /// @param nMax Maximum connections per IP (default: 10). 0–4294967295; out-of-range raises.
     func setWsMaxPerIp(nMax) {
         bolt_ws_max_per_ip(pHandle, nMax)
     }
@@ -1153,7 +1164,7 @@ class Bolt {
     // ========================================
 
     /// @brief Enables CSRF protection with a secret key. Must be called before defining routes.
-    /// @param cSecret HMAC secret key used to sign CSRF tokens.
+    /// @param cSecret HMAC secret key used to sign CSRF tokens (at least 32 bytes).
     func enableCsrf(cSecret) {
         bolt_enable_csrf(pHandle, cSecret)
     }
@@ -1313,6 +1324,9 @@ class Bolt {
     // ========================================
 
     /// @brief Enables the auto-generated OpenAPI spec and /docs endpoint.
+    /// @details The /docs endpoints honor the IP whitelist/blacklist.
+    ///          When both lists are empty (the default), every client
+    ///          is allowed; configure the lists to restrict access.
     func enableDocs() {
         for aRoute in aRoutes {
             if (aRoute[:path] = "/docs") {
@@ -1337,6 +1351,9 @@ class Bolt {
     }
 
     /// @brief Sets a custom OpenAPI spec JSON.
+    /// @details The spec must be valid JSON (invalid input raises) and
+    ///          at most 1 MiB. `servers`, `externalDocs` and external
+    ///          `$ref` URLs are stripped before serving.
     /// @param cSpecJson OpenAPI spec as JSON string.
     func setOpenApiSpec(cSpecJson) {
         bolt_openapi_spec(pHandle, cSpecJson)
@@ -1636,12 +1653,16 @@ class Bolt {
         bolt_stop(pHandle)
     }
 
-    /// @brief Releases the server object.
+    /// @brief Releases the server object. Safe to call more than
+    /// once: the handle is nulled after the first release.
     /// Call only AFTER bolt_listen returns (server stopped); the handle is
-    /// unusable afterwards. Call exactly once. Typical apps create one
-    /// server per process, so skipping this leaks a bounded amount only.
+    /// unusable afterwards. Typical apps create one server per process, so
+    /// skipping this leaks a bounded amount only.
     func free() {
-        bolt_free(pHandle)
+        if (!isNull(pHandle))
+            bolt_free(pHandle)
+            pHandle = NULL
+        ok
     }
 
 }

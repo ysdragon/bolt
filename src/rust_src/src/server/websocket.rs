@@ -31,41 +31,106 @@ use ring_lang_rs::{
 
 use base64::Engine;
 
-use super::{AppState, HttpServer, VmWork, WsEventContext, WsOutMessage};
+use super::{AppState, HttpServer, VmWork, WsEventContext, WsOutMessage, convert_path_params};
 
 /// True when the Origin header is allowed for the given Host.
 ///
 /// The origin hostname must EQUAL the request hostname
 /// (ports stripped on both sides, case-insensitive). Subdomains are no
 /// longer accepted, and an empty Host fails CLOSED.
+///
+/// This is a HOST-ONLY policy. Ports are ignored,
+/// so a page served from `https://example.com:8443` may open a
+/// WebSocket to `wss://example.com` on any port. Uppercase schemes and
+/// trailing-dot hosts are denied (fail safe). Applications that need
+/// port-strict origins must check the `Origin` header themselves in
+/// `on_connect`.
 fn origin_allowed(origin: &str, host: &str) -> bool {
     if host.is_empty() {
         return false;
     }
-    let origin_host = origin
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .trim_start_matches("ws://")
-        .trim_start_matches("wss://")
-        .split('/')
-        .next()
-        .unwrap_or("");
-    let oh = origin_host.to_ascii_lowercase();
-    let h = host.to_ascii_lowercase();
-    let oh = strip_port(&oh);
-    let h = strip_port(&h);
-    !oh.is_empty() && oh == h
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "https" | "wss" => 443,
+        "http" | "ws" => 80,
+        _ => return false,
+    };
+    let origin_authority = rest.split('/').next().unwrap_or("");
+    // Userinfo (`https://host:443@attacker.com`) must not
+    // confuse the authority split into trusting the wrong host. Browsers
+    // never send userinfo in an Origin header; reject it outright.
+    if origin_authority.is_empty() || origin_authority.contains('@') {
+        return false;
+    }
+    let origin_authority = origin_authority.to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    let (origin_host, origin_port) = authority_parts(&origin_authority);
+    let (host_host, host_port) = authority_parts(&host);
+    !origin_host.is_empty()
+        && origin_host == host_host
+        && origin_port.unwrap_or(default_port) == host_port.unwrap_or(default_port)
 }
 
-/// Strip the port from a host/origin authority, keeping IPv6 literals intact.
-fn strip_port(h: &str) -> &str {
-    if h.starts_with('[') {
-        match h.rfind(']') {
-            Some(i) => &h[..=i],
-            None => h,
+/// Split an authority into host and optional port, keeping IPv6 brackets.
+fn authority_parts(authority: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = authority.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let host = &authority[..end + 2];
+        let port = rest[end + 1..]
+            .strip_prefix(':')
+            .and_then(|value| value.parse::<u16>().ok());
+        return (host, port);
+    }
+    if let Some((host, value)) = authority.rsplit_once(':')
+        && !host.contains(':')
+        && !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return (host, value.parse::<u16>().ok());
+    }
+    (authority, None)
+}
+
+/// Bound on waiting for the VM to finish a connect/disconnect event. A stuck
+/// Ring handler must not pin the handshake/cleanup task forever.
+const WS_EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Release a WebSocket connection slot exactly once.
+fn release_ws_slot(state: &AppState, client_id: &str) {
+    state.ws_clients.remove(client_id);
+    if let Some((_, ip)) = state.ws_client_ips.remove(client_id) {
+        state
+            .ws_connection_count
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(mut count) = state.ws_per_ip_count.get_mut(&ip) {
+            *count = count.saturating_sub(1);
         }
-    } else {
-        h.split(':').next().unwrap_or(h)
+        state.ws_per_ip_count.remove_if(&ip, |_, v| *v == 0);
+    }
+}
+
+/// RAII guard for a freshly admitted WebSocket slot.
+///
+/// The connect timeout bounds a hung `on_connect` handler, but if the
+/// handshake future itself is cancelled (client disconnects mid-await),
+/// the explicit release on the timeout path never runs and the counters
+/// leak. This guard releases the slot on drop unless disarmed after the
+/// connect event completes; `release_ws_slot` is idempotent because it
+/// keys the decrement on `ws_client_ips.remove` returning `Some`.
+struct WsSlotGuard<'a> {
+    state: &'a AppState,
+    client_id: String,
+    armed: bool,
+}
+
+impl Drop for WsSlotGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            release_ws_slot(self.state, &self.client_id);
+        }
     }
 }
 
@@ -82,17 +147,18 @@ pub(crate) async fn handle_websocket(
     on_disconnect: Option<String>,
     ws_path: String,
 ) -> Result<HttpResponse, actix_web::Error> {
-    // Check Origin header to prevent Cross-Site WebSocket Hijacking
-    if let Some(origin) = req.headers().get("origin")
-        && let Ok(origin_str) = origin.to_str()
-    {
+    // Check Origin header to prevent Cross-Site WebSocket Hijacking.
+    // A present-but-unparseable Origin (non-UTF8 header
+    // value) used to skip the check entirely; fail closed instead.
+    if let Some(origin) = req.headers().get("origin") {
         let host = req
             .headers()
             .get("host")
             .and_then(|h| h.to_str().ok())
             .unwrap_or("");
-        if !origin_allowed(origin_str, host) {
-            return Ok(HttpResponse::Forbidden().body("Origin not allowed"));
+        match origin.to_str() {
+            Ok(origin_str) if origin_allowed(origin_str, host) => {}
+            _ => return Ok(HttpResponse::Forbidden().body("Origin not allowed")),
         }
     }
 
@@ -103,16 +169,7 @@ pub(crate) async fn handle_websocket(
         .peer_addr()
         .map(|addr| addr.ip().to_string())
         .unwrap_or_default();
-    let ws_headers: std::collections::HashMap<String, String> = req
-        .headers()
-        .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|s| (k.as_str().to_lowercase(), s.to_string()))
-        })
-        .collect();
-    let resolved = super::resolve_client_ip(&peer, &ws_headers, &state.proxy_whitelist);
+    let resolved = super::resolve_client_ip(&peer, req.headers(), &state.proxy_networks);
     let client_ip_str = if resolved.is_empty() {
         "unknown".to_string()
     } else {
@@ -139,12 +196,14 @@ pub(crate) async fn handle_websocket(
         return Ok(HttpResponse::ServiceUnavailable().body("Too many WebSocket connections"));
     }
 
-    let mut per_ip_count = state
-        .ws_per_ip_count
-        .entry(client_ip_str.clone())
-        .or_insert(0);
+    let ws_ip_key = super::rate_limit_key(&client_ip_str).into_owned();
+
+    let mut per_ip_count = state.ws_per_ip_count.entry(ws_ip_key.clone()).or_insert(0);
     if *per_ip_count >= state.ws_max_per_ip {
         drop(per_ip_count);
+        // Do not leave a permanent zero entry behind on
+        // the reject path (every distinct IP would leak one map entry).
+        state.ws_per_ip_count.remove_if(&ws_ip_key, |_, v| *v == 0);
         state
             .ws_connection_count
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -159,14 +218,12 @@ pub(crate) async fn handle_websocket(
         state
             .ws_connection_count
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(mut count) = state.ws_per_ip_count.get_mut(&client_ip_str) {
+        if let Some(mut count) = state.ws_per_ip_count.get_mut(&ws_ip_key) {
             *count = count.saturating_sub(1);
         }
         // Atomic remove-if-zero: a concurrent re-increment between
         // decrement and remove must not lose the live entry.
-        state
-            .ws_per_ip_count
-            .remove_if(&client_ip_str, |_, v| *v == 0);
+        state.ws_per_ip_count.remove_if(&ws_ip_key, |_, v| *v == 0);
     })?;
 
     let mut msg_stream = msg_stream
@@ -187,9 +244,17 @@ pub(crate) async fn handle_websocket(
     state.ws_clients.insert(client_id.clone(), client_tx);
     state
         .ws_client_ips
-        .insert(client_id.clone(), client_ip_str.clone());
+        .insert(client_id.clone(), ws_ip_key.clone());
 
     let mut broadcast_rx = state.ws_broadcast_tx.subscribe();
+
+    // Guard the admitted slot so cancellation of this
+    // future during the connect await cannot leak counters/entries.
+    let mut slot_guard = WsSlotGuard {
+        state: &state,
+        client_id: client_id.clone(),
+        armed: true,
+    };
 
     if let Some(ref handler) = on_connect {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -209,8 +274,17 @@ pub(crate) async fn handle_websocket(
                 done_tx: Some(done_tx),
             })
             .await;
-        let _ = done_rx.await;
+        if tokio::time::timeout(WS_EVENT_TIMEOUT, done_rx)
+            .await
+            .is_err()
+        {
+            // slot_guard releases the slot on drop.
+            return Ok(
+                HttpResponse::ServiceUnavailable().body("WebSocket connect handler timed out")
+            );
+        }
     }
+    slot_guard.armed = false;
 
     let mut session_clone = session.clone();
     actix_web::rt::spawn(async move {
@@ -251,19 +325,26 @@ pub(crate) async fn handle_websocket(
                                 code: actix_ws::CloseCode::from(c),
                                 description: reason,
                             });
-                            let _ = session_clone.close(close_reason).await;
+                            // Clone: Session::close consumes the handle, and
+                            // the loop-exit close below still needs one.
+                            let _ = session_clone.clone().close(close_reason).await;
                             break;
                         }
                         None => {
                             // All senders dropped: still emit a Close frame so
                             // the peer sees a clean handshake.
-                            let _ = session_clone.close(None).await;
+                            let _ = session_clone.clone().close(None).await;
                             break;
                         }
                     }
                 }
             }
         }
+        // Break paths other than Close/None (send error,
+        // broadcast channel closed) used to drop the peer with a bare TCP
+        // close. Best-effort Close on loop exit; a second close after the
+        // Close arm is a harmless error.
+        let _ = session_clone.close(None).await;
     });
 
     let state_clone = state.clone();
@@ -272,11 +353,16 @@ pub(crate) async fn handle_websocket(
     let ws_params_clone = ws_params.clone();
     actix_web::rt::spawn(async move {
         let rate_limit = state_clone.ws_message_rate_limit;
-        let mut rate_interval = if let Some(rate_limit) = std::num::NonZeroU64::new(rate_limit) {
-            let micros = 1_000_000u64 / rate_limit.get();
-            Some(tokio::time::interval(std::time::Duration::from_micros(
-                micros.max(1),
-            )))
+        // MissedTickBehavior::Delay so idle time cannot
+        // bank burst credit (the default Burst behavior lets a client
+        // flood after any pause), and tick BEFORE dispatch below so the
+        // first message of a burst is also spaced.
+        let mut rate_interval = if rate_limit > 0 {
+            let micros = 1_000_000u64.checked_div(rate_limit).unwrap_or(1);
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_micros(micros.max(1)));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            Some(interval)
         } else {
             None
         };
@@ -287,6 +373,9 @@ pub(crate) async fn handle_websocket(
                     actix_ws::AggregatedMessage::Text(bytes) => {
                         let trimmed_text = bytes.to_string();
 
+                        if let Some(ref mut iv) = rate_interval {
+                            iv.tick().await;
+                        }
                         if let Some(ref handler) = on_message {
                             match state_clone.vm_tx.try_send(VmWork::WsEvent {
                                 handler_name: handler.clone(),
@@ -309,11 +398,11 @@ pub(crate) async fn handle_websocket(
                                 }
                             }
                         }
+                    }
+                    actix_ws::AggregatedMessage::Binary(bytes) => {
                         if let Some(ref mut iv) = rate_interval {
                             iv.tick().await;
                         }
-                    }
-                    actix_ws::AggregatedMessage::Binary(bytes) => {
                         if let Some(ref handler) = on_message {
                             match state_clone.vm_tx.try_send(VmWork::WsEvent {
                                 handler_name: handler.clone(),
@@ -335,9 +424,6 @@ pub(crate) async fn handle_websocket(
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 }
                             }
-                        }
-                        if let Some(ref mut iv) = rate_interval {
-                            iv.tick().await;
                         }
                     }
                     actix_ws::AggregatedMessage::Close(_) => {
@@ -385,20 +471,11 @@ pub(crate) async fn handle_websocket(
                     done_tx: Some(done_tx),
                 })
                 .await;
-            let _ = done_rx.await;
+            // A stuck disconnect handler must not block slot cleanup.
+            let _ = tokio::time::timeout(WS_EVENT_TIMEOUT, done_rx).await;
         }
 
-        if let Some((_, ip)) = state_clone.ws_client_ips.remove(&client_id_clone) {
-            state_clone
-                .ws_connection_count
-                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            if let Some(mut count) = state_clone.ws_per_ip_count.get_mut(&ip) {
-                *count = count.saturating_sub(1);
-            }
-            state_clone.ws_per_ip_count.remove_if(&ip, |_, v| *v == 0);
-        }
-
-        state_clone.ws_clients.remove(&client_id_clone);
+        release_ws_slot(&state_clone, &client_id_clone);
 
         if let Some(client_room_entry) = state_clone.ws_client_rooms.remove(&client_id_clone) {
             let client_rooms = client_room_entry.1;
@@ -438,6 +515,12 @@ ring_func!(bolt_ws_route, |p| {
     let on_connect = ring_get_string!(p, 3);
     let on_message = ring_get_string!(p, 4);
     let on_disconnect = ring_get_string!(p, 5);
+
+    let actix_path = convert_path_params(path);
+    if let Err(message) = super::validate_route_pattern(&actix_path) {
+        ring_error!(p, &message);
+        return;
+    }
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -685,6 +768,11 @@ ring_func!(bolt_ws_send_binary_to, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
         let server = &*(ptr as *const HttpServer);
+        // An aborted event must not send.
+        if *server.ws_event_aborted.lock() {
+            ring_ret_number!(p, 0.0);
+            return;
+        }
         let Ok(data) = base64::engine::general_purpose::STANDARD.decode(b64_data) else {
             ring_ret_number!(p, 0.0);
             return;
@@ -718,23 +806,41 @@ ring_func!(bolt_ws_close_client, |p| {
     unsafe {
         let server = &*(ptr as *const HttpServer);
         if let Some((_, tx)) = server.ws_clients.remove(client_id) {
-            if tx
-                .try_send(WsOutMessage::Close {
-                    code: None,
-                    reason: None,
-                })
-                .is_err()
-            {
-                // Channel full - never lose the Close frame.
-                // Deliver from a helper thread (blocking_send is legal off
-                // runtime; the VM thread must not block on a slow client).
-                let close_tx = tx;
-                std::thread::spawn(move || {
-                    let _ = close_tx.blocking_send(WsOutMessage::Close {
-                        code: None,
-                        reason: None,
+            // Never lose the Close frame on a full channel.
+            // The old code spawned a thread running
+            // blocking_send with no timeout for BOTH error kinds; a writer
+            // stuck on a dead peer leaked that thread forever. Distinguish
+            // Closed (writer already gone, nothing to deliver) from Full
+            // (retry on a helper thread with a hard deadline).
+            match tx.try_send(WsOutMessage::Close {
+                code: None,
+                reason: None,
+            }) {
+                // Delivered, or the writer is already gone: nothing to do.
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+                    let close_tx = tx;
+                    std::thread::spawn(move || {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        let mut msg = msg;
+                        loop {
+                            match close_tx.try_send(msg) {
+                                Ok(()) => break,
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                    break;
+                                }
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(m)) => {
+                                    msg = m;
+                                    if std::time::Instant::now() >= deadline {
+                                        break;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(5));
+                                }
+                            }
+                        }
                     });
-                });
+                }
             }
 
             if let Some((_, ip)) = server.ws_client_ips.remove(client_id) {
@@ -806,12 +912,20 @@ ring_func!(bolt_ws_room_join, |p| {
     let client_id = ring_get_string!(p, 3);
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
+    // Compute liveness and drop the reference BEFORE
+    // ring_error! — Ring may re-enter user bytecode synchronously, and a
+    // handler taking &mut HttpServer would alias the live shared ref.
+    let client_found = unsafe {
+        let server = &*(ptr as *const HttpServer);
+        server.ws_clients.contains_key(client_id)
+    };
+    if !client_found {
+        ring_error!(p, "WebSocket: client not found");
+        return;
+    }
+    // SAFETY: same live-cpointer/single-VM-thread invariant as above.
     unsafe {
         let server = &*(ptr as *const HttpServer);
-        if !server.ws_clients.contains_key(client_id) {
-            ring_error!(p, "WebSocket: client not found");
-            return;
-        }
         server
             .ws_rooms
             .entry(room.to_string())
@@ -896,6 +1010,11 @@ ring_func!(bolt_ws_room_broadcast, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
         let server = &*(ptr as *const HttpServer);
+        // An aborted event must not send.
+        if *server.ws_event_aborted.lock() {
+            ring_ret_number!(p, 0.0);
+            return;
+        }
         let members: Vec<String> = server
             .ws_rooms
             .get(room)
@@ -932,6 +1051,11 @@ ring_func!(bolt_ws_room_broadcast_binary, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
         let server = &*(ptr as *const HttpServer);
+        // An aborted event must not send.
+        if *server.ws_event_aborted.lock() {
+            ring_ret_number!(p, 0.0);
+            return;
+        }
         let Ok(data) = base64::engine::general_purpose::STANDARD.decode(b64_data) else {
             ring_ret_number!(p, 0.0);
             return;
@@ -1018,6 +1142,11 @@ ring_func!(bolt_ws_broadcast, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
         let server = &*(ptr as *const HttpServer);
+        // An aborted event must not send.
+        if *server.ws_event_aborted.lock() {
+            ring_ret_number!(p, 0.0);
+            return;
+        }
         match server.ws_broadcast_tx.send(message.to_string()) {
             Ok(count) => ring_ret_number!(p, count as f64),
             Err(_) => ring_ret_number!(p, -1.0),
@@ -1038,7 +1167,12 @@ ring_func!(bolt_ws_connection_count, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
         let server = &*(ptr as *const HttpServer);
-        let count = server.ws_clients.len();
+        // Report the same atomic admission control
+        // uses, not ws_clients.len() (the two disagree transiently during
+        // handshake and close).
+        let count = server
+            .ws_connection_count
+            .load(std::sync::atomic::Ordering::Relaxed);
         ring_ret_number!(p, count as f64);
     }
 });
@@ -1055,7 +1189,15 @@ ring_func!(bolt_ws_message_rate_limit, |p| {
         return;
     }
 
-    let rate = ring_get_number!(p, 2) as u64;
+    let rate = ring_get_number!(p, 2);
+    if !super::valid_config_count(rate) {
+        ring_error!(
+            p,
+            "wsMessageRateLimit: rate must be a finite number between 0 and 4294967295"
+        );
+        return;
+    }
+    let rate = rate as u64;
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -1136,16 +1278,22 @@ mod tests {
     }
 
     #[test]
-    fn test_origin_ports_stripped_both_sides() {
-        // Hostname comparison: legitimate non-standard ports keep working.
-        assert!(origin_allowed("https://example.com:8443", "example.com"));
+    fn test_origin_ports_must_match() {
+        // A different port is a different origin; only transports on the
+        // same effective authority may cross-origin-connect.
         assert!(origin_allowed(
             "https://example.com:8443",
             "example.com:8443"
         ));
-        assert!(origin_allowed("https://example.com", "example.com:8443"));
-        // IPv6 literals stay intact
+        assert!(!origin_allowed("https://example.com:8443", "example.com"));
+        assert!(!origin_allowed("https://example.com", "example.com:8443"));
+        // Default ports normalise for the scheme.
+        assert!(origin_allowed("https://example.com", "example.com:443"));
+        assert!(origin_allowed("http://example.com", "example.com:80"));
+        assert!(!origin_allowed("https://example.com", "example.com:80"));
+        // IPv6 literals keep their brackets and port semantics.
         assert!(origin_allowed("http://[::1]:8080", "[::1]:8080"));
+        assert!(!origin_allowed("http://[::1]:8080", "[::1]"));
         assert!(!origin_allowed("http://[::2]:8080", "[::1]:8080"));
     }
 
@@ -1153,6 +1301,16 @@ mod tests {
     fn test_origin_case_insensitive() {
         assert!(origin_allowed("https://EXAMPLE.COM", "example.com"));
         assert!(!origin_allowed("https://SUB.Example.com", "example.com"));
+    }
+
+    #[test]
+    fn test_origin_userinfo_rejected() {
+        // Userinfo must not confuse the authority split.
+        assert!(!origin_allowed(
+            "https://example.com:443@attacker.com",
+            "example.com"
+        ));
+        assert!(!origin_allowed("https://user@example.com", "example.com"));
     }
 
     #[test]

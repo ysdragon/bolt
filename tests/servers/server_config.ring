@@ -151,6 +151,24 @@ new Bolt() {
         done
     })
 
+    @get("/multipart-fields-after-start", func {
+        try
+            $bolt.setMultipartFieldCountLimit(7)
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
+    @get("/multipart-size-after-start", func {
+        try
+            $bolt.setMultipartFieldSizeLimit(2048)
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
     # forceSecureCookies() must add Secure to plain setCookie.
     @get("/force-secure-cookie", func {
         $bolt.setCookie("sec", "v")

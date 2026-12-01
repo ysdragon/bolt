@@ -89,16 +89,7 @@ pub(crate) async fn handle_sse(
         .peer_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_default();
-    let sse_headers: HashMap<String, String> = req
-        .headers()
-        .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|s| (k.as_str().to_lowercase(), s.to_string()))
-        })
-        .collect();
-    let client_ip = super::resolve_client_ip(&peer, &sse_headers, &state.proxy_whitelist);
+    let client_ip = super::resolve_client_ip(&peer, req.headers(), &state.proxy_networks);
     let parsed_ip = client_ip
         .parse::<std::net::IpAddr>()
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
@@ -112,6 +103,11 @@ pub(crate) async fn handle_sse(
         .or_insert(0);
     if *current_count >= state.sse_max_subscribers {
         drop(current_count);
+        // Do not leave the zero entry behind (the
+        // or_insert above creates it even for rejected subscribers).
+        state
+            .sse_subscriber_counts
+            .remove_if(&path_str, |_, count| *count == 0);
         return HttpResponse::ServiceUnavailable()
             .insert_header(("Retry-After", "5"))
             .body("SSE subscriber limit reached");
@@ -203,12 +199,14 @@ pub(crate) async fn handle_sse(
                             event_str.push('\n');
                             return Poll::Ready(Some(Ok(actix_web::web::Bytes::from(event_str))));
                         }
-                        Poll::Ready(Some(Err(_))) => {}
+                        // A lagged receiver used to spin
+                        // the loop (empty arm, immediate re-poll). Fall
+                        // through to the interval poll instead.
+                        Poll::Ready(Some(Err(_))) | Poll::Pending => break,
                         Poll::Ready(None) => {
                             self.done = true;
                             return Poll::Ready(None);
                         }
-                        Poll::Pending => break,
                     }
                 }
 
@@ -278,6 +276,10 @@ ring_func!(bolt_sse_route, |p| {
     let handler = ring_get_string!(p, 3);
 
     let path_converted = convert_path_params(path);
+    if let Err(message) = super::validate_route_pattern(&path_converted) {
+        ring_error!(p, &message);
+        return;
+    }
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {

@@ -1210,7 +1210,7 @@ Manual verification:
 new Bolt() {
     port = 3000
     
-    enableCsrf("csrf-secret-key")
+    enableCsrf("csrf-secret-key-0123456789abcdefgh")
     
     # Form with CSRF token
     @get("/form", func {
@@ -1244,7 +1244,7 @@ Automatic verification (all POST/PUT/DELETE/PATCH requests checked automatically
 new Bolt() {
     port = 3000
     
-    enableCsrf("csrf-secret-key")
+    enableCsrf("csrf-secret-key-0123456789abcdefgh")
     csrfAutoVerify()
     
     @get("/csrf-token", func {
@@ -1499,7 +1499,7 @@ new Bolt() {
     
     $bolt.rateLimit(1000, 60)  # 1000 req/min per IP
     
-    enableCsrf("my-csrf-secret")
+    enableCsrf("my-csrf-secret-0123456789abcdefgh")
     setCookieSecret("my-cookie-secret-key-32chars!")
     
     # Features
@@ -1853,7 +1853,7 @@ curl -X POST http://localhost:3000/upload \
 
 4. **Enable security features**
    ```ring
-   enableCsrf("strong-secret")
+   enableCsrf("strong-secret-0123456789abcdefgh")
    setCookieSecret("another-strong-secret")
    ```
 

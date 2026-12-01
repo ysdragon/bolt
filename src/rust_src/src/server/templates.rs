@@ -25,7 +25,13 @@ ring_func!(bolt_render_template, |p| {
     ring_check_string!(p, 2);
     ring_check_list!(p, 3);
 
-    let _ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    // Same null guard as bolt_render_file;
+    // the pointer was previously bound to _ptr and never checked.
+    if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
+        return;
+    }
     let template_str = ring_get_string!(p, 2);
     let list = ring_api_getlist(p, 3);
     let data = match ring_list_to_json(list) {
@@ -59,6 +65,87 @@ ring_func!(bolt_render_template, |p| {
         }
     }
 });
+
+/// Canonicalize a template's base directory for include confinement.
+///
+/// A bare filename ("page.html") has an empty parent
+/// dir, and `Path::new("").canonicalize()` fails, which used to disable
+/// every include silently. Treat the empty parent as ".".
+fn canonical_base_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    if dir.as_os_str().is_empty() {
+        std::path::Path::new(".").canonicalize().ok()
+    } else {
+        dir.canonicalize().ok()
+    }
+}
+
+/// Resolve a template include name inside `canonical_dir`, or `None` when
+/// the name is absolute, traverses upward, contains NUL, does not exist,
+/// or resolves (via symlinks) outside the base directory.
+///
+/// Residual race: canonicalize-then-open by pathname
+/// leaves a TOCTOU window if a component of the resolved path is swapped
+/// for a symlink between check and read. Exploiting it needs write access
+/// to the template tree, so templates are treated as trusted input; the
+/// confinement guards against template-author mistakes and include-name
+/// injection, not a hostile filesystem.
+fn confined_include_path(
+    dir: &std::path::Path,
+    canonical_dir: &std::path::Path,
+    name: &str,
+) -> Option<std::path::PathBuf> {
+    // Component check instead of a ".." substring
+    // test (which rejected legitimate names like "my..partial.html").
+    let name_path = std::path::Path::new(name);
+    if name.contains('\0')
+        || name_path.is_absolute()
+        || name_path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    let resolved = dir.join(name).canonicalize().ok()?;
+    resolved.starts_with(canonical_dir).then_some(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{canonical_base_dir, confined_include_path};
+    use std::path::Path;
+
+    #[test]
+    fn test_bare_filename_base_dir_is_cwd() {
+        // Regression: Path::new("").canonicalize() fails;
+        // the empty parent of a bare filename must resolve to ".".
+        let base = canonical_base_dir(Path::new("")).expect("empty dir must canonicalize");
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(base, cwd);
+    }
+
+    #[test]
+    fn test_confined_include_path() {
+        let dir = std::env::temp_dir().join(format!("bolt-template-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("partial.html"), "x").unwrap();
+        std::fs::write(dir.join("my..partial.html"), "y").unwrap();
+        let base = canonical_base_dir(&dir).unwrap();
+
+        // Plain include resolves inside the base.
+        assert!(confined_include_path(&dir, &base, "partial.html").is_some());
+        // ".." as a substring is not traversal.
+        assert!(confined_include_path(&dir, &base, "my..partial.html").is_some());
+        // Traversal, absolute and NUL names are rejected.
+        assert!(confined_include_path(&dir, &base, "../secret").is_none());
+        assert!(confined_include_path(&dir, &base, "sub/../../secret").is_none());
+        assert!(confined_include_path(&dir, &base, "/etc/passwd").is_none());
+        assert!(confined_include_path(&dir, &base, "a\0b").is_none());
+        // Missing file resolves to None (not-found), not an escape.
+        assert!(confined_include_path(&dir, &base, "missing.html").is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
 
 /// bolt_render_file(server, filepath, data) → render template file with MiniJinja
 ring_func!(bolt_render_file, |p| {
@@ -185,28 +272,17 @@ ring_func!(bolt_render_file, |p| {
     // silently serving unescaped user data. Matches bolt_render_template.
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
     let dir_clone = dir.clone();
-    // Confine includes to the template's own directory.
-    // Path::join replaces the base for absolute names, so an include like
-    // {% include "/etc/passwd" %} used to read arbitrary files; symlinks
-    // could also escape. Reject absolute/traversal/NUL names and verify
-    // the canonicalized result stays inside the canonicalized base dir.
-    let canonical_dir = dir.canonicalize().ok();
+    // Confine includes to the template's own directory
+    // (see confined_include_path). A non-canonicalizable base disables
+    // includes instead of allowing them.
+    let canonical_dir = canonical_base_dir(&dir);
     env.set_loader(move |name| {
-        if name.contains("..") || name.contains('\0') {
-            return Ok(None);
-        }
-        if std::path::Path::new(name).is_absolute() {
-            return Ok(None);
-        }
         let Some(ref cdir) = canonical_dir else {
             return Ok(None);
         };
-        let path = dir_clone.join(name);
-        match path.canonicalize() {
-            Ok(resolved) if resolved.starts_with(cdir) => {
-                Ok(std::fs::read_to_string(resolved).ok())
-            }
-            _ => Ok(None),
+        match confined_include_path(&dir_clone, cdir, name) {
+            Some(resolved) => Ok(std::fs::read_to_string(resolved).ok()),
+            None => Ok(None),
         }
     });
 

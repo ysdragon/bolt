@@ -30,38 +30,89 @@ use hmac::Mac;
 use ring_lang_rs::*;
 
 type HmacSha256 = hmac::Hmac<sha2::Sha256>;
-/// Cache key for Argon2-derived keys: (password string, 16-byte salt).
-type KdfCacheKey = (String, [u8; ARGON2_SALT_LEN]);
+/// Cache key for Argon2-derived keys: SHA-256 of (password, salt, params).
+/// The plaintext password itself used to be the key, so up
+/// to 1024 passwords sat in process memory for the life of the server.
+type KdfCacheKey = [u8; 32];
 /// Bounded cache of 32-byte AES keys derived by Argon2id.
 type KdfCache = std::sync::LazyLock<moka::sync::Cache<KdfCacheKey, [u8; 32]>>;
 
 const ARGON2_SALT_LEN: usize = 16;
+/// Argon2id parameters (19 MiB, t=2, p=1, 32-byte output).
+const ARGON2_M_COST: u32 = 19 * 1024;
+const ARGON2_T_COST: u32 = 2;
+const ARGON2_P_COST: u32 = 1;
+/// How long a derived key may stay cached (bounds the
+/// lifetime of key material in memory).
+const KDF_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Bounded cache of derived keys: avoids repeating Argon2id for
 /// the same (key, salt) on legitimate re-decryption. Does NOT mitigate
 /// random-salt floods — every distinct salt still costs one full KDF run;
 /// rate-limit endpoints that decrypt untrusted input, or use raw 32-byte keys.
-static KDF_CACHE: KdfCache =
-    std::sync::LazyLock::new(|| moka::sync::Cache::builder().max_capacity(1024).build());
+///
+/// Key material hygiene: entries expire after
+/// [`KDF_CACHE_TTL`], evicted values are overwritten with zeros, and
+/// callers overwrite their local copies after use. Copies returned by
+/// `get` are the caller's responsibility.
+static KDF_CACHE: KdfCache = std::sync::LazyLock::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(1024)
+        .time_to_live(KDF_CACHE_TTL)
+        .eviction_listener(|_key, mut value: [u8; 32], _cause| {
+            value.fill(0);
+            std::hint::black_box(&value);
+        })
+        .build()
+});
 
-/// Derive a 32-byte AES key from a password-like string key using Argon2id
-/// and a random 16-byte salt. String keys are NOT raw AES keys; stretching
-/// with a per-encryption salt defeats precomputed password guessing.
-fn derive_key_with_argon2(key_str: &str, salt: &[u8; ARGON2_SALT_LEN]) -> [u8; 32] {
-    let cache_key = (key_str.to_string(), *salt);
-    if let Some(cached) = KDF_CACHE.get(&cache_key) {
-        return cached;
-    }
-    // Compile-time constants (19 MiB, t=2, p=1, 32-byte output) always satisfy Argon2's parameter bounds.
-    let params = argon2::Params::new(19 * 1024, 2, 1, Some(32))
-        .expect("valid Argon2 parameters (19 MiB, t=2, p=1, 32-byte output)");
+/// Cache key for a (password, salt) pair: SHA-256 over the password, the
+/// salt and the Argon2 parameters, so the plaintext password is never
+/// retained as a cache key.
+fn kdf_cache_key(key_str: &str, salt: &[u8; ARGON2_SALT_LEN]) -> KdfCacheKey {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(key_str.as_bytes());
+    hasher.update(salt);
+    hasher.update(ARGON2_M_COST.to_le_bytes());
+    hasher.update(ARGON2_T_COST.to_le_bytes());
+    hasher.update(ARGON2_P_COST.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Run Argon2id once (no caching).
+///
+/// # Errors
+///
+/// Returns an error string when Argon2 rejects the parameters or the
+/// derivation fails (this used to `expect` across the
+/// FFI boundary).
+fn derive_uncached(key_str: &str, salt: &[u8; ARGON2_SALT_LEN]) -> Result<[u8; 32], String> {
+    let params = argon2::Params::new(ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST, Some(32))
+        .map_err(|e| format!("invalid Argon2 parameters: {e}"))?;
     let argon2 = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut out = [0u8; 32];
     argon2
         .hash_password_into(key_str.as_bytes(), salt, &mut out)
-        .expect("argon2 key derivation must not fail");
-    KDF_CACHE.insert(cache_key, out);
-    out
+        .map_err(|e| format!("argon2 key derivation failed: {e}"))?;
+    Ok(out)
+}
+
+/// Derive a 32-byte AES key from a password-like string key using Argon2id
+/// and a random 16-byte salt. String keys are NOT raw AES keys; stretching
+/// with a per-encryption salt defeats precomputed password guessing.
+///
+/// # Errors
+///
+/// Returns an error string when the underlying Argon2 derivation fails.
+fn derive_key_with_argon2(key_str: &str, salt: &[u8; ARGON2_SALT_LEN]) -> Result<[u8; 32], String> {
+    // try_get_with makes concurrent first uses derive
+    // once (the old get-then-insert raced and derived twice).
+    KDF_CACHE
+        .try_get_with(kdf_cache_key(key_str, salt), || {
+            derive_uncached(key_str, salt)
+        })
+        .map_err(|e| (*e).clone())
 }
 
 /// Encrypt `plaintext` with `key_str`, returning `salt(16) || nonce(12) || ciphertext`
@@ -74,7 +125,7 @@ fn aes_encrypt_bytes(plaintext: &[u8], key_str: &str) -> Result<Vec<u8>, String>
     let mut key_bytes = [0u8; 32];
     if salted {
         OsRng.fill_bytes(&mut salt_bytes);
-        key_bytes = derive_key_with_argon2(key_str, &salt_bytes);
+        key_bytes = derive_key_with_argon2(key_str, &salt_bytes)?;
     } else {
         key_bytes.copy_from_slice(kb);
     }
@@ -90,7 +141,12 @@ fn aes_encrypt_bytes(plaintext: &[u8], key_str: &str) -> Result<Vec<u8>, String>
 
     let ciphertext = cipher
         .encrypt(nonce, plaintext.as_ref())
-        .map_err(|_| "AES encryption failed".to_string())?;
+        .map_err(|_| "AES encryption failed".to_string());
+    // Overwrite the local key copy once the cipher is done
+    // with it (the cache keeps its own copy until TTL/eviction).
+    key_bytes.fill(0);
+    std::hint::black_box(&key_bytes);
+    let ciphertext = ciphertext?;
 
     let mut combined = Vec::with_capacity(salt_bytes.len() + nonce_bytes.len() + ciphertext.len());
     if salted {
@@ -117,7 +173,7 @@ fn aes_decrypt_bytes(combined: &[u8], key_str: &str) -> Result<Vec<u8>, String> 
     if salted {
         let mut salt = [0u8; ARGON2_SALT_LEN];
         salt.copy_from_slice(&combined[..ARGON2_SALT_LEN]);
-        key_bytes = derive_key_with_argon2(key_str, &salt);
+        key_bytes = derive_key_with_argon2(key_str, &salt)?;
         nonce_offset = ARGON2_SALT_LEN;
     } else {
         key_bytes.copy_from_slice(kb);
@@ -130,9 +186,13 @@ fn aes_decrypt_bytes(combined: &[u8], key_str: &str) -> Result<Vec<u8>, String> 
     let cipher = Aes256Gcm::new(key);
     let nonce = <&Nonce<U12>>::from(nonce_bytes);
 
-    cipher
+    let plaintext = cipher
         .decrypt(nonce, ciphertext.as_ref())
-        .map_err(|_| "AES decryption failed (wrong key or corrupted data)".to_string())
+        .map_err(|_| "AES decryption failed (wrong key or corrupted data)".to_string());
+    // Overwrite the local key copy after use.
+    key_bytes.fill(0);
+    std::hint::black_box(&key_bytes);
+    plaintext
 }
 
 /// bolt_aes_encrypt(plaintext, key) → string (base64 encoded [salt] nonce+ciphertext)
@@ -142,6 +202,11 @@ fn aes_decrypt_bytes(combined: &[u8], key_str: &str) -> Result<Vec<u8>, String> 
 /// `salt(16) || nonce(12) || ciphertext`. A raw 32-byte key is used directly
 /// with the legacy `nonce(12) || ciphertext` format. NOTE: ciphertexts
 /// produced with a string key by older versions will NOT decrypt.
+///
+/// WARNING: a key that is exactly 32 bytes bypasses
+/// Argon2 stretching entirely and is used as the raw AES key. A 32-byte
+/// user password therefore gets no KDF work factor; pass a password of any
+/// other length (or a real random 32-byte key) instead.
 ring_func!(bolt_aes_encrypt, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
@@ -240,14 +305,25 @@ mod tests {
     #[test]
     fn test_argon2_derive_deterministic_with_salt() {
         let salt = [7u8; ARGON2_SALT_LEN];
-        let a = derive_key_with_argon2("hunter2", &salt);
-        let b = derive_key_with_argon2("hunter2", &salt);
+        let a = derive_key_with_argon2("hunter2", &salt).unwrap();
+        let b = derive_key_with_argon2("hunter2", &salt).unwrap();
         assert_eq!(a, b);
         let other = [9u8; ARGON2_SALT_LEN];
-        let c = derive_key_with_argon2("hunter2", &other);
+        let c = derive_key_with_argon2("hunter2", &other).unwrap();
         assert_ne!(a, c);
-        let d = derive_key_with_argon2("hunter3", &salt);
+        let d = derive_key_with_argon2("hunter3", &salt).unwrap();
         assert_ne!(a, d);
+    }
+
+    #[test]
+    fn test_kdf_cache_key_is_hash_not_plaintext() {
+        // Cache keys must not contain the password.
+        let salt = [7u8; ARGON2_SALT_LEN];
+        let key = kdf_cache_key("hunter2", &salt);
+        assert_ne!(key, kdf_cache_key("hunter3", &salt));
+        assert_ne!(key, kdf_cache_key("hunter2", &[9u8; ARGON2_SALT_LEN]));
+        // Deterministic for the same inputs (cache hits still work).
+        assert_eq!(key, kdf_cache_key("hunter2", &salt));
     }
 
     #[test]

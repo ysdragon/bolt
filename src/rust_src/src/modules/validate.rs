@@ -112,8 +112,16 @@ ring_func!(bolt_validate_length, |p| {
     let min_f = ring_get_number!(p, 2);
     let max_f = ring_get_number!(p, 3);
     // Negative/non-finite bounds used to saturate through `as usize`.
-    if !min_f.is_finite() || !max_f.is_finite() || min_f < 0.0 || max_f < 0.0 {
-        ring_error!(p, "validate: length bounds must be non-negative numbers");
+    // Fractional bounds (2.9) used to truncate to 2;
+    // reject them like every other numeric config in the framework.
+    if !min_f.is_finite()
+        || !max_f.is_finite()
+        || min_f < 0.0
+        || max_f < 0.0
+        || min_f.fract() != 0.0
+        || max_f.fract() != 0.0
+    {
+        ring_error!(p, "validate: length bounds must be non-negative integers");
         return;
     }
     #[expect(
@@ -143,6 +151,13 @@ ring_func!(bolt_validate_range, |p| {
     let num = ring_get_number!(p, 1);
     let min = ring_get_number!(p, 2);
     let max = ring_get_number!(p, 3);
+    // Mirror bolt_validate_length and raise on non-finite
+    // input instead of silently returning 0 (NaN) or treating infinite
+    // bounds as valid.
+    if !num.is_finite() || !min.is_finite() || !max.is_finite() {
+        ring_error!(p, "validate: range values must be finite numbers");
+        return;
+    }
     ring_ret_number!(p, if num >= min && num <= max { 1.0 } else { 0.0 });
 });
 

@@ -47,6 +47,8 @@ unsafe extern "C" {
     /// Clears Ring's stuck error flags before each handler dispatch.
     /// Compiled from `shim/bolt_vm_shim.c` by build.rs against $RING's headers.
     fn bolt_vm_clear_error_flag(pVM: *mut std::ffi::c_void);
+    /// Reports whether the VM has an active error (runcode failure signal).
+    fn bolt_vm_error_active(pVM: *mut std::ffi::c_void) -> i32;
 }
 
 pub use auth::*;
@@ -65,7 +67,10 @@ pub use websocket::*;
 use actix_cors::Cors;
 use actix_web::{
     App, HttpRequest, HttpResponse, HttpServer as ActixHttpServer, Responder,
-    http::{StatusCode, header},
+    http::{
+        StatusCode, header,
+        header::{HeaderMap, HeaderName, HeaderValue},
+    },
     middleware::{Compress, Condition},
     web,
 };
@@ -78,11 +83,12 @@ use ring_lang_rs::{
     ring_check_cpointer, ring_check_number, ring_check_paracount, ring_check_paracount_range,
     ring_check_string, ring_error, ring_func, ring_get_number, ring_get_string,
     ring_list_addstring_str, ring_new_list, ring_ret_cpointer, ring_ret_list, ring_ret_number,
-    ring_ret_string, ring_vm_callfunction_str, ring_vm_runcode_str,
+    ring_ret_string, ring_vm_runcode_str,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::HTTP_SERVER_TYPE;
@@ -147,6 +153,68 @@ pub struct RouteDefinition {
     pub after_middleware: Vec<String>,
 }
 
+/// Per-route metadata computed once at listen time and shared with every
+/// request through an `Arc`.
+///
+/// The hot path used to scan `AppState::routes` three times per request (route
+/// constraints, route rate limit, and middleware in the VM thread) and to
+/// re-lock a global regex cache. This type carries the precomputed form so a
+/// request only needs the `Arc` it was registered with.
+pub(crate) struct RouteMeta {
+    /// Handler function name in the Ring VM.
+    pub handler_name: String,
+    /// Constraints with their regexes compiled once at startup. Invalid
+    /// patterns are replaced with `^$` (fail closed) after a warning.
+    pub constraints: Vec<(String, regex::Regex)>,
+    /// Optional `(max_requests, window_seconds)` rate limit.
+    pub rate_limit: Option<(u64, u64)>,
+    /// Per-route before middleware.
+    pub before_middleware: Vec<String>,
+    /// Per-route after middleware.
+    pub after_middleware: Vec<String>,
+    /// Keyed limiter, created lazily on the first rate-limited request.
+    pub limiter: OnceLock<Arc<governor::DefaultKeyedRateLimiter<String>>>,
+}
+
+impl RouteMeta {
+    fn from_definition(route: &RouteDefinition) -> Self {
+        let constraints = route
+            .constraints
+            .iter()
+            .map(|(param, pattern)| {
+                let compiled = regex::Regex::new(pattern).unwrap_or_else(|err| {
+                    eprintln!(
+                        "[bolt] invalid constraint regex for '{param}' on route '{}': {err}; \
+                         all values will be rejected",
+                        route.path
+                    );
+                    // Fail closed: the old per-request path also fell back to
+                    // a never-matching pattern.
+                    regex::Regex::new("^$").expect("literal fallback regex always compiles")
+                });
+                (param.clone(), compiled)
+            })
+            .collect();
+
+        Self {
+            handler_name: route.handler_name.clone(),
+            constraints,
+            rate_limit: route.rate_limit,
+            before_middleware: route.before_middleware.clone(),
+            after_middleware: route.after_middleware.clone(),
+            limiter: OnceLock::new(),
+        }
+    }
+}
+
+/// Precompute metadata for every configured route. Order matches `routes`.
+pub(crate) fn build_route_metas(routes: &[RouteDefinition]) -> Vec<Arc<RouteMeta>> {
+    routes
+        .iter()
+        .map(|route| Arc::new(RouteMeta::from_definition(route)))
+        .collect()
+}
+
 /// Static file route
 #[derive(Debug, Clone)]
 pub struct StaticRoute {
@@ -158,7 +226,6 @@ pub struct StaticRoute {
 
 /// Enum responsebody.
 #[non_exhaustive]
-#[derive(Debug)]
 pub enum ResponseBody {
     /// Bytes(vec<u8>),.
     Bytes(Vec<u8>),
@@ -167,7 +234,6 @@ pub enum ResponseBody {
 }
 
 /// Pending response (set by Ring handler)
-#[derive(Debug)]
 pub struct PendingResponse {
     /// Status.
     pub status: u16,
@@ -194,8 +260,79 @@ impl PendingResponse {
     }
 }
 
+// Hand-written Debug impls: derived Debug would print live
+// secrets (session/CSRF secrets, session ids, Authorization headers, cookie
+// values, request/response bodies) into any log line or panic message that
+// formats these types. Redact secret-bearing fields; print counts/lengths
+// for bulk data.
+impl std::fmt::Debug for ResponseBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bytes(bytes) => f
+                .debug_tuple("Bytes")
+                .field(&format_args!("<{} bytes>", bytes.len()))
+                .finish(),
+            Self::File(path) => f.debug_tuple("File").field(path).finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for PendingResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("cookies", &format_args!("<{} cookies>", self.cookies.len()))
+            .field("body", &self.body)
+            .field("only_headers", &self.only_headers)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RequestContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestContext")
+            .field("id", &self.id)
+            .field("request_id", &self.request_id)
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("uri", &self.uri)
+            .field("params", &self.params)
+            .field("form", &self.form.keys().collect::<Vec<_>>())
+            .field("headers", &format_args!("<{} headers>", self.headers.len()))
+            .field("cookie_header", &"<redacted>")
+            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .field("handler_name", &self.handler_name)
+            .field("files", &format_args!("<{} files>", self.files.len()))
+            .field("session_id", &"<redacted>")
+            .field("peer_addr", &self.peer_addr)
+            .field("client_ip", &self.client_ip)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for HttpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpServer")
+            .field("port", &self.port)
+            .field("host", &self.host)
+            .field("routes", &self.routes.len())
+            .field("ws_routes", &self.ws_routes.len())
+            .field("sse_routes", &self.sse_routes.len())
+            .field("static_routes", &self.static_routes.len())
+            .field(
+                "csrf_secret",
+                &self.csrf_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("session_secret", &"<redacted>")
+            .field("ws_clients", &self.ws_clients.len())
+            .field("sse_max_subscribers", &self.sse_max_subscribers)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Current request context (accessible from Ring)
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RequestContext {
     /// Id.
     pub id: u64,
@@ -209,14 +346,17 @@ pub struct RequestContext {
     pub uri: String,
     /// Params.
     pub params: HashMap<String, String>,
-    /// Query.
-    pub query: HashMap<String, Vec<String>>,
+    /// Query parsed lazily from `uri` on first access. Most handlers never
+    /// read the query string, so parsing it eagerly wasted per-request work
+    /// (the same idea as Elysia's static analysis of handler access).
+    pub query: OnceLock<HashMap<String, Vec<String>>>,
     /// Form.
     pub form: HashMap<String, Vec<String>>,
-    /// Headers.
-    pub headers: HashMap<String, String>,
-    /// Cookies.
-    pub cookies: HashMap<String, String>,
+    /// Headers: cloned `HeaderMap` (cheap, refcounted values, case-insensitive
+    /// lookups) instead of an eagerly allocated `HashMap<String, String>`.
+    pub headers: HeaderMap,
+    /// Raw `Cookie` header(s), parsed on demand by `$bolt.cookie()`.
+    pub cookie_header: String,
     /// Body.
     pub body: Vec<u8>,
     /// Handler name.
@@ -227,6 +367,8 @@ pub struct RequestContext {
     pub session_id: String,
     /// Peer addr.
     pub peer_addr: String,
+    /// Proxy-aware client IP, resolved once per request.
+    pub client_ip: String,
 }
 
 /// Uploaded file from multipart form
@@ -405,7 +547,6 @@ unsafe impl Sync for VmPtr {}
     clippy::type_complexity,
     reason = "HttpServer fields mirror the Ring-facing state layout"
 )]
-#[derive(Debug)]
 pub struct HttpServer {
     /// Port.
     pub port: u16,
@@ -480,8 +621,6 @@ pub struct HttpServer {
     pub server_shutdown_tx: tokio::sync::broadcast::Sender<()>,
     /// Template cache.
     pub template_cache: Arc<std::sync::RwLock<HashMap<String, (String, u128)>>>,
-    /// Regex cache.
-    pub regex_cache: Arc<Mutex<HashMap<String, regex::Regex>>>,
     /// Csrf secret.
     pub csrf_secret: Option<String>,
     /// Session secret.
@@ -573,7 +712,6 @@ impl HttpServer {
             openapi_description: String::new(),
             server_shutdown_tx: tokio::sync::broadcast::channel(1).0,
             template_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
-            regex_cache: Arc::new(Mutex::new(HashMap::new())),
             csrf_secret: None,
             session_secret: uuid::Uuid::new_v4().to_string(),
             body_size_limit: Arc::new(std::sync::atomic::AtomicUsize::new(50 * 1024 * 1024)),
@@ -658,16 +796,18 @@ impl HttpServer {
         }
     }
 
-    /// Add constraint.
-    pub fn add_constraint(&mut self, handler_name: &str, param_name: &str, pattern: &str) {
+    /// Add constraint. Returns true when at least one route matched.
+    pub fn add_constraint(&mut self, handler_name: &str, param_name: &str, pattern: &str) -> bool {
+        let mut found = false;
         for route in &mut self.routes {
             if route.handler_name == handler_name {
                 route
                     .constraints
                     .push((param_name.to_string(), pattern.to_string()));
-                break;
+                found = true;
             }
         }
+        found
     }
 }
 
@@ -679,7 +819,8 @@ impl HttpServer {
 pub(crate) enum VmWork {
     Http {
         ctx: RequestContext,
-        handler_name: String,
+        /// Precomputed route metadata (middleware names, handler name, …).
+        meta: Arc<RouteMeta>,
         response_tx: tokio::sync::oneshot::Sender<Option<PendingResponse>>,
     },
     WsEvent {
@@ -699,18 +840,16 @@ unsafe impl Send for VmWork {}
 // Actix Web application state
 #[derive(Clone)]
 pub(crate) struct AppState {
-    routes: Vec<RouteDefinition>,
     sse_broadcast_channels: Arc<Mutex<HashMap<String, tokio::sync::broadcast::Sender<SseEvent>>>>,
     vm_tx: tokio::sync::mpsc::Sender<VmWork>,
     ws_broadcast_tx: tokio::sync::broadcast::Sender<String>,
     ws_clients: Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>>,
     ws_rooms: Arc<DashMap<String, HashSet<String>>>,
     ws_client_rooms: Arc<DashMap<String, HashSet<String>>>,
-    route_limiters: Arc<DashMap<String, Arc<governor::DefaultKeyedRateLimiter<String>>>>,
     ip_whitelist: Vec<IpNetwork>,
     ip_blacklist: Vec<IpNetwork>,
-    proxy_whitelist: Vec<String>,
-    regex_cache: Arc<Mutex<HashMap<String, regex::Regex>>>,
+    /// Trusted proxy networks, parsed once at listen time.
+    proxy_networks: Vec<IpNetwork>,
     body_size_limit: Arc<std::sync::atomic::AtomicUsize>,
     session_secret: String,
     csrf_secret: Option<String>,
@@ -737,57 +876,160 @@ pub(crate) fn is_state_changing(method: &str) -> bool {
     !matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE")
 }
 
-/// Check route constraints (standalone function for `AppState`).
+/// Maximum number of user-supplied patterns kept in the runtime regex cache.
+/// Patterns can come from request data in `validateRegex`/`validateParam`, so
+/// an unbounded cache would be a memory-growth vector.
+const MAX_RUNTIME_REGEX_CACHE: usize = 1_024;
+
+static VALIDATE_REGEX_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, regex::Regex>>> =
+    std::sync::OnceLock::new();
+
+/// Compile and cache a user-supplied regex with size limits.
 ///
-/// A malformed constraint regex cannot fail to compile here because an empty
-/// fallback pattern is used; no reachable panic path exists.
+/// Returns `None` for an invalid or too-large pattern (callers fail closed).
+fn compile_cached_regex(pattern: &str) -> Option<regex::Regex> {
+    let cache = VALIDATE_REGEX_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    {
+        // On poison, fail closed instead of silently
+        // continuing with a possibly inconsistent cache.
+        let guard = cache.lock().ok()?;
+        if let Some(cached) = guard.get(pattern) {
+            return Some(cached.clone());
+        }
+    }
+    let compiled = regex::RegexBuilder::new(pattern)
+        .size_limit(1_000_000)
+        .dfa_size_limit(1_000_000)
+        .build()
+        .ok()?;
+    let mut guard = cache.lock().ok()?;
+    // Clear at the cap instead of pinning the first
+    // MAX_RUNTIME_REGEX_CACHE patterns for the life of the process.
+    if guard.len() >= MAX_RUNTIME_REGEX_CACHE {
+        guard.clear();
+    }
+    guard.insert(pattern.to_string(), compiled.clone());
+    Some(compiled)
+}
+
+/// Check a route's path-parameter constraints.
 ///
-/// # Panics
-///
-/// Panics only if the shared regex fallback itself is invalid, which cannot
-/// happen for the literal `^$` used by this function.
-#[expect(
-    clippy::implicit_hasher,
-    reason = "call sites always use the standard HashMap hasher"
-)]
-pub fn check_route_constraints(
-    routes: &[RouteDefinition],
-    handler_name: &str,
+/// Regexes are precompiled at listen time (`RouteMeta`), so this runs without
+/// scanning all routes, locking a cache, or allocating.
+pub(crate) fn check_route_constraints(
+    meta: &RouteMeta,
     params: &HashMap<String, String>,
-    regex_cache: &Arc<Mutex<HashMap<String, regex::Regex>>>,
 ) -> Option<String> {
-    for route in routes {
-        if route.handler_name == handler_name {
-            for (param_name, pattern) in &route.constraints {
-                if let Some(value) = params.get(param_name) {
-                    // Compile WITHOUT holding the cache lock;
-                    // double-check after compile so racers share one regex.
-                    let cached = {
-                        let cache = regex_cache.lock();
-                        cache.get(pattern).cloned()
-                    };
-                    let re = if let Some(re) = cached {
-                        re
-                    } else {
-                        #[expect(
-                            clippy::regex_creation_in_loops,
-                            reason = "compiled regexes are cached in the shared Arc<Mutex<HashMap>> cache"
-                        )]
-                        let compiled = regex::Regex::new(pattern).unwrap_or_else(|_| {
-                            regex::Regex::new("^$").expect("literal fallback regex always compiles")
-                        });
-                        let mut cache = regex_cache.lock();
-                        cache.entry(pattern.clone()).or_insert(compiled).clone()
-                    };
-                    if !re.is_match(value) {
-                        return Some(param_name.clone());
-                    }
-                }
-            }
-            break;
+    for (param_name, pattern) in &meta.constraints {
+        if let Some(value) = params.get(param_name)
+            && !pattern.is_match(value)
+        {
+            return Some(param_name.clone());
         }
     }
     None
+}
+
+/// Hard cap on distinct keys per route limiter. An attacker controlling many
+/// source addresses (trivially with IPv6) could otherwise grow the limiter's
+/// map without bound between cleanup ticks.
+const MAX_LIMITER_KEYS: usize = 100_000;
+
+/// Upper bound for Actix's request-read timeout. The handler timeout is
+/// separately configurable, but letting the read timeout grow to a year
+/// allows slowloris connections to pin workers indefinitely.
+const MAX_CLIENT_REQUEST_TIMEOUT_MS: u64 = 60_000;
+
+fn client_request_timeout_ms(request_timeout_ms: u64) -> u64 {
+    request_timeout_ms.min(MAX_CLIENT_REQUEST_TIMEOUT_MS)
+}
+
+/// Build the per-route keyed limiter from `(max_requests, window_seconds)`.
+fn build_route_limiter(
+    max_req: u64,
+    window_secs: u64,
+) -> Arc<governor::DefaultKeyedRateLimiter<String>> {
+    let burst = NonZeroU32::new(max_req as u32)
+        .unwrap_or_else(|| NonZeroU32::new(1).expect("one is non-zero"));
+    let max_req_u32 = (max_req as u32).max(1);
+    let window_nanos = Duration::from_secs(window_secs.max(1)).as_nanos();
+    let period_nanos = (window_nanos / u128::from(max_req_u32)).max(1) as u64;
+    let quota = Quota::with_period(Duration::from_nanos(period_nanos))
+        .expect("period is clamped to at least one nanosecond")
+        .allow_burst(burst);
+    Arc::new(RateLimiter::keyed(quota))
+}
+
+/// Normalize a client IP into a rate-limit key.
+///
+/// IPv6 clients are aggregated to their /64: one subscriber allocation can
+/// rotate through 2^64 source addresses, which would make per-address keys
+/// both useless for limiting and unbounded in memory.
+pub(crate) fn rate_limit_key(client_ip: &str) -> Cow<'_, str> {
+    match client_ip.parse::<std::net::IpAddr>() {
+        // IPv4-mapped IPv6 (dual-stack listeners) must keep the IPv4 address,
+        // otherwise ::ffff:1.2.3.4 masks to ::/64 and every IPv4 client
+        // shares one key.
+        Ok(std::net::IpAddr::V6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                Cow::Owned(v4.to_string())
+            } else {
+                let s = ip.segments();
+                Cow::Owned(format!(
+                    "{}/64",
+                    std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0)
+                ))
+            }
+        }
+        _ => Cow::Borrowed(client_ip),
+    }
+}
+
+/// Validate a Ring `f64` count/size before casting to a non-negative integer.
+///
+/// `f64 as u64` saturates: NaN and negatives become 0, +inf becomes
+/// `u64::MAX`. Without this guard a config call such as `bodyLimit(Infinity)`
+/// silently disables a limit. The upper bound keeps every downstream cast
+/// (`usize`, `u64`, `Duration`) lossless.
+pub(crate) fn valid_config_count(value: f64) -> bool {
+    value.is_finite() && (0.0..=f64::from(u32::MAX)).contains(&value) && value.fract() == 0.0
+}
+
+/// Parse `uri`'s query string, preserving repeated keys.
+fn parse_query(uri: &str) -> HashMap<String, Vec<String>> {
+    let qs = uri
+        .split_once('?')
+        .map_or("", |(_, query)| query.split('#').next().unwrap_or(query));
+    if qs.is_empty() {
+        return HashMap::new();
+    }
+    form_urlencoded::parse(qs.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .fold(HashMap::new(), |mut map, (k, v)| {
+            map.entry(k).or_default().push(v);
+            map
+        })
+}
+
+/// Look up one cookie in a raw `Cookie` header without parsing every cookie.
+///
+/// `parse_encoded` preserves actix's percent-decoding semantics for the
+/// matched value; if it rejects the pair, the raw value is returned.
+fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
+    cookie_header
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .find_map(|pair| {
+            let (key, raw_value) = pair.split_once('=')?;
+            if key.trim() != name {
+                return None;
+            }
+            Some(
+                Cookie::parse_encoded(pair)
+                    .map_or_else(|_| raw_value.trim().to_string(), |c| c.value().to_string()),
+            )
+        })
 }
 
 /// Convert Express-style path params (:param) to Actix-style ({param}).
@@ -841,6 +1083,55 @@ pub fn convert_path_params(path: &str) -> String {
     result
 }
 
+/// Validate an Actix path pattern before registration.
+///
+/// `ResourceDef::new` panics on an empty capture-group name (e.g. a stray
+/// `:` converted to `{}`) or a duplicate group; that panic happens inside an
+/// Actix worker after "Server running" was printed. Reject bad patterns at
+/// configuration time instead.
+fn validate_route_pattern(pattern: &str) -> Result<(), String> {
+    if !pattern.starts_with('/') {
+        return Err("route path must start with '/'".to_string());
+    }
+    if pattern.chars().any(char::is_control) {
+        return Err("route path must not contain control characters".to_string());
+    }
+    let mut seen = HashSet::new();
+    let mut chars = pattern.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if ch != '{' {
+            continue;
+        }
+        let rest = &pattern[index + 1..];
+        let Some(end) = rest.find('}') else {
+            return Err("route path has an unclosed '{'".to_string());
+        };
+        let spec = &rest[..end];
+        let name = spec.split(':').next().unwrap_or("");
+        if name.is_empty() {
+            return Err("route parameter name must not be empty".to_string());
+        }
+        if !name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!("invalid route parameter name '{name}'"));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(format!("duplicate route parameter '{name}'"));
+        }
+        // Skip the spec; the closing brace is consumed as a literal by the
+        // outer loop. Regex quantifiers such as `{2}` inside the spec are
+        // irrelevant to this name/duplicate validation.
+        for _ in 0..rest[..=end].chars().count() {
+            chars.next();
+        }
+    }
+    Ok(())
+}
+
 /// True when the path is a catch-all whose first segment is a wildcard
 /// (e.g. `/{_:.*}` or `/{name:.*}`). Such routes can match framework
 /// endpoints like `/docs` and `/openapi.json`, so they are registered
@@ -857,7 +1148,7 @@ fn register_http_route<T>(
     mut app: actix_web::App<T>,
     method: &str,
     path: &str,
-    handler_name: String,
+    meta: Arc<RouteMeta>,
 ) -> actix_web::App<T>
 where
     T: actix_web::dev::ServiceFactory<
@@ -872,7 +1163,7 @@ where
             app = app.route(
                 path,
                 web::get().to(move |req, state, payload| {
-                    handle_request(req, state, payload, handler_name.clone())
+                    handle_request(req, state, payload, Arc::clone(&meta))
                 }),
             );
         }
@@ -880,7 +1171,7 @@ where
             app = app.route(
                 path,
                 web::post().to(move |req, state, payload| {
-                    handle_request(req, state, payload, handler_name.clone())
+                    handle_request(req, state, payload, Arc::clone(&meta))
                 }),
             );
         }
@@ -888,7 +1179,7 @@ where
             app = app.route(
                 path,
                 web::put().to(move |req, state, payload| {
-                    handle_request(req, state, payload, handler_name.clone())
+                    handle_request(req, state, payload, Arc::clone(&meta))
                 }),
             );
         }
@@ -896,7 +1187,7 @@ where
             app = app.route(
                 path,
                 web::delete().to(move |req, state, payload| {
-                    handle_request(req, state, payload, handler_name.clone())
+                    handle_request(req, state, payload, Arc::clone(&meta))
                 }),
             );
         }
@@ -904,7 +1195,7 @@ where
             app = app.route(
                 path,
                 web::patch().to(move |req, state, payload| {
-                    handle_request(req, state, payload, handler_name.clone())
+                    handle_request(req, state, payload, Arc::clone(&meta))
                 }),
             );
         }
@@ -913,7 +1204,7 @@ where
                 path,
                 web::route().method(actix_web::http::Method::OPTIONS).to(
                     move |req, state, payload| {
-                        handle_request(req, state, payload, handler_name.clone())
+                        handle_request(req, state, payload, Arc::clone(&meta))
                     },
                 ),
             );
@@ -923,7 +1214,7 @@ where
                 path,
                 web::route().method(actix_web::http::Method::HEAD).to(
                     move |req, state, payload| {
-                        handle_request(req, state, payload, handler_name.clone())
+                        handle_request(req, state, payload, Arc::clone(&meta))
                     },
                 ),
             );
@@ -935,7 +1226,7 @@ where
                     app = app.route(
                         path,
                         web::route().method(method).to(move |req, state, payload| {
-                            handle_request(req, state, payload, handler_name.clone())
+                            handle_request(req, state, payload, Arc::clone(&meta))
                         }),
                     );
                 }
@@ -1017,6 +1308,7 @@ where
 fn build_route_app<T>(
     mut app: actix_web::App<T>,
     routes: &[RouteDefinition],
+    route_metas: &[Arc<RouteMeta>],
     ws_routes: &[WsRouteDefinition],
     sse_routes: &[SseRouteDefinition],
     static_routes: &[StaticRoute],
@@ -1030,21 +1322,18 @@ where
             InitError = (),
         >,
 {
-    let mut catch_all_routes: Vec<&RouteDefinition> = Vec::new();
-    let mut normal_routes: Vec<&RouteDefinition> = Vec::new();
-    for route in routes {
+    let mut catch_all_routes: Vec<(&RouteDefinition, &Arc<RouteMeta>)> = Vec::new();
+    let mut normal_routes: Vec<(&RouteDefinition, &Arc<RouteMeta>)> = Vec::new();
+    for (route, meta) in routes.iter().zip(route_metas) {
         if is_catch_all_path(&route.path) {
-            catch_all_routes.push(route);
+            catch_all_routes.push((route, meta));
         } else {
-            normal_routes.push(route);
+            normal_routes.push((route, meta));
         }
     }
 
-    for route in normal_routes {
-        let method = route.method.clone();
-        let path = route.path.clone();
-        let handler_name = route.handler_name.clone();
-        app = register_http_route(app, &method, &path, handler_name);
+    for (route, meta) in normal_routes {
+        app = register_http_route(app, &route.method, &route.path, Arc::clone(meta));
     }
 
     let mut catch_all_ws: Vec<&WsRouteDefinition> = Vec::new();
@@ -1076,8 +1365,10 @@ where
         // Guarded handler keeps the canonicalized path filter, index_file
         // and dotfile-hiding semantics, and answers GET + HEAD.
         let mount = format!("{url_path}/{{bolt_static_path:.*}}");
-        let dir_for_handler = dir_path.clone();
-        let root_for_handler = canonical_root.clone();
+        // Move (not clone) into the handler captures: neither value is
+        // used again in this iteration (clippy redundant_clone).
+        let dir_for_handler = dir_path;
+        let root_for_handler = canonical_root;
         let handler = move |req: HttpRequest, state: web::Data<AppState>| {
             let dir = dir_for_handler.clone();
             let root = root_for_handler.clone();
@@ -1086,19 +1377,15 @@ where
                     .peer_addr()
                     .map(|a| a.ip().to_string())
                     .unwrap_or_default();
-                let headers: std::collections::HashMap<String, String> = req
-                    .headers()
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        v.to_str()
-                            .ok()
-                            .map(|s| (k.as_str().to_lowercase(), s.to_string()))
-                    })
-                    .collect();
-                let ip_str = resolve_client_ip(&peer, &headers, &state.proxy_whitelist);
-                if let Ok(ip) = ip_str.parse::<std::net::IpAddr>()
-                    && !is_ip_allowed(ip, &state.ip_whitelist, &state.ip_blacklist)
-                {
+                let ip_str = resolve_client_ip(&peer, req.headers(), &state.proxy_networks);
+                // Fail closed like check_openapi_ip. The
+                // old `if let Ok(ip) = parse` shape skipped the check
+                // entirely when the address did not parse (peer_addr
+                // defaults to "", which never parses).
+                let parsed_ip = ip_str
+                    .parse::<std::net::IpAddr>()
+                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                if !is_ip_allowed(parsed_ip, &state.ip_whitelist, &state.ip_blacklist) {
                     return HttpResponse::Forbidden().body("Forbidden");
                 }
                 let rel: String = req
@@ -1184,11 +1471,8 @@ where
 
     // Catch-all routes are registered last so they do not shadow
     // framework endpoints (OpenAPI spec, docs UI) registered above.
-    for route in catch_all_routes {
-        let method = route.method.clone();
-        let path = route.path.clone();
-        let handler_name = route.handler_name.clone();
-        app = register_http_route(app, &method, &path, handler_name);
+    for (route, meta) in catch_all_routes {
+        app = register_http_route(app, &route.method, &route.path, Arc::clone(meta));
     }
 
     for ws_route in catch_all_ws {
@@ -1212,26 +1496,34 @@ async fn docs_ip_guard<B: actix_web::body::MessageBody + 'static>(
     req: actix_web::dev::ServiceRequest,
     next: actix_web::middleware::Next<B>,
 ) -> Result<actix_web::dev::ServiceResponse<actix_web::body::EitherBody<B>>, actix_web::Error> {
-    if req.path().starts_with("/docs/")
-        && let Some(state) = req.app_data::<web::Data<AppState>>()
-        && let Some(resp) = check_openapi_ip(req.request(), state)
-    {
-        return Ok(req.into_response(resp).map_into_right_body());
+    // Fail closed when AppState is missing on a
+    // docs path (misconfigured app) instead of letting the request
+    // through unchecked.
+    if req.path().starts_with("/docs/") {
+        match req.app_data::<web::Data<AppState>>() {
+            Some(state) => {
+                if let Some(resp) = check_openapi_ip(req.request(), state) {
+                    return Ok(req.into_response(resp).map_into_right_body());
+                }
+            }
+            None => {
+                return Ok(req
+                    .into_response(
+                        HttpResponse::InternalServerError().body("Internal Server Error"),
+                    )
+                    .map_into_right_body());
+            }
+        }
     }
     Ok(next.call(req).await?.map_into_left_body())
 }
 
 fn check_openapi_ip(req: &HttpRequest, state: &AppState) -> Option<HttpResponse> {
-    let headers: HashMap<String, String> = req
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
     let peer_addr = req
         .peer_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_default();
-    let client_ip_str = resolve_client_ip(&peer_addr, &headers, &state.proxy_whitelist);
+    let client_ip_str = resolve_client_ip(&peer_addr, req.headers(), &state.proxy_networks);
 
     if state.ip_whitelist.is_empty() && state.ip_blacklist.is_empty() {
         return None;
@@ -1256,51 +1548,73 @@ fn check_openapi_ip(req: &HttpRequest, state: &AppState) -> Option<HttpResponse>
     None
 }
 
-fn resolve_client_ip(
+/// Minimal header access shared by request headers and the temporary maps
+/// built by non-HTTP paths. Keeps `resolve_client_ip` generic without
+/// allocating a `HashMap` copy of every header.
+trait HeaderLookup {
+    fn header(&self, name: &str) -> Option<&str>;
+}
+
+impl HeaderLookup for HeaderMap {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.get(name).and_then(|value| value.to_str().ok())
+    }
+}
+
+impl HeaderLookup for HashMap<String, String> {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.get(name).map(std::string::String::as_str)
+    }
+}
+
+/// Parse the trusted-proxy strings once at listen time (or per call for the
+/// rarely used manual rate-limit API) instead of re-parsing CIDRs on every
+/// request and every `X-Forwarded-For` hop.
+fn parse_proxy_networks(whitelist: &[String]) -> Vec<IpNetwork> {
+    whitelist
+        .iter()
+        .filter_map(|entry| entry.parse().ok())
+        .collect()
+}
+
+fn resolve_client_ip<H: HeaderLookup>(
     peer_addr: &str,
-    headers: &HashMap<String, String>,
-    proxy_whitelist: &[String],
+    headers: &H,
+    proxy_networks: &[IpNetwork],
 ) -> String {
-    if proxy_whitelist.is_empty() {
+    if proxy_networks.is_empty() {
         return peer_addr.to_string();
     }
 
-    let is_trusted = proxy_whitelist.iter().any(|allowed| {
-        allowed.parse::<IpNetwork>().is_ok_and(|net| {
-            peer_addr
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| net.contains(ip))
-        })
-    });
+    let peer_ip = peer_addr.parse::<std::net::IpAddr>().ok();
+    let is_trusted = peer_ip.is_some_and(|ip| proxy_networks.iter().any(|net| net.contains(ip)));
 
     if is_trusted {
-        if let Some(forwarded) = headers.get("x-forwarded-for") {
-            let ips: Vec<&str> = forwarded
+        if let Some(forwarded) = headers.header("x-forwarded-for") {
+            let mut client_ip = peer_addr.to_string();
+            // Walk right-to-left: the rightmost entries were added by the
+            // closest (and therefore trusted) proxies.
+            for ip in forwarded
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .collect();
-
-            let mut client_ip = peer_addr.to_string();
-            for ip in ips.iter().rev() {
+                .rev()
+            {
                 // Stop the walk at the first unparseable entry — entries to the
                 // left are further away and less trustworthy.
                 let Ok(addr) = ip.parse::<std::net::IpAddr>() else {
                     break;
                 };
-                let is_trusted_proxy = proxy_whitelist.iter().any(|allowed| {
-                    allowed
-                        .parse::<IpNetwork>()
-                        .is_ok_and(|net| net.contains(addr))
-                });
                 client_ip = addr.to_string();
-                if !is_trusted_proxy {
+                if !proxy_networks.iter().any(|net| net.contains(addr)) {
                     break;
                 }
             }
-            return client_ip;
+            if !client_ip.is_empty() {
+                return client_ip;
+            }
         }
-        if let Some(real_ip) = headers.get("x-real-ip") {
+        if let Some(real_ip) = headers.header("x-real-ip") {
             let trimmed = real_ip.trim();
             // Only honor a parseable IP - garbage values
             // used to become the client identity for rate limits/IP lists.
@@ -1316,6 +1630,11 @@ fn resolve_client_ip(
 /// True while a server is listening. Security/session/cache
 /// configuration must not change under running workers; reset on stop so a
 /// restarted server can be reconfigured before its next listen.
+///
+/// Process-global, not per-server. That matches the
+/// single-VM architecture (one Ring VM thread serves every `HttpServer` in
+/// the process), but a second server object in the same process shares
+/// this gate: starting one server locks configuration for both.
 pub static SERVER_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -1395,6 +1714,12 @@ ring_func!(bolt_route, |p| {
     let method = ring_get_string!(p, 2);
     let path = ring_get_string!(p, 3);
     let handler_name = ring_get_string!(p, 4);
+
+    let actix_path = convert_path_params(path);
+    if let Err(message) = validate_route_pattern(&actix_path) {
+        ring_error!(p, &message);
+        return;
+    }
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -1482,6 +1807,19 @@ ring_func!(bolt_listen, |p| {
         return;
     }
 
+    // Define the default ringvm_errorhandler BEFORE
+    // taking the &mut alias below. ring_vm_runcode_str executes Ring
+    // code, which must never run while a mutable alias to the server is
+    // live (it could re-enter Bolt with the same pointer).
+    // SAFETY: shared read on the VM thread with no live &mut alias.
+    let has_error_handler = unsafe { (*ptr.cast::<HttpServer>()).error_handler.is_some() };
+    if !has_error_handler {
+        ring_vm_runcode_str(
+            p.cast::<ring_lang_rs::ffi::VM>(),
+            "func ringvm_errorhandler\nringvm_passerror()\n",
+        );
+    }
+
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     let start_failed = unsafe {
         let server = &mut *ptr.cast::<HttpServer>();
@@ -1493,7 +1831,10 @@ ring_func!(bolt_listen, |p| {
         let ws_routes = server.ws_routes.clone();
         let sse_routes = server.sse_routes.clone();
         let static_routes = server.static_routes.clone();
-        let before_handlers = server.before_handlers.clone();
+        let mut before_handlers = server.before_handlers.clone();
+        // `@use("name")` registers global middleware; run it after the
+        // anonymous @before handlers, before route-specific middleware.
+        before_handlers.extend(server.middlewares.iter().cloned());
         let after_handlers = server.after_handlers.clone();
         let cors = server.cors.clone();
         let compression = server.compression;
@@ -1504,14 +1845,8 @@ ring_func!(bolt_listen, |p| {
         let ws_client_rooms = Arc::clone(&server.ws_client_rooms);
         let ws_event = Arc::clone(&server.ws_event);
         let error_handler = server.error_handler.clone();
-        // When no @error() handler is registered, install a default
-        // ringvm_errorhandler that just calls ringvm_passerror().
-        if server.error_handler.is_none() {
-            ring_vm_runcode_str(
-                p.cast::<ring_lang_rs::ffi::VM>(),
-                "func ringvm_errorhandler\nringvm_passerror()\n",
-            );
-        }
+        // (The default ringvm_errorhandler is defined before this &mut
+        // scope, see above.)
         let sse_broadcast_channels = Arc::clone(&server.sse_broadcast_channels);
         let server_shutdown_rx = server.server_shutdown_tx.subscribe();
         let vm = Arc::clone(&server.vm);
@@ -1545,11 +1880,6 @@ ring_func!(bolt_listen, |p| {
         let ip_blacklist = server.config.ip_blacklist.clone();
         let request_timeout_ms = server.config.request_timeout_ms;
 
-        let route_limiters = Arc::new(DashMap::<
-            String,
-            Arc<governor::DefaultKeyedRateLimiter<String>>,
-        >::new());
-
         let old_cache = Arc::clone(&server.cache);
         server.cache = Arc::new(
             Cache::builder()
@@ -1558,7 +1888,8 @@ ring_func!(bolt_listen, |p| {
                 .build(),
         );
         for (k, v) in old_cache.iter() {
-            server.cache.insert((*k).clone(), v.clone());
+            // moka iter() yields owned values; no clone needed.
+            server.cache.insert((*k).clone(), v);
         }
 
         let old_sessions = Arc::clone(&server.sessions);
@@ -1572,8 +1903,11 @@ ring_func!(bolt_listen, |p| {
             server.sessions.insert((*k).clone(), Arc::clone(&v));
         }
 
+        // Close the env gate BEFORE System::new() spawns
+        // threads (the old store(false) ran after, leaving a window
+        // where set_var could race worker-thread env reads).
+        crate::modules::env::close_env_gate();
         let system = actix_web::rt::System::new();
-        crate::modules::env::ENV_SET_ALLOWED.store(false, std::sync::atomic::Ordering::SeqCst);
         SERVER_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
         let result = system.block_on(async {
             run_server(
@@ -1593,7 +1927,6 @@ ring_func!(bolt_listen, |p| {
                 ws_rooms,
                 ws_client_rooms,
                 ws_event,
-                route_limiters,
                 error_handler,
                 sse_broadcast_channels,
                 server_shutdown_rx,
@@ -1658,6 +1991,45 @@ fn take_previous_vm_thread(
     slot.take()
 }
 
+/// Call a Ring function by name without allocating a `CString` per call.
+///
+/// `ring_vm_callfunction` lowercases the name in place, so it needs a mutable,
+/// NUL-terminated buffer. Handler and middleware names are short, so a stack
+/// buffer avoids the heap allocation (plus the `CString` round-trip) that the
+/// `ring_vm_callfunction_str` wrapper performs on every request (once per
+/// middleware plus the handler itself).
+fn call_vm_function(vm_ptr: *mut c_void, name: &str) {
+    const STACK_NAME_MAX: usize = 128;
+
+    let bytes = name.as_bytes();
+    if bytes.contains(&0) {
+        return;
+    }
+    if bytes.len() < STACK_NAME_MAX {
+        let mut buffer = [0u8; STACK_NAME_MAX];
+        buffer[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: `buffer` is NUL-terminated (the rest is zero-initialized),
+        // mutable, and outlives the call. Ring only reads/lowercases it.
+        unsafe {
+            ring_lang_rs::ffi::ring_vm_callfunction(
+                vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                buffer.as_mut_ptr().cast(),
+            );
+        }
+    } else {
+        let mut buffer = Vec::with_capacity(bytes.len() + 1);
+        buffer.extend_from_slice(bytes);
+        buffer.push(0);
+        // SAFETY: as above; `buffer` is NUL-terminated and outlives the call.
+        unsafe {
+            ring_lang_rs::ffi::ring_vm_callfunction(
+                vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                buffer.as_mut_ptr().cast(),
+            );
+        }
+    }
+}
+
 /// Only invoke the error handler when the handler produced no response at
 /// all — headers-only responses are legitimate and must not be replaced.
 #[expect(
@@ -1703,7 +2075,6 @@ async fn run_server(
     ws_rooms: Arc<DashMap<String, HashSet<String>>>,
     ws_client_rooms: Arc<DashMap<String, HashSet<String>>>,
     ws_event: Arc<Mutex<Option<WsEventContext>>>,
-    route_limiters: Arc<DashMap<String, Arc<governor::DefaultKeyedRateLimiter<String>>>>,
     error_handler: Option<String>,
     sse_broadcast_channels: Arc<Mutex<HashMap<String, tokio::sync::broadcast::Sender<SseEvent>>>>,
     mut server_shutdown_rx: tokio::sync::broadcast::Receiver<()>,
@@ -1734,9 +2105,10 @@ async fn run_server(
     sse_max_subscribers: usize,
     request_id_uuid: bool,
 ) -> Result<(), std::io::Error> {
-    const MAX_LIMITER_KEYS: usize = 10_000;
     use rustls_pemfile::{certs, ec_private_keys, pkcs8_private_keys, rsa_private_keys};
     use std::io::BufReader;
+    // Parse trusted proxy CIDRs once instead of on every request/XFF hop.
+    let proxy_networks = parse_proxy_networks(&proxy_whitelist);
     // Wait for a previous VM thread to finish before spawning a new one on
     // the same vm_ptr (two threads calling the non-thread-safe VM would race).
     // Bind first so the mutex guard drops BEFORE the blocking join.
@@ -1754,7 +2126,6 @@ async fn run_server(
         let current_request = Arc::clone(&current_request);
         let current_response = Arc::clone(&current_response);
         let ws_event_for_vm = Arc::clone(&ws_event);
-        let routes_for_vm = routes.clone();
         let ws_routes_for_vm = ws_routes.clone();
         let error_handler_for_vm = error_handler.clone();
         let ws_event_aborted_for_vm = Arc::clone(&ws_event_aborted);
@@ -1793,7 +2164,7 @@ async fn run_server(
                     for work in http_batch {
                         if let VmWork::Http {
                             ctx,
-                            handler_name,
+                            meta,
                             response_tx,
                         } = work
                         {
@@ -1802,32 +2173,38 @@ async fn run_server(
                             if response_tx.is_closed() {
                                 continue;
                             }
-                            let handler_name_clone = handler_name.clone();
+                            let handler_name = &meta.handler_name;
                             // Effective because the release profile uses panic=unwind
                             // After a caught panic the VM may hold
                             // mid-call state; the error flag is cleared before the
                             // next dispatch.
+                            // Boundary: this catch_unwind wraps
+                            // ring_vm_callfunction from OUTSIDE. A panic inside a
+                            // ring_func callback unwinds through Ring C frames
+                            // first (ring-lang-rs does not wrap callbacks), so
+                            // ring_func bodies must not panic; they raise
+                            // ring_error instead. See Cargo.toml profile note.
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    // Fresh error state per request: Ring's passerror
-                                    // path leaves lActiveError set.
+                                    // INVARIANT: every
+                                    // handler dispatch must clear the VM error
+                                    // flag first (bolt_vm_clear_error_flag),
+                                    // so a previous request's passerror state
+                                    // cannot suppress this request's errors.
+                                    // Both dispatch sites (HTTP and WebSocket)
+                                    // follow this; new dispatch paths must too.
                                     // SAFETY: vm_ptr is the live VM, used only on this
                                     // thread while run_server is active.
                                     unsafe { bolt_vm_clear_error_flag(vm_ptr) };
                                     *current_request.lock() = Some(ctx);
                                     *current_response.lock() = None;
 
-                                    let route_def = routes_for_vm
-                                        .iter()
-                                        .find(|r| r.handler_name == handler_name_clone);
-
+                                    // Route metadata arrives with the work item:
+                                    // no scan of all routes on the VM thread.
                                     let mut aborted = false;
 
                                     for bh in &before_handlers {
-                                        ring_vm_callfunction_str(
-                                            vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
-                                            bh,
-                                        );
+                                        call_vm_function(vm_ptr, bh);
                                         {
                                             let guard = current_response.lock();
                                             if let Some(ref res) = *guard
@@ -1839,12 +2216,9 @@ async fn run_server(
                                         }
                                     }
 
-                                    if !aborted && let Some(rd) = route_def {
-                                        for bh in &rd.before_middleware {
-                                            ring_vm_callfunction_str(
-                                                vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
-                                                bh,
-                                            );
+                                    if !aborted {
+                                        for bh in &meta.before_middleware {
+                                            call_vm_function(vm_ptr, bh);
                                             {
                                                 let guard = current_response.lock();
                                                 if let Some(ref res) = *guard
@@ -1858,26 +2232,15 @@ async fn run_server(
                                     }
 
                                     if !aborted {
-                                        ring_vm_callfunction_str(
-                                            vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
-                                            &handler_name_clone,
-                                        );
+                                        call_vm_function(vm_ptr, handler_name);
                                     }
 
                                     if !aborted {
-                                        if let Some(rd) = route_def {
-                                            for ah in &rd.after_middleware {
-                                                ring_vm_callfunction_str(
-                                                    vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
-                                                    ah,
-                                                );
-                                            }
+                                        for ah in &meta.after_middleware {
+                                            call_vm_function(vm_ptr, ah);
                                         }
                                         for ah in &after_handlers {
-                                            ring_vm_callfunction_str(
-                                                vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
-                                                ah,
-                                            );
+                                            call_vm_function(vm_ptr, ah);
                                         }
                                     }
 
@@ -1886,10 +2249,7 @@ async fn run_server(
                                     if should_run_error_handler(&response)
                                         && let Some(ref eh) = error_handler_for_vm
                                     {
-                                        ring_vm_callfunction_str(
-                                            vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
-                                            eh,
-                                        );
+                                        call_vm_function(vm_ptr, eh);
                                         response = current_response.lock().take();
                                     }
 
@@ -1950,10 +2310,7 @@ async fn run_server(
                                     let mut aborted = false;
 
                                     for bh in &before_handlers {
-                                        ring_vm_callfunction_str(
-                                            vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
-                                            bh,
-                                        );
+                                        call_vm_function(vm_ptr, bh);
                                         if *ws_event_aborted_for_vm.lock() {
                                             aborted = true;
                                             *ws_event_aborted_for_vm.lock() = false;
@@ -1975,10 +2332,7 @@ async fn run_server(
                                     if !aborted && let Some(rd) = ws_route_def {
                                         for (hn, bh) in &rd.before_middleware {
                                             if hn == &handler_name_clone {
-                                                ring_vm_callfunction_str(
-                                                    vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
-                                                    bh,
-                                                );
+                                                call_vm_function(vm_ptr, bh);
                                                 if *ws_event_aborted_for_vm.lock() {
                                                     aborted = true;
                                                     *ws_event_aborted_for_vm.lock() = false;
@@ -1999,10 +2353,7 @@ async fn run_server(
                                     }
 
                                     if !aborted {
-                                        ring_vm_callfunction_str(
-                                            vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
-                                            &handler_name_clone,
-                                        );
+                                        call_vm_function(vm_ptr, &handler_name_clone);
                                         // The handler may abort its own event
                                         // via wsEventAbort.
                                         if *ws_event_aborted_for_vm.lock() {
@@ -2015,18 +2366,12 @@ async fn run_server(
                                         if let Some(rd) = ws_route_def {
                                             for (hn, ah) in &rd.after_middleware {
                                                 if hn == &handler_name_clone {
-                                                    ring_vm_callfunction_str(
-                                                        vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
-                                                        ah,
-                                                    );
+                                                    call_vm_function(vm_ptr, ah);
                                                 }
                                             }
                                         }
                                         for ah in &after_handlers {
-                                            ring_vm_callfunction_str(
-                                                vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
-                                                ah,
-                                            );
+                                            call_vm_function(vm_ptr, ah);
                                         }
                                     }
 
@@ -2048,19 +2393,21 @@ async fn run_server(
     };
     *vm_thread_lock() = Some(vm_thread_handle);
 
+    // Precompute per-route metadata once. Each request carries its own `Arc`,
+    // so constraints, rate limits and middleware never require scanning all
+    // routes (previously three linear scans per request).
+    let route_metas = Arc::new(build_route_metas(&routes));
+
     let state = AppState {
-        routes: routes.clone(),
         sse_broadcast_channels,
         vm_tx,
         ws_broadcast_tx,
         ws_clients,
         ws_rooms,
         ws_client_rooms,
-        route_limiters,
         ip_whitelist,
         ip_blacklist,
-        proxy_whitelist,
-        regex_cache: Arc::new(Mutex::new(HashMap::new())),
+        proxy_networks,
         body_size_limit: Arc::clone(&body_size_limit),
         session_secret,
         csrf_secret,
@@ -2081,20 +2428,22 @@ async fn run_server(
         request_id_uuid,
     };
 
-    let limiters_clone = Arc::clone(&state.route_limiters);
+    let limiters_clone = Arc::clone(&route_metas);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(300));
         loop {
             interval.tick().await;
-            for route in limiters_clone.iter() {
-                route.value().retain_recent();
-                if route.value().len() > MAX_LIMITER_KEYS {
-                    eprintln!(
-                        "[bolt] Rate limiter for '{}' has {} keys (cap {}), consider tightening window",
-                        route.key(),
-                        route.value().len(),
-                        MAX_LIMITER_KEYS
-                    );
+            for meta in limiters_clone.iter() {
+                if let Some(limiter) = meta.limiter.get() {
+                    limiter.retain_recent();
+                    if limiter.len() > MAX_LIMITER_KEYS {
+                        eprintln!(
+                            "[bolt] Rate limiter for '{}' has {} keys (cap {}), consider tightening window",
+                            meta.handler_name,
+                            limiter.len(),
+                            MAX_LIMITER_KEYS
+                        );
+                    }
                 }
             }
             rate_limit::rate_limit_cleanup_ip_map();
@@ -2111,6 +2460,7 @@ async fn run_server(
         let app = build_route_app(
             app,
             &routes,
+            &route_metas,
             &ws_routes,
             &sse_routes,
             &static_routes,
@@ -2182,7 +2532,9 @@ async fn run_server(
             .wrap(actix_web::middleware::from_fn(docs_ip_guard))
     })
     .keep_alive(Duration::from_secs(75))
-    .client_request_timeout(Duration::from_millis(request_timeout_ms))
+    .client_request_timeout(Duration::from_millis(client_request_timeout_ms(
+        request_timeout_ms,
+    )))
     .h1_allow_half_closed(false);
 
     let addr = format!("{host}:{port}");
@@ -2216,6 +2568,14 @@ async fn run_server(
         }
         *running_for_signal.lock() = false;
     };
+
+    if tls_config.enabled && (tls_config.cert_path.is_empty() || tls_config.key_path.is_empty()) {
+        *running.lock() = false;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "TLS enabled but certificate/key path is empty; refusing to serve plaintext",
+        ));
+    }
 
     if tls_config.enabled && !tls_config.cert_path.is_empty() && !tls_config.key_path.is_empty() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -2398,7 +2758,7 @@ async fn handle_request(
     req: HttpRequest,
     state: web::Data<AppState>,
     mut payload: web::Payload,
-    handler_name: String,
+    meta: Arc<RouteMeta>,
 ) -> HttpResponse {
     enum VmOutcome {
         Done(Option<PendingResponse>),
@@ -2411,32 +2771,11 @@ async fn handle_request(
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
 
-    if let Some(failed_param) = check_route_constraints(
-        &state.routes,
-        &handler_name,
-        &path_params,
-        &state.regex_cache,
-    ) {
+    if let Some(failed_param) = check_route_constraints(&meta, &path_params) {
         return HttpResponse::BadRequest()
             .content_type("text/plain; charset=utf-8")
             .body(format!("Invalid parameter: {failed_param}"));
     }
-
-    let headers: HashMap<String, String> = req
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
-
-    let cookies: HashMap<String, String> = req
-        .cookies()
-        .map(|cookies| {
-            cookies
-                .iter()
-                .map(|c| (c.name().to_string(), c.value().to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
 
     // Request id: process-tagged counter by default (~50ns); UUIDv4 (~262ns)
     // only when explicitly opted in via requestIdUuid().
@@ -2452,7 +2791,7 @@ async fn handle_request(
         .peer_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_default();
-    let client_ip_str = resolve_client_ip(&peer_addr, &headers, &state.proxy_whitelist);
+    let client_ip_str = resolve_client_ip(&peer_addr, req.headers(), &state.proxy_networks);
 
     if !state.ip_whitelist.is_empty() || !state.ip_blacklist.is_empty() {
         let parsed_ip = if client_ip_str == "::1" {
@@ -2474,9 +2813,75 @@ async fn handle_request(
         }
     }
 
-    let content_type = headers
-        .get("content-type")
-        .map_or("", std::string::String::as_str);
+    // Rate limit before reading the body: rejected clients must not force the
+    // server to allocate and parse their payload. IPv6 keys aggregate to /64
+    // so rotating source addresses can neither evade the limit nor grow the
+    // limiter map without bound.
+    if let Some((max_req, window_secs)) = meta.rate_limit
+        && !client_ip_str.is_empty()
+    {
+        if max_req == 0 {
+            return HttpResponse::TooManyRequests()
+                .insert_header(("X-Request-Id", request_id_str.clone()))
+                .insert_header(("Retry-After", window_secs.max(1).to_string()))
+                .body("Too Many Requests");
+        }
+        let limiter = meta
+            .limiter
+            .get_or_init(|| build_route_limiter(max_req, window_secs));
+        let key = rate_limit_key(&client_ip_str);
+        if limiter.len() >= MAX_LIMITER_KEYS {
+            // retain_recent is an O(n) sweep over
+            // every key; amortize it so a flood of new keys at the cap
+            // cannot force a full scan per request.
+            static LIMITER_SWEEP_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            if LIMITER_SWEEP_COUNTER
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .is_multiple_of(64)
+            {
+                limiter.retain_recent();
+            }
+            if limiter.len() >= MAX_LIMITER_KEYS {
+                return HttpResponse::TooManyRequests()
+                    .insert_header(("X-Request-Id", request_id_str.clone()))
+                    .insert_header(("Retry-After", window_secs.max(1).to_string()))
+                    .body("Too Many Requests");
+            }
+        }
+        let allowed = match key {
+            // `Borrowed` means the key is `client_ip_str` itself; reuse it
+            // instead of allocating a second `String` per request.
+            Cow::Borrowed(_) => limiter.check_key(&client_ip_str).is_ok(),
+            Cow::Owned(ref masked) => limiter.check_key(masked).is_ok(),
+        };
+        if !allowed {
+            return HttpResponse::TooManyRequests()
+                .insert_header(("X-Request-Id", request_id_str.clone()))
+                .body("Too Many Requests");
+        }
+    }
+
+    // Raw cookie header(s): parsed on demand by `$bolt.cookie()` and once for
+    // the session id, instead of eagerly building a map of every cookie.
+    let cookie_header = {
+        let mut out = String::new();
+        for value in req.headers().get_all(header::COOKIE) {
+            if let Ok(value) = value.to_str() {
+                if !out.is_empty() {
+                    out.push_str("; ");
+                }
+                out.push_str(value);
+            }
+        }
+        out
+    };
+
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
     let is_multipart = content_type.starts_with("multipart/form-data");
     let is_form_urlencoded = content_type.starts_with("application/x-www-form-urlencoded");
 
@@ -2519,15 +2924,26 @@ async fn handle_request(
                         .insert_header(("X-Request-Id", request_id_str.clone()))
                         .body("Bad Request");
                 };
-                data.extend_from_slice(&bytes);
-                field_size += bytes.len();
-                total_size += bytes.len();
-                if field_size > state.max_multipart_field_size {
+                // Check limits BEFORE buffering the chunk
+                // (the old order extended the buffer first, so the
+                // per-field limit was not a hard memory bound), with
+                // checked arithmetic on the accumulators.
+                let Some(new_field_size) = field_size.checked_add(bytes.len()) else {
+                    return HttpResponse::PayloadTooLarge()
+                        .insert_header(("X-Request-Id", request_id_str.clone()))
+                        .body("Multipart field too large");
+                };
+                if new_field_size > state.max_multipart_field_size {
                     return HttpResponse::PayloadTooLarge()
                         .insert_header(("X-Request-Id", request_id_str.clone()))
                         .body("Multipart field too large");
                 }
-                if total_size
+                let Some(new_total_size) = total_size.checked_add(bytes.len()) else {
+                    return HttpResponse::PayloadTooLarge()
+                        .insert_header(("X-Request-Id", request_id_str.clone()))
+                        .body("Payload Too Large");
+                };
+                if new_total_size
                     > state
                         .body_size_limit
                         .load(std::sync::atomic::Ordering::Relaxed)
@@ -2536,6 +2952,9 @@ async fn handle_request(
                         .insert_header(("X-Request-Id", request_id_str.clone()))
                         .body("Payload Too Large");
                 }
+                field_size = new_field_size;
+                total_size = new_total_size;
+                data.extend_from_slice(&bytes);
             }
 
             if let Some(fname) = filename {
@@ -2587,41 +3006,10 @@ async fn handle_request(
         (body_vec, Vec::new(), form)
     };
 
-    if let Some((max_req, window_secs)) = state
-        .routes
-        .iter()
-        .find(|r| r.handler_name == handler_name)
-        .and_then(|r| r.rate_limit)
-        && !client_ip_str.is_empty()
-    {
-        let limiter = state
-            .route_limiters
-            .entry(handler_name.clone())
-            .or_insert_with(|| {
-                let burst = NonZeroU32::new(max_req as u32)
-                    .unwrap_or_else(|| NonZeroU32::new(1).expect("one is non-zero"));
-                let max_req_u32 = (max_req as u32).max(1);
-                let window_nanos = Duration::from_secs(window_secs.max(1)).as_nanos();
-                let period_nanos = (window_nanos / u128::from(max_req_u32)).max(1) as u64;
-                let quota = Quota::with_period(Duration::from_nanos(period_nanos))
-                    .expect("period is clamped to at least one nanosecond")
-                    .allow_burst(burst);
-                Arc::new(RateLimiter::keyed(quota))
-            })
-            .clone();
-        if limiter.check_key(&client_ip_str).is_err() {
-            return HttpResponse::TooManyRequests()
-                .insert_header(("X-Request-Id", request_id_str.clone()))
-                .body("Too Many Requests");
-        }
-    }
-
     // Read and verify signed session ID to prevent fixation attacks
     let session_id = {
-        let raw_cookie = cookies
-            .get("__Host-BOLTSESSION")
-            .or_else(|| cookies.get("BOLTSESSION"))
-            .cloned();
+        let raw_cookie = cookie_value(&cookie_header, "__Host-BOLTSESSION")
+            .or_else(|| cookie_value(&cookie_header, "BOLTSESSION"));
 
         match raw_cookie {
             Some(signed) => sessions::verify_session_id(&signed, &state.session_secret)
@@ -2640,7 +3028,11 @@ async fn handle_request(
         // verbs like PURGE used to bypass CSRF verification).
         if is_state_changing(method.as_str()) {
             let csrf_token = {
-                let from_header = headers.get("x-csrf-token").cloned();
+                let from_header = req
+                    .headers()
+                    .get("x-csrf-token")
+                    .and_then(|value| value.to_str().ok())
+                    .map(std::string::ToString::to_string);
                 let from_form = form.get("_csrf").and_then(|v| v.first()).cloned();
                 from_header.or(from_form).unwrap_or_default()
             };
@@ -2652,19 +3044,6 @@ async fn handle_request(
         }
     }
 
-    let query_inner: HashMap<String, Vec<String>> = {
-        let qs = req.query_string().to_string();
-        if qs.is_empty() {
-            HashMap::new()
-        } else {
-            form_urlencoded::parse(qs.as_bytes())
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .fold(HashMap::new(), |mut map, (k, v)| {
-                    map.entry(k).or_default().push(v);
-                    map
-                })
-        }
-    };
     let ctx = RequestContext {
         id: request_id,
         request_id: request_id_str.clone(),
@@ -2672,21 +3051,22 @@ async fn handle_request(
         path: matched_path,
         uri: req.uri().to_string(),
         params: path_params,
-        query: query_inner,
+        query: OnceLock::new(),
         form,
-        headers,
-        cookies,
+        headers: req.headers().clone(),
+        cookie_header,
         body: body_bytes,
-        handler_name: handler_name.clone(),
+        handler_name: meta.handler_name.clone(),
         files,
         session_id,
         peer_addr,
+        client_ip: client_ip_str,
     };
 
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     let vm_req = VmWork::Http {
         ctx,
-        handler_name: handler_name.clone(),
+        meta,
         response_tx,
     };
 
@@ -2759,7 +3139,9 @@ async fn handle_request(
             builder.insert_header(("X-Request-Id", request_id_str.clone()));
             builder.insert_header(("ETag", etag.clone()));
             for cookie in &cookies {
-                builder.append_header((header::SET_COOKIE, cookie.clone()));
+                if let Ok(value) = HeaderValue::from_str(cookie) {
+                    builder.append_header((header::SET_COOKIE, value));
+                }
             }
             return builder.finish();
         }
@@ -2770,15 +3152,27 @@ async fn handle_request(
                 builder.insert_header(("X-Request-Id", request_id_str.clone()));
 
                 for (key, value) in headers {
-                    let key_lower = key.to_lowercase();
-                    if BLOCKED_RESPONSE_HEADERS.contains(&key_lower.as_str()) {
+                    if BLOCKED_RESPONSE_HEADERS
+                        .iter()
+                        .any(|blocked| key.eq_ignore_ascii_case(blocked))
+                    {
                         continue;
                     }
-                    builder.insert_header((key, value));
+                    // Drop invalid handler-supplied header names/values rather
+                    // than letting actix turn one bad header into a 500 (the
+                    // file branch already validates this way).
+                    if let (Ok(name), Ok(value)) = (
+                        HeaderName::try_from(key.as_str()),
+                        HeaderValue::from_str(&value),
+                    ) {
+                        builder.insert_header((name, value));
+                    }
                 }
 
                 for cookie in cookies {
-                    builder.append_header((header::SET_COOKIE, cookie));
+                    if let Ok(value) = HeaderValue::from_str(&cookie) {
+                        builder.append_header((header::SET_COOKIE, value));
+                    }
                 }
 
                 builder.body(b)
@@ -2792,30 +3186,28 @@ async fn handle_request(
                         .map_into_boxed_body();
                     let headers_mut = resp.headers_mut();
 
-                    if let Ok(val) = actix_web::http::header::HeaderValue::from_str(&request_id_str)
-                    {
-                        headers_mut.insert(
-                            actix_web::http::header::HeaderName::from_static("x-request-id"),
-                            val,
-                        );
+                    if let Ok(val) = HeaderValue::from_str(&request_id_str) {
+                        headers_mut.insert(HeaderName::from_static("x-request-id"), val);
                     }
 
                     for (key, value) in headers {
-                        let key_lower = key.to_lowercase();
-                        if BLOCKED_RESPONSE_HEADERS.contains(&key_lower.as_str()) {
+                        if BLOCKED_RESPONSE_HEADERS
+                            .iter()
+                            .any(|blocked| key.eq_ignore_ascii_case(blocked))
+                        {
                             continue;
                         }
                         if let (Ok(k), Ok(v)) = (
-                            actix_web::http::header::HeaderName::try_from(key.as_str()),
-                            actix_web::http::header::HeaderValue::from_str(&value),
+                            HeaderName::try_from(key.as_str()),
+                            HeaderValue::from_str(&value),
                         ) {
                             headers_mut.insert(k, v);
                         }
                     }
 
                     for cookie in cookies {
-                        if let Ok(v) = actix_web::http::header::HeaderValue::from_str(&cookie) {
-                            headers_mut.append(actix_web::http::header::SET_COOKIE, v);
+                        if let Ok(v) = HeaderValue::from_str(&cookie) {
+                            headers_mut.append(header::SET_COOKIE, v);
                         }
                     }
 
@@ -2992,8 +3384,8 @@ ring_func!(bolt_req_query, |p| {
         let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
-            let value = ctx
-                .query
+            let query = ctx.query.get_or_init(|| parse_query(&ctx.uri));
+            let value = query
                 .get(name)
                 .and_then(|vals| vals.first())
                 .map_or("", std::string::String::as_str);
@@ -3022,11 +3414,12 @@ ring_func!(bolt_req_query_all, |p| {
         let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         let list = ring_new_list!(p);
-        if let Some(ref ctx) = *guard
-            && let Some(vals) = ctx.query.get(name)
-        {
-            for v in vals {
-                ring_list_addstring_str(list, v);
+        if let Some(ref ctx) = *guard {
+            let query = ctx.query.get_or_init(|| parse_query(&ctx.uri));
+            if let Some(vals) = query.get(name) {
+                for v in vals {
+                    ring_list_addstring_str(list, v);
+                }
             }
         }
         ring_ret_list!(p, list);
@@ -3044,7 +3437,7 @@ ring_func!(bolt_req_header, |p| {
         return;
     }
 
-    let name = ring_get_string!(p, 2).to_lowercase();
+    let name = ring_get_string!(p, 2);
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
@@ -3053,8 +3446,9 @@ ring_func!(bolt_req_header, |p| {
         if let Some(ref ctx) = *guard {
             let value = ctx
                 .headers
-                .get(&name)
-                .map_or("", std::string::String::as_str);
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
             ring_ret_string!(p, value);
         } else {
             ring_ret_string!(p, "");
@@ -3184,10 +3578,7 @@ ring_func!(bolt_req_client_ip, |p| {
         let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
-            ring_ret_string!(
-                p,
-                &resolve_client_ip(&ctx.peer_addr, &ctx.headers, &server.config.proxy_whitelist)
-            );
+            ring_ret_string!(p, &ctx.client_ip);
         } else {
             ring_ret_string!(p, "");
         }
@@ -3213,6 +3604,17 @@ ring_func!(bolt_static, |p| {
 
     let url_path = ring_get_string!(p, 2);
     let dir_path = ring_get_string!(p, 3);
+    if !url_path.starts_with('/')
+        || url_path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '{' | '}' | ':' | '*'))
+    {
+        ring_error!(
+            p,
+            "static: url path must start with '/' and contain no pattern characters"
+        );
+        return;
+    }
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -3320,11 +3722,8 @@ ring_func!(bolt_req_cookie, |p| {
         let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
-            let value = ctx
-                .cookies
-                .get(name)
-                .map_or("", std::string::String::as_str);
-            ring_ret_string!(p, value);
+            let value = cookie_value(&ctx.cookie_header, name).unwrap_or_default();
+            ring_ret_string!(p, &value);
         } else {
             ring_ret_string!(p, "");
         }
@@ -3377,7 +3776,13 @@ ring_func!(bolt_set_cookie, |p| {
         server.tls.enabled || server.config.force_secure_cookies
     };
     let mut options = options;
-    if force_secure && !options.to_ascii_lowercase().contains("secure") {
+    // Parse `;` attribute tokens instead of a
+    // substring search, which matched unrelated values like
+    // "Path=/secure-zone" or a custom attribute containing "secure".
+    let has_secure_attr = options
+        .split(';')
+        .any(|attr| attr.trim().eq_ignore_ascii_case("secure"));
+    if force_secure && !has_secure_attr {
         options.push_str("; Secure");
     }
 
@@ -3512,19 +3917,19 @@ ring_func!(bolt_set_header, |p| {
     let name = ring_get_string!(p, 2);
     let value = ring_get_string!(p, 3);
 
-    // Reject CR/LF/NUL at the boundary so they can never be
-    // injected into the response (actix would otherwise 500 at send time).
-    // Header names must be non-empty ASCII graphic (token chars). Answers
-    // 400 directly and returns 0 so callers can branch on the result.
-    if name.is_empty()
-        || !name.bytes().all(|b| b.is_ascii_graphic())
-        || value.contains(['\r', '\n', '\0'])
-    {
+    // Reject invalid header names and
+    // values at the boundary so they can never be injected into the
+    // response (actix would otherwise 500 at send time). Names must be
+    // RFC 9110 tchar (the old ASCII-graphic check accepted separators
+    // like ':' and '('); values use the shared header-value check.
+    // Answers 400 directly and returns 0 so callers can branch on the
+    // result. Headers/cookies set earlier survive.
+    if !response::valid_header_name(name) || !response::valid_header_value(value) {
         // SAFETY: ptr is a live HttpServer cpointer (checked above); no lock
         // guards or &mut aliases are live across this block.
         unsafe {
             let server = &*(ptr.cast::<HttpServer>());
-            let mut headers = HashMap::new();
+            let (mut headers, cookies) = PendingResponse::take_existing(&server.current_response);
             headers.insert(
                 "content-type".to_string(),
                 "text/plain; charset=utf-8".to_string(),
@@ -3532,9 +3937,9 @@ ring_func!(bolt_set_header, |p| {
             *server.current_response.lock() = Some(PendingResponse {
                 status: 400,
                 headers,
-                cookies: Vec::new(),
+                cookies,
                 body: ResponseBody::Bytes(
-                    b"header: invalid name or value (CR/LF/NUL rejected)".to_vec(),
+                    b"header: invalid name or value (control characters rejected)".to_vec(),
                 ),
                 only_headers: false,
             });
@@ -3635,6 +4040,13 @@ ring_func!(bolt_tls, |p| {
 
     let cert_path = ring_get_string!(p, 2);
     let key_path = ring_get_string!(p, 3);
+    if cert_path.is_empty() || key_path.is_empty() {
+        ring_error!(
+            p,
+            "enableTls: certificate and key paths must both be non-empty"
+        );
+        return;
+    }
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -3717,7 +4129,15 @@ ring_func!(bolt_set_body_limit, |p| {
         return;
     }
 
-    let bytes = ring_get_number!(p, 2) as usize;
+    let bytes = ring_get_number!(p, 2);
+    if !valid_config_count(bytes) {
+        ring_error!(
+            p,
+            "bodyLimit: bytes must be a finite number between 0 and 4294967295"
+        );
+        return;
+    }
+    let bytes = bytes as usize;
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -3733,6 +4153,16 @@ ring_func!(bolt_set_body_limit, |p| {
 
 /// bolt_set_multipart_field_count_limit(server, max_fields) → set max multipart fields
 ring_func!(bolt_set_multipart_field_count_limit, |p| {
+    // Multipart limits are copied into AppState at listen time; changing
+    // them while the server runs would silently have no effect.
+    if SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -3742,7 +4172,15 @@ ring_func!(bolt_set_multipart_field_count_limit, |p| {
         return;
     }
 
-    let max_fields = ring_get_number!(p, 2) as usize;
+    let max_fields = ring_get_number!(p, 2);
+    if !valid_config_count(max_fields) {
+        ring_error!(
+            p,
+            "multipartFieldLimit: fields must be a finite number between 0 and 4294967295"
+        );
+        return;
+    }
+    let max_fields = max_fields as usize;
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -3756,6 +4194,16 @@ ring_func!(bolt_set_multipart_field_count_limit, |p| {
 
 /// bolt_set_multipart_field_size_limit(server, bytes) → set max bytes per multipart field
 ring_func!(bolt_set_multipart_field_size_limit, |p| {
+    // Multipart limits are copied into AppState at listen time; changing
+    // them while the server runs would silently have no effect.
+    if SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -3765,7 +4213,15 @@ ring_func!(bolt_set_multipart_field_size_limit, |p| {
         return;
     }
 
-    let max_bytes = ring_get_number!(p, 2) as usize;
+    let max_bytes = ring_get_number!(p, 2);
+    if !valid_config_count(max_bytes) {
+        ring_error!(
+            p,
+            "multipartFieldSizeLimit: bytes must be a finite number between 0 and 4294967295"
+        );
+        return;
+    }
+    let max_bytes = max_bytes as usize;
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -3797,7 +4253,15 @@ ring_func!(bolt_set_session_capacity, |p| {
         return;
     }
 
-    let capacity = ring_get_number!(p, 2) as u64;
+    let capacity = ring_get_number!(p, 2);
+    if !valid_config_count(capacity) {
+        ring_error!(
+            p,
+            "sessionCapacity: entries must be a finite number between 0 and 4294967295"
+        );
+        return;
+    }
+    let capacity = capacity as u64;
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -3882,7 +4346,15 @@ ring_func!(bolt_set_session_ttl, |p| {
         return;
     }
 
-    let seconds = ring_get_number!(p, 2) as u64;
+    let seconds = ring_get_number!(p, 2);
+    if !valid_config_count(seconds) {
+        ring_error!(
+            p,
+            "sessionTTL: seconds must be a finite number between 0 and 4294967295"
+        );
+        return;
+    }
+    let seconds = seconds as u64;
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -3913,7 +4385,15 @@ ring_func!(bolt_set_cache_capacity, |p| {
         return;
     }
 
-    let capacity = ring_get_number!(p, 2) as u64;
+    let capacity = ring_get_number!(p, 2);
+    if !valid_config_count(capacity) {
+        ring_error!(
+            p,
+            "cacheCapacity: entries must be a finite number between 0 and 4294967295"
+        );
+        return;
+    }
+    let capacity = capacity as u64;
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -3944,7 +4424,15 @@ ring_func!(bolt_set_cache_ttl, |p| {
         return;
     }
 
-    let seconds = ring_get_number!(p, 2) as u64;
+    let seconds = ring_get_number!(p, 2);
+    if !valid_config_count(seconds) {
+        ring_error!(
+            p,
+            "cacheTTL: seconds must be a finite number between 0 and 4294967295"
+        );
+        return;
+    }
+    let seconds = seconds as u64;
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -4032,11 +4520,15 @@ ring_func!(bolt_proxy_whitelist, |p| {
     }
 
     let ip = ring_get_string!(p, 2);
+    let Ok(network) = ip.parse::<IpNetwork>() else {
+        ring_error!(p, "proxyWhitelist: invalid IP/CIDR");
+        return;
+    };
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
         let server = &mut *ptr.cast::<HttpServer>();
-        server.config.proxy_whitelist.push(ip.to_string());
+        server.config.proxy_whitelist.push(network.to_string());
     }
 
     ring_ret_number!(p, 1.0);
@@ -4053,7 +4545,15 @@ ring_func!(bolt_ws_max_connections, |p| {
         return;
     }
 
-    let max = ring_get_number!(p, 2) as usize;
+    let max = ring_get_number!(p, 2);
+    if !valid_config_count(max) {
+        ring_error!(
+            p,
+            "wsMaxConnections: max must be a finite number between 0 and 4294967295"
+        );
+        return;
+    }
+    let max = max as usize;
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -4075,7 +4575,15 @@ ring_func!(bolt_ws_max_per_ip, |p| {
         return;
     }
 
-    let max = ring_get_number!(p, 2) as usize;
+    let max = ring_get_number!(p, 2);
+    if !valid_config_count(max) {
+        ring_error!(
+            p,
+            "wsMaxPerIp: max must be a finite number between 0 and 4294967295"
+        );
+        return;
+    }
+    let max = max as usize;
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -4217,19 +4725,9 @@ ring_func!(bolt_validate_param, |p| {
         if let Some(ref ctx) = *request_guard {
             let param_key = param_name.to_string();
             if let Some(value) = ctx.params.get(&param_key) {
-                // Compile without holding the cache lock.
-                let cached = {
-                    let cache = server.regex_cache.lock();
-                    cache.get(pattern).cloned()
-                };
-                let re = if let Some(re) = cached {
-                    re
-                } else {
-                    let compiled = regex::Regex::new(pattern).unwrap_or_else(|_| {
-                        regex::Regex::new("^$").expect("literal fallback regex always compiles")
-                    });
-                    let mut cache = server.regex_cache.lock();
-                    cache.entry(pattern.to_string()).or_insert(compiled).clone()
+                let Some(re) = compile_cached_regex(pattern) else {
+                    ring_ret_number!(p, 0.0);
+                    return;
                 };
                 if re.is_match(value) {
                     ring_ret_number!(p, 1.0);
@@ -4243,9 +4741,6 @@ ring_func!(bolt_validate_param, |p| {
     }
 });
 
-static VALIDATE_REGEX_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, regex::Regex>>> =
-    std::sync::OnceLock::new();
-
 /// bolt_validate_regex(value, regex_pattern) → validate any string against regex
 ring_func!(bolt_validate_regex, |p| {
     ring_check_paracount!(p, 2);
@@ -4255,25 +4750,9 @@ ring_func!(bolt_validate_regex, |p| {
     let value = ring_get_string!(p, 1);
     let pattern = ring_get_string!(p, 2);
 
-    let cache = VALIDATE_REGEX_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let re = {
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = guard.get(pattern) {
-            cached.clone()
-        } else if let Ok(re) = regex::RegexBuilder::new(pattern)
-            .size_limit(1_000_000)
-            .dfa_size_limit(1_000_000)
-            .build()
-        {
-            let cloned = re.clone();
-            guard.insert(pattern.to_string(), re);
-            cloned
-        } else {
-            ring_ret_number!(p, 0.0);
-            return;
-        }
+    let Some(re) = compile_cached_regex(pattern) else {
+        ring_ret_number!(p, 0.0);
+        return;
     };
 
     if re.is_match(value) {
@@ -4314,11 +4793,7 @@ pub fn is_ip_allowed(
             && ip.is_loopback()
             && ip_matches(std::net::IpAddr::from([127, 0, 0, 1]), blacklist));
 
-    if blacklisted {
-        return false;
-    }
-
-    true
+    !blacklisted
 }
 
 #[cfg(test)]
@@ -4334,11 +4809,23 @@ mod tests {
     }
 
     #[test]
+    fn test_moka_zero_capacity_stores_nothing() {
+        // Capacity 0 passes valid_config_count and
+        // reaches moka max_capacity(0) at listen time. Pin the behavior:
+        // it must not panic, and nothing is retained.
+        let cache: moka::sync::Cache<String, String> =
+            moka::sync::Cache::builder().max_capacity(0).build();
+        cache.insert("k".to_string(), "v".to_string());
+        cache.run_pending_tasks();
+        assert!(cache.get("k").is_none());
+    }
+
+    #[test]
     fn test_xrealip_must_parse() {
         // Unparseable X-Real-IP must fall back to the peer address.
         let mut h = std::collections::HashMap::new();
         h.insert("x-real-ip".to_string(), "not-an-ip".to_string());
-        let wl = vec!["127.0.0.1/32".to_string()];
+        let wl = super::parse_proxy_networks(&["127.0.0.1/32".to_string()]);
         assert_eq!(resolve_client_ip("127.0.0.1", &h, &wl), "127.0.0.1");
         h.insert("x-real-ip".to_string(), "9.9.9.9".to_string());
         assert_eq!(resolve_client_ip("127.0.0.1", &h, &wl), "9.9.9.9");
@@ -4472,8 +4959,93 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_route_pattern_rejects_empty_and_duplicate_params() {
+        for (path, expected) in [
+            ("/{}", "empty"),
+            ("/users/{}", "empty"),
+            ("/users/{id}/{id}", "duplicate"),
+            ("/{9bad}", "invalid"),
+            ("/unclosed/{id", "unclosed"),
+            ("users/{id}", "start"),
+        ] {
+            let err = validate_route_pattern(path).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "{path}: expected {expected:?} in {err:?}"
+            );
+        }
+        assert!(validate_route_pattern("/users/{id}").is_ok());
+        assert!(validate_route_pattern("/files/{path:.*}").is_ok());
+        assert!(validate_route_pattern("/users/{id}/posts/{pid}").is_ok());
+    }
+
+    #[test]
+    fn test_rate_limit_key_keeps_ipv4_and_mapped_addresses() {
+        assert_eq!(rate_limit_key("1.2.3.4"), "1.2.3.4");
+        assert_eq!(rate_limit_key("::ffff:1.2.3.4"), "1.2.3.4");
+        // Real IPv6 is aggregated to its /64.
+        assert_eq!(rate_limit_key("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::/64");
+        assert_eq!(rate_limit_key("2001:db8:1:2:ffff::1"), "2001:db8:1:2::/64");
+        assert_eq!(rate_limit_key("not-an-ip"), "not-an-ip");
+    }
+
+    #[test]
+    fn test_valid_config_count_requires_integers() {
+        assert!(valid_config_count(0.0));
+        assert!(valid_config_count(1024.0));
+        assert!(!valid_config_count(1.5));
+        assert!(!valid_config_count(-1.0));
+        assert!(!valid_config_count(f64::NAN));
+        assert!(!valid_config_count(f64::INFINITY));
+    }
+
+    #[test]
+    fn test_cookie_value_percent_decodes() {
+        assert_eq!(cookie_value("x=%41%42", "x").as_deref(), Some("AB"));
+        assert_eq!(cookie_value("a=1; b=2", "b").as_deref(), Some("2"));
+        assert_eq!(cookie_value("a=1", "missing"), None);
+        // Malformed percent escapes fall back to the raw value.
+        assert_eq!(cookie_value("x=%ZZ", "x").as_deref(), Some("%ZZ"));
+    }
+
+    #[test]
+    fn test_client_request_timeout_is_capped() {
+        assert_eq!(client_request_timeout_ms(30_000), 30_000);
+        assert_eq!(
+            client_request_timeout_ms(MAX_CLIENT_REQUEST_TIMEOUT_MS),
+            60_000
+        );
+        assert_eq!(client_request_timeout_ms(31_557_600_000), 60_000);
+    }
+
+    #[test]
+    fn test_add_constraint_applies_to_every_route_with_handler() {
+        let mut server = HttpServer::new(std::ptr::null_mut());
+        server.add_route("GET", "/a/:id", "shared");
+        server.add_route("GET", "/b/:id", "shared");
+        server.add_route("GET", "/other/:id", "other");
+
+        assert!(server.add_constraint("shared", "id", r"^\d+$"));
+        assert!(!server.add_constraint("missing", "id", r"^\d+$"));
+
+        for route in server.routes.iter().filter(|r| r.handler_name == "shared") {
+            assert_eq!(
+                route.constraints.len(),
+                1,
+                "{} lacks constraint",
+                route.path
+            );
+        }
+        let other = server
+            .routes
+            .iter()
+            .find(|r| r.handler_name == "other")
+            .unwrap();
+        assert_eq!(other.constraints, Vec::<(String, String)>::new());
+    }
+
+    #[test]
     fn test_check_route_constraints_match() {
-        let cache = Arc::new(Mutex::new(HashMap::new()));
         let routes = [RouteDefinition {
             method: "GET".into(),
             path: "/users/{id}".into(),
@@ -4485,18 +5057,15 @@ mod tests {
             before_middleware: vec![],
             after_middleware: vec![],
         }];
+        let metas = build_route_metas(&routes);
 
         let mut params = HashMap::new();
         params.insert("id".into(), "42".into());
-        assert_eq!(
-            check_route_constraints(&routes, "get_user", &params, &cache),
-            None
-        );
+        assert_eq!(check_route_constraints(&metas[0], &params), None);
     }
 
     #[test]
     fn test_check_route_constraints_no_match() {
-        let cache = Arc::new(Mutex::new(HashMap::new()));
         let routes = [RouteDefinition {
             method: "GET".into(),
             path: "/users/{id}".into(),
@@ -4508,18 +5077,18 @@ mod tests {
             before_middleware: vec![],
             after_middleware: vec![],
         }];
+        let metas = build_route_metas(&routes);
 
         let mut params = HashMap::new();
         params.insert("id".into(), "abc".into());
         assert_eq!(
-            check_route_constraints(&routes, "get_user", &params, &cache),
+            check_route_constraints(&metas[0], &params),
             Some("id".into())
         );
     }
 
     #[test]
     fn test_check_route_constraints_no_matching_route() {
-        let cache = Arc::new(Mutex::new(HashMap::new()));
         let routes = [RouteDefinition {
             method: "GET".into(),
             path: "/users/{id}".into(),
@@ -4531,17 +5100,14 @@ mod tests {
             before_middleware: vec![],
             after_middleware: vec![],
         }];
+        let metas = build_route_metas(&routes);
 
         let params = HashMap::new();
-        assert_eq!(
-            check_route_constraints(&routes, "unknown_handler", &params, &cache),
-            None
-        );
+        assert_eq!(check_route_constraints(&metas[0], &params), None);
     }
 
     #[test]
     fn test_check_route_constraints_missing_param() {
-        let cache = Arc::new(Mutex::new(HashMap::new()));
         let routes = [RouteDefinition {
             method: "GET".into(),
             path: "/users/{id}".into(),
@@ -4553,17 +5119,14 @@ mod tests {
             before_middleware: vec![],
             after_middleware: vec![],
         }];
+        let metas = build_route_metas(&routes);
 
         let params = HashMap::new();
-        assert_eq!(
-            check_route_constraints(&routes, "get_user", &params, &cache),
-            None
-        );
+        assert_eq!(check_route_constraints(&metas[0], &params), None);
     }
 
     #[test]
     fn test_check_route_constraints_multiple() {
-        let cache = Arc::new(Mutex::new(HashMap::new()));
         let routes = [RouteDefinition {
             method: "GET".into(),
             path: "/users/{uid}/posts/{pid}".into(),
@@ -4578,18 +5141,16 @@ mod tests {
             before_middleware: vec![],
             after_middleware: vec![],
         }];
+        let metas = build_route_metas(&routes);
 
         let mut params = HashMap::new();
         params.insert("uid".into(), "123".into());
         params.insert("pid".into(), "hello".into());
-        assert_eq!(
-            check_route_constraints(&routes, "get_post", &params, &cache),
-            None
-        );
+        assert_eq!(check_route_constraints(&metas[0], &params), None);
 
         params.insert("pid".into(), "1234".into());
         assert_eq!(
-            check_route_constraints(&routes, "get_post", &params, &cache),
+            check_route_constraints(&metas[0], &params),
             Some("pid".into())
         );
     }
@@ -4919,15 +5480,16 @@ mod tests {
             path: "/users/1".into(),
             uri: "/users/1".into(),
             params: HashMap::new(),
-            query: HashMap::new(),
+            query: OnceLock::new(),
             form: HashMap::new(),
-            headers: HashMap::new(),
-            cookies: HashMap::new(),
+            headers: HeaderMap::new(),
+            cookie_header: String::new(),
             body: vec![],
             handler_name: "get_user".into(),
             files: vec![],
             session_id: String::new(),
             peer_addr: "127.0.0.1:1234".into(),
+            client_ip: "127.0.0.1".into(),
         };
         assert_eq!(ctx.id, 1);
         assert_eq!(ctx.method, "GET");
@@ -5269,13 +5831,26 @@ mod tests {
 
     use actix_web::{App, test as aw_test, web};
 
+    /// Minimal route metadata for direct `.to()` test handlers, which are not
+    /// registered through `RouteDefinition`.
+    fn direct_route_meta() -> Arc<RouteMeta> {
+        Arc::new(RouteMeta {
+            handler_name: "direct".to_string(),
+            constraints: Vec::new(),
+            rate_limit: None,
+            before_middleware: Vec::new(),
+            after_middleware: Vec::new(),
+            limiter: OnceLock::new(),
+        })
+    }
+
     /// Direct test handler for .`to()` usage (4 params, no `handler_name`)
     async fn test_handle_request_direct(
         req: actix_web::HttpRequest,
         state: web::Data<AppState>,
         payload: web::Payload,
     ) -> actix_web::HttpResponse {
-        test_handle_request_core(req, state, payload, "direct".to_string()).await
+        test_handle_request_core(req, state, payload, direct_route_meta()).await
     }
 
     #[expect(
@@ -5286,7 +5861,7 @@ mod tests {
         req: actix_web::HttpRequest,
         state: web::Data<AppState>,
         _payload: web::Payload,
-        handler_name: String,
+        meta: Arc<RouteMeta>,
     ) -> actix_web::HttpResponse {
         // Build a minimal response using the same logic as handle_request
         // but skipping the VM channel entirely
@@ -5296,12 +5871,7 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
 
-        if let Some(failed_param) = check_route_constraints(
-            &state.routes,
-            &handler_name,
-            &path_params,
-            &state.regex_cache,
-        ) {
+        if let Some(failed_param) = check_route_constraints(&meta, &path_params) {
             return actix_web::HttpResponse::BadRequest()
                 .content_type("text/plain; charset=utf-8")
                 .body(format!("Invalid parameter: {failed_param}"));
@@ -5388,20 +5958,18 @@ mod tests {
             .body(response_body.to_string())
     }
 
-    fn build_test_app_state(routes: Vec<RouteDefinition>) -> AppState {
+    fn build_test_app_state() -> AppState {
         let (vm_tx, _vm_rx) = tokio::sync::mpsc::channel::<VmWork>(256);
         AppState {
-            routes,
             sse_broadcast_channels: Arc::new(Mutex::new(HashMap::new())),
             vm_tx,
             ws_broadcast_tx: tokio::sync::broadcast::channel(10).0,
             ws_clients: Arc::new(DashMap::new()),
             ws_rooms: Arc::new(DashMap::new()),
             ws_client_rooms: Arc::new(DashMap::new()),
-            route_limiters: Arc::new(DashMap::new()),
             ip_whitelist: Vec::new(),
             ip_blacklist: Vec::new(),
-            regex_cache: Arc::new(Mutex::new(HashMap::new())),
+            proxy_networks: Vec::new(),
             body_size_limit: Arc::new(std::sync::atomic::AtomicUsize::new(50 * 1024 * 1024)),
             session_secret: String::new(),
             csrf_secret: None,
@@ -5414,7 +5982,6 @@ mod tests {
             ws_max_connections: 1000,
             ws_max_per_ip: 10,
             ws_message_rate_limit: 100,
-            proxy_whitelist: Vec::new(),
             sse_routes: Vec::new(),
             ws_dropped_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sse_subscriber_counts: Arc::new(DashMap::new()),
@@ -5439,40 +6006,41 @@ mod tests {
             InitError = (),
         >,
     > {
-        let state = build_test_app_state(routes.clone());
+        let state = build_test_app_state();
         let state_data = web::Data::new(state);
+        let route_metas = build_route_metas(&routes);
 
         let mut app = App::new()
             .app_data(state_data)
             .app_data(web::PayloadConfig::new(50 * 1024 * 1024));
 
-        for route in &routes {
+        for (route, meta) in routes.iter().zip(route_metas) {
             let path = route.path.clone();
-            let handler_name = route.handler_name.clone();
+            let meta_for_route = Arc::clone(&meta);
 
             app = match route.method.as_str() {
                 "GET" => app.route(
                     &path,
                     web::get().to(move |req, state, payload| {
-                        test_handle_request_core(req, state, payload, handler_name.clone())
+                        test_handle_request_core(req, state, payload, Arc::clone(&meta_for_route))
                     }),
                 ),
                 "POST" => app.route(
                     &path,
                     web::post().to(move |req, state, payload| {
-                        test_handle_request_core(req, state, payload, handler_name.clone())
+                        test_handle_request_core(req, state, payload, Arc::clone(&meta_for_route))
                     }),
                 ),
                 "PUT" => app.route(
                     &path,
                     web::put().to(move |req, state, payload| {
-                        test_handle_request_core(req, state, payload, handler_name.clone())
+                        test_handle_request_core(req, state, payload, Arc::clone(&meta_for_route))
                     }),
                 ),
                 "DELETE" => app.route(
                     &path,
                     web::delete().to(move |req, state, payload| {
-                        test_handle_request_core(req, state, payload, handler_name.clone())
+                        test_handle_request_core(req, state, payload, Arc::clone(&meta_for_route))
                     }),
                 ),
                 _ => {
@@ -5481,7 +6049,12 @@ mod tests {
                         Ok(method) => app.route(
                             &path,
                             web::route().method(method).to(move |req, state, payload| {
-                                test_handle_request_core(req, state, payload, handler_name.clone())
+                                test_handle_request_core(
+                                    req,
+                                    state,
+                                    payload,
+                                    Arc::clone(&meta_for_route),
+                                )
                             }),
                         ),
                         Err(_) => app,
@@ -5548,10 +6121,12 @@ mod tests {
         ];
         let spec = r#"{"openapi":"3.1.0","info":{"title":"Bolt API","version":"1.0.0"}}"#;
 
-        let state_data = web::Data::new(build_test_app_state(routes.clone()));
+        let route_metas = build_route_metas(&routes);
+        let state_data = web::Data::new(build_test_app_state());
         let app = aw_test::init_service(build_route_app(
             App::new().app_data(state_data),
             &routes,
+            &route_metas,
             &[],
             &[],
             &[],
@@ -5642,17 +6217,7 @@ mod tests {
 
     #[actix_web::test]
     async fn test_integration_ip_whitelist_blocks() {
-        let mut state = build_test_app_state(vec![RouteDefinition {
-            method: "GET".into(),
-            path: "/admin".into(),
-            handler_name: "admin".into(),
-            description: None,
-            tags: vec![],
-            constraints: vec![],
-            rate_limit: None,
-            before_middleware: vec![],
-            after_middleware: vec![],
-        }]);
+        let mut state = build_test_app_state();
         state.ip_whitelist = vec!["192.168.1.0/24".parse().unwrap()];
 
         let state_data = web::Data::new(state);
@@ -5675,17 +6240,7 @@ mod tests {
 
     #[actix_web::test]
     async fn test_integration_ip_whitelist_allows() {
-        let mut state = build_test_app_state(vec![RouteDefinition {
-            method: "GET".into(),
-            path: "/admin".into(),
-            handler_name: "admin".into(),
-            description: None,
-            tags: vec![],
-            constraints: vec![],
-            rate_limit: None,
-            before_middleware: vec![],
-            after_middleware: vec![],
-        }]);
+        let mut state = build_test_app_state();
         state.ip_whitelist = vec!["192.168.1.0/24".parse().unwrap()];
 
         let state_data = web::Data::new(state);
@@ -5708,17 +6263,7 @@ mod tests {
 
     #[actix_web::test]
     async fn test_integration_ip_blacklist_blocks() {
-        let mut state = build_test_app_state(vec![RouteDefinition {
-            method: "GET".into(),
-            path: "/public".into(),
-            handler_name: "public".into(),
-            description: None,
-            tags: vec![],
-            constraints: vec![],
-            rate_limit: None,
-            before_middleware: vec![],
-            after_middleware: vec![],
-        }]);
+        let mut state = build_test_app_state();
         state.ip_blacklist = vec!["10.0.0.0/8".parse().unwrap()];
 
         let state_data = web::Data::new(state);
@@ -5940,20 +6485,21 @@ mod tests {
             path: String::new(),
             uri: String::new(),
             params: HashMap::new(),
-            query: HashMap::new(),
+            query: OnceLock::new(),
             form: HashMap::new(),
-            headers: HashMap::new(),
-            cookies: HashMap::new(),
+            headers: HeaderMap::new(),
+            cookie_header: String::new(),
             body: vec![],
             handler_name: String::new(),
             files: vec![],
             session_id: String::new(),
             peer_addr: String::new(),
+            client_ip: String::new(),
         };
         assert!(ctx.params.is_empty());
-        assert!(ctx.query.is_empty());
+        assert!(ctx.query.get().is_none_or(HashMap::is_empty));
         assert!(ctx.headers.is_empty());
-        assert!(ctx.cookies.is_empty());
+        assert_eq!(ctx.cookie_header, "");
         assert_eq!(ctx.body, [] as [u8; 0]);
         assert!(ctx.files.is_empty());
         assert_eq!(ctx.session_id, "");
@@ -6006,18 +6552,28 @@ mod tests {
 
     #[test]
     fn test_check_route_constraints_empty_routes() {
-        let cache = Arc::new(Mutex::new(HashMap::new()));
         let routes: Vec<RouteDefinition> = vec![];
+        let metas = build_route_metas(&routes);
+        assert!(metas.is_empty());
         let params = HashMap::new();
         assert_eq!(
-            check_route_constraints(&routes, "any", &params, &cache),
+            check_route_constraints(
+                &RouteMeta {
+                    handler_name: "any".into(),
+                    constraints: Vec::new(),
+                    rate_limit: None,
+                    before_middleware: Vec::new(),
+                    after_middleware: Vec::new(),
+                    limiter: OnceLock::new(),
+                },
+                &params
+            ),
             None
         );
     }
 
     #[test]
     fn test_check_route_constraints_empty_params() {
-        let cache = Arc::new(Mutex::new(HashMap::new()));
         let routes = [RouteDefinition {
             method: "GET".into(),
             path: "/users/{id}".into(),
@@ -6029,27 +6585,16 @@ mod tests {
             before_middleware: vec![],
             after_middleware: vec![],
         }];
+        let metas = build_route_metas(&routes);
+        let meta = metas.first().expect("one route yields one meta");
         let params = HashMap::new();
         // Missing param should not trigger constraint failure
-        assert_eq!(
-            check_route_constraints(&routes, "get_user", &params, &cache),
-            None
-        );
+        assert_eq!(check_route_constraints(meta, &params), None);
     }
 
     #[test]
     fn test_ip_whitelist_empty_allows_all() {
-        let mut state = build_test_app_state(vec![RouteDefinition {
-            method: "GET".into(),
-            path: "/public".into(),
-            handler_name: "public".into(),
-            description: None,
-            tags: vec![],
-            constraints: vec![],
-            rate_limit: None,
-            before_middleware: vec![],
-            after_middleware: vec![],
-        }]);
+        let mut state = build_test_app_state();
         // Empty whitelist should allow all IPs
         state.ip_whitelist = vec![];
         assert_eq!(state.ip_whitelist, [] as [ipnetwork::IpNetwork; 0]);
@@ -6057,17 +6602,7 @@ mod tests {
 
     #[test]
     fn test_ip_blacklist_empty_blocks_none() {
-        let mut state = build_test_app_state(vec![RouteDefinition {
-            method: "GET".into(),
-            path: "/public".into(),
-            handler_name: "public".into(),
-            description: None,
-            tags: vec![],
-            constraints: vec![],
-            rate_limit: None,
-            before_middleware: vec![],
-            after_middleware: vec![],
-        }]);
+        let mut state = build_test_app_state();
         // Empty blacklist should not block any IP
         state.ip_blacklist = vec![];
         assert_eq!(state.ip_blacklist, [] as [ipnetwork::IpNetwork; 0]);
@@ -6110,8 +6645,8 @@ mod tests {
             "x-forwarded-for".to_string(),
             "10.0.0.8, garbage".to_string(),
         )]);
-        let proxy_whitelist = vec!["10.0.0.0/8".to_string()];
-        let resolved = resolve_client_ip("10.0.0.1", &headers, &proxy_whitelist);
+        let proxy_networks = parse_proxy_networks(&["10.0.0.0/8".to_string()]);
+        let resolved = resolve_client_ip("10.0.0.1", &headers, &proxy_networks);
         assert_ne!(resolved, "10.0.0.8");
         assert_eq!(resolved, "10.0.0.1");
     }
@@ -6122,9 +6657,9 @@ mod tests {
             "x-forwarded-for".to_string(),
             "203.0.113.7, 10.0.0.8".to_string(),
         )]);
-        let proxy_whitelist = vec!["10.0.0.0/8".to_string()];
+        let proxy_networks = parse_proxy_networks(&["10.0.0.0/8".to_string()]);
         assert_eq!(
-            resolve_client_ip("10.0.0.1", &headers, &proxy_whitelist),
+            resolve_client_ip("10.0.0.1", &headers, &proxy_networks),
             "203.0.113.7"
         );
     }
@@ -6132,9 +6667,9 @@ mod tests {
     #[test]
     fn test_resolve_client_ip_no_xff_uses_peer() {
         let headers = HashMap::new();
-        let proxy_whitelist = vec!["10.0.0.0/8".to_string()];
+        let proxy_networks = parse_proxy_networks(&["10.0.0.0/8".to_string()]);
         assert_eq!(
-            resolve_client_ip("10.0.0.1", &headers, &proxy_whitelist),
+            resolve_client_ip("10.0.0.1", &headers, &proxy_networks),
             "10.0.0.1"
         );
     }
@@ -6161,5 +6696,61 @@ mod tests {
         let taken = take_previous_vm_thread(&mut slot);
         assert!(taken.is_some());
         assert!(take_previous_vm_thread(&mut slot).is_none());
+    }
+
+    #[test]
+    fn test_debug_redacts_secrets() {
+        // Derived Debug used to print session/CSRF secrets,
+        // session ids, header values, cookie values and bodies.
+        let server = HttpServer::new(std::ptr::null_mut());
+        let out = format!("{server:?}");
+        assert!(
+            !out.contains(&server.session_secret),
+            "session secret leaked: {out}"
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            actix_web::http::header::AUTHORIZATION,
+            actix_web::http::header::HeaderValue::from_static("Bearer topsecret"),
+        );
+        let ctx = RequestContext {
+            id: 1,
+            request_id: "req-1".to_string(),
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            uri: "/".to_string(),
+            params: HashMap::new(),
+            query: std::sync::OnceLock::new(),
+            form: HashMap::new(),
+            headers,
+            cookie_header: "BOLTSESSION=signed-secret".to_string(),
+            body: b"body-secret".to_vec(),
+            handler_name: "h".to_string(),
+            files: Vec::new(),
+            session_id: "session-secret-id".to_string(),
+            peer_addr: "127.0.0.1".to_string(),
+            client_ip: "127.0.0.1".to_string(),
+        };
+        let out = format!("{ctx:?}");
+        for leaked in [
+            "topsecret",
+            "signed-secret",
+            "body-secret",
+            "session-secret-id",
+        ] {
+            assert!(!out.contains(leaked), "{leaked} leaked: {out}");
+        }
+
+        let res = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: vec!["BOLTSESSION=signed-secret".to_string()],
+            body: ResponseBody::Bytes(b"body-secret".to_vec()),
+            only_headers: false,
+        };
+        let out = format!("{res:?}");
+        assert!(!out.contains("signed-secret"), "cookie leaked: {out}");
+        assert!(!out.contains("body-secret"), "body leaked: {out}");
     }
 }

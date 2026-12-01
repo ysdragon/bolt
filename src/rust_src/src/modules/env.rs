@@ -29,6 +29,11 @@ ring_func!(bolt_env_load, |p| {
 
     // Dotenvy mutates the process environment (set_var),
     // which is unsound once other threads read it. Same gate as env_set.
+    // Hold ENV_GATE across check + mutation so the gate
+    // cannot close between them.
+    let _gate = ENV_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !ENV_SET_ALLOWED.load(std::sync::atomic::Ordering::SeqCst) {
         ring_error!(p, "env: cannot load .env after server has started");
         return;
@@ -46,6 +51,10 @@ ring_func!(bolt_env_load_file, |p| {
     ring_check_string!(p, 1);
 
     // Same pre-listen gate as bolt_env_load.
+    // Hold ENV_GATE across check + mutation.
+    let _gate = ENV_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !ENV_SET_ALLOWED.load(std::sync::atomic::Ordering::SeqCst) {
         ring_error!(p, "env: cannot load .env after server has started");
         return;
@@ -75,6 +84,25 @@ ring_func!(bolt_env_get, |p| {
 pub static ENV_SET_ALLOWED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
+/// Serializes env mutations against gate closure.
+///
+/// The flag alone had a check-then-set race: `bolt_listen` stored
+/// `false` only after `System::new()` had already spawned threads, so a
+/// handler could pass the check and call `set_var` while worker threads
+/// read the environment. Mutators now hold this lock across the check
+/// and the mutation, and `bolt_listen` closes the gate under the same
+/// lock before spawning any thread.
+static ENV_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Close the env gate: no further `set_var`/dotenv mutations.
+/// Called by `bolt_listen` before the actix system spawns threads.
+pub fn close_env_gate() {
+    let _gate = ENV_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ENV_SET_ALLOWED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// True when `set_var` can safely be called with this key/value pair.
 /// `std::env::set_var` panics on `=` or NUL bytes in the key and on NUL
 /// bytes in the value.
@@ -88,6 +116,11 @@ ring_func!(bolt_env_set, |p| {
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
 
+    // Hold ENV_GATE across check + mutation so the gate
+    // cannot close between them (see close_env_gate).
+    let _gate = ENV_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !ENV_SET_ALLOWED.load(std::sync::atomic::Ordering::SeqCst) {
         ring_error!(
             p,
@@ -104,7 +137,10 @@ ring_func!(bolt_env_set, |p| {
         return;
     }
 
-    // SAFETY: ENV_SET_ALLOWED is only true before bolt_listen spawns any threads, so no concurrent environment readers exist yet.
+    // SAFETY: ENV_GATE is held and ENV_SET_ALLOWED is true, which means
+    // bolt_listen has not yet closed the gate; it closes the gate under
+    // this same lock before spawning any threads, so no concurrent
+    // environment readers exist yet.
     unsafe {
         std::env::set_var(key, value);
     }

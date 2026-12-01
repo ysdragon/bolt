@@ -2,7 +2,7 @@
 // A blazing-fast HTTP framework for Ring
 // Copyright (c) 2026, Youssef Saeed
 
-//! Password hashing — argon2, bcrypt, scrypt
+//! Password hashing - argon2, bcrypt, scrypt
 
 // `#[allow]` is required here: clippy::wildcard_imports is evaluated before
 // rustc checks lint expectations, so `#[expect]` is always reported unfulfilled.
@@ -14,6 +14,12 @@
 #![expect(
     missing_docs,
     reason = "ring_func! discards doc comments on its generated pub items"
+)]
+// Verifier parse failures are reported on stderr;
+// this module has no logger and stderr is the framework's diagnostic sink.
+#![expect(
+    clippy::print_stderr,
+    reason = "hash verifier parse failures are operator diagnostics on stderr"
 )]
 
 use argon2::{
@@ -55,13 +61,20 @@ ring_func!(bolt_verify_argon2, |p| {
     let password = ring_get_string!(p, 1);
     let hash_str = ring_get_string!(p, 2);
 
-    let result = PasswordHash::new(hash_str).ok().and_then(|parsed| {
-        Argon2::default()
+    // A malformed stored hash and a wrong password
+    // both answer 0, but only the parse failure is logged so operators
+    // can tell data corruption from failed logins.
+    let ok = match PasswordHash::new(hash_str) {
+        Ok(parsed) => Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
-            .ok()
-    });
+            .is_ok(),
+        Err(e) => {
+            eprintln!("[bolt] verify_argon2: stored hash failed to parse: {e}");
+            false
+        }
+    };
 
-    ring_ret_number!(p, if result.is_some() { 1.0 } else { 0.0 });
+    ring_ret_number!(p, if ok { 1.0 } else { 0.0 });
 });
 
 /// bolt_hash_bcrypt(password) → string — hash with bcrypt (default cost)
@@ -93,7 +106,15 @@ ring_func!(bolt_verify_bcrypt, |p| {
 
     // non_truncating_verify matches non_truncating_hash - a
     // >72-byte password must fail, not verify against its 72-byte prefix.
-    let ok = bcrypt::non_truncating_verify(password, hash_str).unwrap_or(false);
+    // Log verify errors (malformed stored hash,
+    // truncation) distinctly from a plain wrong password.
+    let ok = match bcrypt::non_truncating_verify(password, hash_str) {
+        Ok(matches) => matches,
+        Err(e) => {
+            eprintln!("[bolt] verify_bcrypt: verify error: {e}");
+            false
+        }
+    };
     ring_ret_number!(p, if ok { 1.0 } else { 0.0 });
 });
 
@@ -123,9 +144,15 @@ ring_func!(bolt_verify_scrypt, |p| {
     let hash_str = ring_get_string!(p, 2);
 
     let scrypt = scrypt::Scrypt::default();
-    let result = ScryptPasswordHash::new(hash_str)
-        .ok()
-        .and_then(|parsed| scrypt.verify_password(password.as_bytes(), &parsed).ok());
+    // Log parse failures distinctly from wrong
+    // passwords (both answer 0).
+    let ok = match ScryptPasswordHash::new(hash_str) {
+        Ok(parsed) => scrypt.verify_password(password.as_bytes(), &parsed).is_ok(),
+        Err(e) => {
+            eprintln!("[bolt] verify_scrypt: stored hash failed to parse: {e}");
+            false
+        }
+    };
 
-    ring_ret_number!(p, if result.is_some() { 1.0 } else { 0.0 });
+    ring_ret_number!(p, if ok { 1.0 } else { 0.0 });
 });

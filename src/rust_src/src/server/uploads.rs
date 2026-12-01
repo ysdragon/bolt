@@ -50,6 +50,7 @@ ring_func!(bolt_req_files_count, |p| {
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
         return;
     }
 
@@ -73,11 +74,14 @@ ring_func!(bolt_req_file, |p| {
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
         return;
     }
 
     let idx_raw = ring_get_number!(p, 2);
-    if idx_raw < 1.0 || !idx_raw.is_finite() {
+    // Reject non-integer indices (1.9 used to truncate
+    // to file 1) like every other numeric config.
+    if idx_raw < 1.0 || !idx_raw.is_finite() || idx_raw.fract() != 0.0 {
         ring_ret_list!(p, ring_new_list!(p));
         return;
     }
@@ -88,8 +92,7 @@ ring_func!(bolt_req_file, |p| {
         let server = &*(ptr as *const HttpServer);
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
-            if index < ctx.files.len() {
-                let f = &ctx.files[index];
+            if let Some(f) = ctx.files.get(index) {
                 let list = ring_new_list!(p);
                 add_file_to_list!(list, f);
                 ring_ret_list!(p, list);
@@ -109,6 +112,7 @@ ring_func!(bolt_req_files, |p| {
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
         return;
     }
 
@@ -137,6 +141,7 @@ ring_func!(bolt_req_file_by_field, |p| {
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
         return;
     }
 
@@ -169,11 +174,14 @@ ring_func!(bolt_req_file_save, |p| {
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
         return;
     }
 
     let idx_raw = ring_get_number!(p, 2);
-    if idx_raw < 1.0 || !idx_raw.is_finite() {
+    // Reject non-integer indices (1.9 used to truncate
+    // to file 1) like every other numeric config.
+    if idx_raw < 1.0 || !idx_raw.is_finite() || idx_raw.fract() != 0.0 {
         ring_ret_number!(p, 0.0);
         return;
     }
@@ -206,6 +214,39 @@ ring_func!(bolt_req_file_save, |p| {
         return;
     }
 
+    // Component checks alone do not stop a symlink inside
+    // the working directory from pointing outside it. Canonicalize the
+    // parent directory and require it to stay under the canonical CWD;
+    // write to the canonical parent + file name so an existing symlink at
+    // the target itself is not followed either. A bare filename has an
+    // empty parent, which means "." (see the templates C9 fix).
+    let parent = path_obj
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    let parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
+    let Some(file_name) = path_obj.file_name() else {
+        ring_error!(p, "Invalid path: no file name");
+        return;
+    };
+    let (Ok(canonical_parent), Ok(canonical_cwd)) = (
+        parent.canonicalize(),
+        std::env::current_dir().and_then(|cwd| cwd.canonicalize()),
+    ) else {
+        // Parent (or CWD) does not exist / cannot be resolved: same
+        // outcome as the old failed open.
+        ring_ret_number!(p, 0.0);
+        return;
+    };
+    if !canonical_parent.starts_with(&canonical_cwd) {
+        ring_error!(p, "Invalid path: escapes the working directory");
+        return;
+    }
+    let target = canonical_parent.join(file_name);
+
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
         let server = &*(ptr as *const HttpServer);
@@ -213,19 +254,19 @@ ring_func!(bolt_req_file_save, |p| {
         // so a slow disk cannot stall every other request's context access.
         let data = {
             let guard = server.current_request.lock();
-            match guard.as_ref() {
-                Some(ctx) if index < ctx.files.len() => ctx.files[index].data.clone(),
-                _ => {
-                    ring_ret_number!(p, 0.0);
-                    return;
-                }
+            let file = guard.as_ref().and_then(|ctx| ctx.files.get(index));
+            if let Some(file) = file {
+                file.data.clone()
+            } else {
+                ring_ret_number!(p, 0.0);
+                return;
             }
         };
         match std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(path)
+            .open(&target)
             .and_then(|mut f| {
                 use std::io::Write;
                 f.write_all(&data)

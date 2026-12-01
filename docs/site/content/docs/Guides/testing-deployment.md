@@ -45,7 +45,7 @@ curl -X POST http://localhost:3000/upload \
 
 4. **Enable security features**
    ```ring
-   enableCsrf("strong-secret")
+   enableCsrf("strong-secret-0123456789abcdefgh")
    setCookieSecret("another-strong-secret")
    ```
 

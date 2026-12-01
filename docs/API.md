@@ -74,7 +74,7 @@ Framework endpoints and access control:
   for the stream itself (documented opt-out).
 - Static file routes honor IP allow/deny lists, hide dotfiles, serve
   `index.html`, and are confined to the configured directory (canonicalized).
-- WebSocket connections enforce exact-hostname Origin checks and IP lists.
+- WebSocket connections enforce exact-hostname **and port** Origin checks and IP lists.
 
 ## Server Configuration
 
@@ -115,7 +115,9 @@ Set maximum request body size in bytes.
 setBodyLimit(50 * 1024 * 1024)  # 50MB
 ```
 
-**Default:** 52,428,800 bytes (50MB)
+**Default:** 52,428,800 bytes (50MB). `nBytes` must be 0–4294967295; out-of-range values raise.
+
+The limit is enforced before the body is buffered, so rejected clients fail fast.
 
 ### forceSecureCookies()
 Force the `Secure` flag on session cookies even without TLS. Useful behind a TLS-terminating proxy.
@@ -131,10 +133,10 @@ Set maximum number of session entries.
 setSessionCapacity(50000)  # 50,000 entries
 ```
 
-**Default:** 10,000 entries
+**Default:** 10,000 entries. `nMaxEntries` must be 0–4294967295; out-of-range values raise.
 
 ### setSessionTTL(nSeconds)
-Set session time-to-live in seconds.
+Set session time-to-live in seconds. `nSeconds` must be 0–4294967295; out-of-range values raise.
 
 ```ring
 setSessionTTL(3600)  # 1 hour
@@ -143,7 +145,7 @@ setSessionTTL(3600)  # 1 hour
 **Default:** 300 seconds (5 minutes)
 
 ### setCacheCapacity(nCapacity)
-Set maximum number of cache entries.
+Set maximum number of cache entries. `nCapacity` must be 0–4294967295; out-of-range values raise.
 
 ```ring
 setCacheCapacity(50000)  # 50,000 entries
@@ -152,7 +154,7 @@ setCacheCapacity(50000)  # 50,000 entries
 **Default:** 10,000 entries
 
 ### setCacheTTL(nSeconds)
-Set default cache time-to-live in seconds.
+Set default cache time-to-live in seconds. `nSeconds` must be 0–4294967295; out-of-range values raise (the TTL is stored as an `Instant` delta, so values that overflow it are rejected).
 
 ```ring
 setCacheTTL(600)  # 10 minutes
@@ -1199,10 +1201,10 @@ auth = $bolt.basicAuthEncode("user", "pass")  # "Basic dXNlcjpwYXNz"
 ## Security
 
 ### enableCsrf(cSecret)
-Enable CSRF protection. Must be called before defining routes. The secret is used to HMAC-sign session-bound tokens.
+Enable CSRF protection. Must be called before defining routes. The secret is used to HMAC-sign session-bound tokens and must be at least 32 bytes.
 
 ```ring
-enableCsrf("my-csrf-secret")
+enableCsrf("my-csrf-secret-0123456789abcdefgh")
 ```
 
 ### $bolt.csrfToken()
@@ -1217,7 +1219,7 @@ token = $bolt.csrfToken()
 Enable automatic CSRF token verification for state-changing requests (POST, PUT, DELETE, PATCH). Requires `enableCsrf()` to be called first. When enabled, Bolt checks for a valid CSRF token in the `X-CSRF-Token` header or `_csrf` form field. Requests without a valid token receive a 403 response.
 
 ```ring
-enableCsrf("my-csrf-secret")
+enableCsrf("my-csrf-secret-0123456789abcdefgh")
 csrfAutoVerify()
 ```
 
@@ -1299,7 +1301,9 @@ if !$bolt.checkRateLimit()
 ok
 ```
 
-The per-IP rate limiter is hard-capped at 200,000 entries with fail-open behavior under distributed flood. A warning is logged when the cap is reached. The map is cleaned up every 5 minutes.
+Rate limiting now runs before the request body is read: rejected clients never force the server to buffer their payload.
+
+Each route keeps its own keyed limiter. IPv6 clients are aggregated by /64 so rotating source addresses within an allocation can neither evade the limit nor grow the limiter map without bound. A route limiter is hard-capped at 100,000 keys: under a distributed flood the map is trimmed and further requests on new keys are rejected (fail-closed). A warning is logged when the cap is reached. Limiters are trimmed in the background every 5 minutes.
 
 ---
 

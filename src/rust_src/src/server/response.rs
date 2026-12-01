@@ -27,8 +27,46 @@ use ring_lang_rs::{
 };
 
 /// Integral, in-range HTTP status check (no silent u16 wrap).
+///
+/// Restricted to final-response statuses (200-599).
+/// 1xx is informational (101 without Upgrade is a protocol error as a
+/// final response) and 600-999 used to be coerced to 200 downstream.
 pub(crate) fn valid_status(s: f64) -> bool {
-    s.is_finite() && s >= 100.0 && s <= 999.0 && s.fract() == 0.0
+    s.is_finite() && s >= 200.0 && s <= 599.0 && s.fract() == 0.0
+}
+
+/// True when `value` is safe to place in an HTTP header: HTAB and obs-text allowed, no other controls, no DEL, and no
+/// leading whitespace (obs-fold shape).
+pub(crate) fn valid_header_value(value: &str) -> bool {
+    !value.starts_with([' ', '\t'])
+        && value
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
+}
+
+/// True when `name` is a valid RFC 9110 header field name (`tchar`+).
+pub(crate) fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 /// bolt_respond(server, status, body) → send HTTP response
@@ -46,7 +84,7 @@ ring_func!(bolt_respond, |p| {
     let status_f = ring_get_number!(p, 2);
     // Raise on invalid status instead of silent u16 wrap.
     if !valid_status(status_f) {
-        ring_error!(p, "status must be an integer between 100 and 999");
+        ring_error!(p, "status must be an integer between 200 and 599");
         return;
     }
     let status = status_f as u16;
@@ -95,7 +133,7 @@ ring_func!(bolt_respond_json, |p| {
     let status_f = ring_get_number!(p, 2);
     // Raise on invalid status instead of silent u16 wrap.
     if !valid_status(status_f) {
-        ring_error!(p, "status must be an integer between 100 and 999");
+        ring_error!(p, "status must be an integer between 200 and 599");
         return;
     }
     let status = status_f as u16;
@@ -188,6 +226,12 @@ ring_func!(bolt_respond_file, |p| {
             .first_or_octet_stream()
             .to_string()
     };
+    // content_type reaches a response header; apply the
+    // shared header-value check at the boundary.
+    if !valid_header_value(&content_type) {
+        ring_error!(p, "respond_file: invalid content type");
+        return;
+    }
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
@@ -228,14 +272,17 @@ ring_func!(bolt_respond_redirect, |p| {
 
     let url = ring_get_string!(p, 2);
 
-    // Reject CR/LF/NUL in redirect URLs (header injection via
-    // Location). Answers 400 directly; returns 0 so callers can branch.
-    if url.contains(['\r', '\n', '\0']) {
+    // Reject control characters in
+    // redirect URLs (header injection via Location) with the shared
+    // header-value check. Answers 400 directly; returns 0 so callers can
+    // branch. Headers/cookies set earlier in the
+    // handler survive the 400.
+    if !valid_header_value(url) {
         // SAFETY: ptr is a live HttpServer cpointer (checked above); no lock
         // guards or &mut aliases are live across this block.
         unsafe {
             let server = &*(ptr as *const HttpServer);
-            let mut headers = std::collections::HashMap::new();
+            let (mut headers, cookies) = PendingResponse::take_existing(&server.current_response);
             headers.insert(
                 "content-type".to_string(),
                 "text/plain; charset=utf-8".to_string(),
@@ -243,8 +290,10 @@ ring_func!(bolt_respond_redirect, |p| {
             *server.current_response.lock() = Some(PendingResponse {
                 status: 400,
                 headers,
-                cookies: Vec::new(),
-                body: ResponseBody::Bytes(b"redirect: invalid URL (CR/LF/NUL rejected)".to_vec()),
+                cookies,
+                body: ResponseBody::Bytes(
+                    b"redirect: invalid URL (control characters rejected)".to_vec(),
+                ),
                 only_headers: false,
             });
         }
@@ -301,7 +350,7 @@ ring_func!(bolt_respond_status, |p| {
     let status_f = ring_get_number!(p, 2);
     // Raise on invalid status instead of silent u16 wrap.
     if !valid_status(status_f) {
-        ring_error!(p, "status must be an integer between 100 and 999");
+        ring_error!(p, "status must be an integer between 200 and 599");
         return;
     }
     let status = status_f as u16;
@@ -356,6 +405,12 @@ ring_func!(bolt_respond_binary, |p| {
     } else {
         "application/octet-stream".to_string()
     };
+    // content_type reaches a response header; apply the
+    // shared header-value check at the boundary.
+    if !valid_header_value(&content_type) {
+        ring_error!(p, "respond_binary: invalid content type");
+        return;
+    }
 
     let body = match base64::engine::general_purpose::STANDARD.decode(b64_data) {
         Ok(d) => d,
@@ -417,12 +472,41 @@ mod tests {
     #[test]
     fn test_status_validation() {
         assert!(valid_status(200.0));
-        assert!(valid_status(100.0));
-        assert!(valid_status(999.0));
+        assert!(valid_status(204.0));
+        assert!(valid_status(599.0));
+        // 1xx and 600-999 are not final-response statuses.
+        assert!(!valid_status(100.0));
+        assert!(!valid_status(101.0));
+        assert!(!valid_status(600.0));
+        assert!(!valid_status(999.0));
         assert!(!valid_status(99999.0)); // used to wrap
         assert!(!valid_status(99.0));
         assert!(!valid_status(0.0));
         assert!(!valid_status(200.5));
         assert!(!valid_status(f64::NAN));
+    }
+
+    #[test]
+    fn test_header_value_validation() {
+        assert!(valid_header_value("text/html; charset=utf-8"));
+        assert!(valid_header_value("/path?q=1"));
+        assert!(valid_header_value("a\tb"));
+        assert!(!valid_header_value("a\r\nInjected: x"));
+        assert!(!valid_header_value("a\nb"));
+        assert!(!valid_header_value("a\0b"));
+        assert!(!valid_header_value("a\u{1}b"));
+        assert!(!valid_header_value("a\u{7f}b"));
+        assert!(!valid_header_value(" leading-space"));
+        assert!(!valid_header_value("\tleading-tab"));
+    }
+
+    #[test]
+    fn test_header_name_validation() {
+        assert!(valid_header_name("Content-Type"));
+        assert!(valid_header_name("X-Custom_Header"));
+        assert!(!valid_header_name(""));
+        assert!(!valid_header_name("Bad:Name"));
+        assert!(!valid_header_name("Bad(Name)"));
+        assert!(!valid_header_name("Bad Name"));
     }
 }

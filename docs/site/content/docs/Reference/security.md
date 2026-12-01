@@ -8,7 +8,7 @@ summary: "CSRF protection, SHA-256 hashing, IP whitelisting and blacklisting"
 Enable CSRF protection. Must be called before defining routes.
 
 ```ring
-enableCsrf("my-csrf-secret")
+enableCsrf("my-csrf-secret-0123456789abcdefgh")
 ```
 
 ### $bolt.csrfToken()
@@ -32,7 +32,7 @@ ok
 Enable automatic CSRF token verification for state-changing requests (POST, PUT, DELETE, PATCH). Requires `enableCsrf()` to be called first. When enabled, Bolt checks for a valid CSRF token in the `X-CSRF-Token` header or `_csrf` form field. Requests without a valid token receive a 403 response.
 
 ```ring
-enableCsrf("my-csrf-secret")
+enableCsrf("my-csrf-secret-0123456789abcdefgh")
 csrfAutoVerify()
 ```
 

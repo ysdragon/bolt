@@ -1,11 +1,11 @@
-//! Bolt Framework — a blazing-fast HTTP framework for Ring.
+//! Bolt Framework - a blazing-fast HTTP framework for Ring.
 //! Copyright (c) 2026, Youssef Saeed.
 
-#![allow(
+#![expect(
     unused_doc_comments,
     reason = "Ring-facing docs are kept as plain comments for generated bindings"
 )]
-#![allow(
+#![expect(
     clippy::manual_range_contains,
     reason = "explicit range checks are clearer in generated bindings"
 )]

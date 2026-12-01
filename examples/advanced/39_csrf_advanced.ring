@@ -26,7 +26,7 @@ new Bolt() {
             :title = "Bolt - Advanced CSRF",
             :subtitle = "Auto verification, token generation, manual verify",
             :sections = [
-                [:title = "Configuration", :code = `enableCsrf("secret")  -> Enable CSRF with signing secret
+                [:title = "Configuration", :code = `enableCsrf("32-byte-random-secret-0123456789")  -> Enable CSRF (secret >= 32 bytes)
 csrfAutoVerify()       -> Auto-verify POST/PUT/DELETE/PATCH`],
                 [:title = "Test with curl", :subsections = [
                     [:title = "Get CSRF token (saves session cookie)", :code = "curl -c cookies.txt -b cookies.txt http://localhost:3000/api/csrf-token"],

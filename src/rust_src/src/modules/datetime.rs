@@ -30,6 +30,19 @@ fn valid_strftime(fmt: &str) -> bool {
         .any(|item| matches!(item, chrono::format::Item::Error))
 }
 
+/// Convert a Ring `f64` timestamp/offset to `i64`, rejecting non-finite input.
+///
+/// The raw `as i64` cast saturates, so NaN silently
+/// became epoch 0 and infinity became `i64::MAX` instead of an error.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "finite f64 timestamps saturate to the i64 range, which chrono then rejects as out of range"
+)]
+fn checked_ts(value: f64) -> Option<i64> {
+    value.is_finite().then_some(value as i64)
+}
+
 /// Add `days` to `ts`, returning `None` on out-of-range input or overflow.
 fn add_days(ts: i64, days: i64) -> Option<i64> {
     let dt = DateTime::from_timestamp(ts, 0)?;
@@ -156,12 +169,10 @@ ring_func!(bolt_datetime_format, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_string!(p, 2);
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
-    )]
-    let ts = ring_get_number!(p, 1) as i64;
+    let Some(ts) = checked_ts(ring_get_number!(p, 1)) else {
+        ring_ret_number!(p, 0.0);
+        return;
+    };
     let fmt = ring_get_string!(p, 2);
     if !valid_strftime(fmt) {
         ring_ret_number!(p, 0.0);
@@ -201,29 +212,31 @@ ring_func!(bolt_datetime_parse, |p| {
     }
 });
 
+/// Difference in milliseconds, saturating at the integer bounds instead of
+/// wrapping/panicking on extreme Ring inputs.
+fn diff_ms(ts1: i64, ts2: i64) -> f64 {
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "Ring's ABI is f64; integer millisecond bounds are wide enough for this conversion"
+    )]
+    let diff = ts1.saturating_sub(ts2) as f64;
+    diff
+}
+
 /// bolt_datetime_diff(ts1, ts2) → number (seconds between, ts1 - ts2)
 ring_func!(bolt_datetime_diff, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_number!(p, 2);
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
-    )]
-    let ts1 = ring_get_number!(p, 1) as i64;
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
-    )]
-    let ts2 = ring_get_number!(p, 2) as i64;
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_precision_loss,
-        reason = "Ring's ABI is f64; millisecond timestamps within ±285k years of epoch (< 2^53) convert exactly, beyond that the f64 input is already lossy"
-    )]
-    let diff = (ts1 - ts2) as f64;
+    let (Some(ts1), Some(ts2)) = (
+        checked_ts(ring_get_number!(p, 1)),
+        checked_ts(ring_get_number!(p, 2)),
+    ) else {
+        ring_ret_number!(p, 0.0);
+        return;
+    };
+    let diff = diff_ms(ts1, ts2);
     ring_ret_number!(p, diff);
 });
 
@@ -232,18 +245,13 @@ ring_func!(bolt_datetime_add_days, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_number!(p, 2);
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
-    )]
-    let ts = ring_get_number!(p, 1) as i64;
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
-    )]
-    let days = ring_get_number!(p, 2) as i64;
+    let (Some(ts), Some(days)) = (
+        checked_ts(ring_get_number!(p, 1)),
+        checked_ts(ring_get_number!(p, 2)),
+    ) else {
+        ring_ret_number!(p, 0.0);
+        return;
+    };
     match add_days(ts, days) {
         Some(new_ts) => {
             #[expect(
@@ -265,18 +273,13 @@ ring_func!(bolt_datetime_add_hours, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_number!(p, 2);
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
-    )]
-    let ts = ring_get_number!(p, 1) as i64;
-    #[expect(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
-    )]
-    let hours = ring_get_number!(p, 2) as i64;
+    let (Some(ts), Some(hours)) = (
+        checked_ts(ring_get_number!(p, 1)),
+        checked_ts(ring_get_number!(p, 2)),
+    ) else {
+        ring_ret_number!(p, 0.0);
+        return;
+    };
     match add_hours(ts, hours) {
         Some(new_ts) => {
             #[expect(
@@ -304,6 +307,16 @@ mod tests {
         assert!(!valid_strftime("%Q"));
         assert!(!valid_strftime("%Y %"));
         assert!(!valid_strftime("%"));
+    }
+
+    #[test]
+    fn test_checked_ts_rejects_non_finite() {
+        // NaN used to become epoch 0, infinity i64::MAX.
+        assert_eq!(checked_ts(86_400.0), Some(86_400));
+        assert_eq!(checked_ts(-1.0), Some(-1));
+        assert_eq!(checked_ts(f64::NAN), None);
+        assert_eq!(checked_ts(f64::INFINITY), None);
+        assert_eq!(checked_ts(f64::NEG_INFINITY), None);
     }
 
     #[test]
@@ -380,5 +393,18 @@ mod tests {
     #[test]
     fn test_parse_invalid_returns_none() {
         assert_eq!(parse_timestamp("not a date", "%Y-%m-%d"), None);
+    }
+
+    #[test]
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "test asserts exact saturating bounds at the i64 limits"
+    )]
+    fn test_diff_saturates_at_integer_bounds() {
+        assert_eq!(diff_ms(10, 3), 7.0);
+        assert_eq!(diff_ms(i64::MAX, -1), i64::MAX as f64);
+        assert_eq!(diff_ms(i64::MIN, 1), i64::MIN as f64);
+        assert_eq!(diff_ms(0, i64::MAX), i64::MIN as f64);
     }
 }

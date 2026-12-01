@@ -29,14 +29,16 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Sign a session ID with the server secret to prevent fixation attacks.
 /// Format: "{`uuid}.{base64_hmac`}"
-pub fn sign_session_id(session_id: &str, secret: &str) -> String {
-    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
-        return session_id.to_string();
-    };
+///
+/// Returns `None` when signing fails so callers fail closed: an unsigned id must never reach a cookie, because a future caller
+/// trusting the output would silently lose fixation protection. HMAC-SHA256
+/// accepts keys of every length, so `None` is unreachable in practice.
+pub fn sign_session_id(session_id: &str, secret: &str) -> Option<String> {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
     mac.update(session_id.as_bytes());
     let sig = mac.finalize().into_bytes();
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig);
-    format!("{session_id}.{b64}")
+    Some(format!("{session_id}.{b64}"))
 }
 
 /// Verify a signed session ID. Returns the raw UUID if valid, None otherwise.
@@ -100,6 +102,13 @@ ring_func!(bolt_session_set, |p| {
                 .get_with(session_id.clone(), || Arc::new(Mutex::new(HashMap::new())));
             session.lock().insert(key.to_string(), value.to_string());
 
+            // Sign session ID before placing in cookie to prevent fixation.
+            // Fail closed: if signing fails, do not emit an
+            // unsigned cookie; the value stays stored server-side only.
+            let Some(signed_id) = sign_session_id(&session_id, &server.session_secret) else {
+                ring_ret_number!(p, 1.0);
+                return;
+            };
             let mut response = server.current_response.lock();
             let (cookie_name, secure_flag) =
                 if server.tls.enabled || server.config.force_secure_cookies {
@@ -107,8 +116,6 @@ ring_func!(bolt_session_set, |p| {
                 } else {
                     ("BOLTSESSION", "")
                 };
-            // Sign session ID before placing in cookie to prevent fixation
-            let signed_id = sign_session_id(&session_id, &server.session_secret);
             let cookie = cookie::Cookie::parse(format!(
                 "{cookie_name}={signed_id}; Path=/; HttpOnly; SameSite=Lax{secure_flag}"
             ))
@@ -171,8 +178,11 @@ ring_func!(bolt_session_get, |p| {
         if !session_id.is_empty()
             && let Some(session) = server.sessions.get(&session_id)
         {
-            let guard = session.lock();
-            if let Some(value) = guard.get(key) {
+            // Clone the value out and drop the guard before
+            // calling into Ring; holding the non-reentrant lock across the
+            // FFI return deadlocks if Ring re-enters a session function.
+            let value = session.lock().get(key).cloned();
+            if let Some(value) = value {
                 ring_ret_string!(p, value.as_str());
                 return;
             }
@@ -210,8 +220,10 @@ ring_func!(bolt_session_delete, |p| {
         if !session_id.is_empty()
             && let Some(session) = server.sessions.get(&session_id)
         {
+            // Delete removes the key in place; the old code
+            // re-inserted the session, resetting its TTL and possibly
+            // resurrecting an entry evicted in the meantime.
             session.lock().remove(key);
-            server.sessions.insert(session_id, session);
         }
     }
 
@@ -259,8 +271,12 @@ ring_func!(bolt_session_regenerate, |p| {
                 } else {
                     ("BOLTSESSION", "")
                 };
-            // Sign the new session ID before placing in cookie
-            let signed_new = sign_session_id(&new_session_id, &server.session_secret);
+            // Sign the new session ID before placing in cookie. Fail closed
+            // Never emit an unsigned id.
+            let Some(signed_new) = sign_session_id(&new_session_id, &server.session_secret) else {
+                ring_ret_number!(p, 1.0);
+                return;
+            };
             let cookie = cookie::Cookie::parse(format!(
                 "{cookie_name}={signed_new}; Path=/; HttpOnly; SameSite=Lax{secure_flag}"
             ))
@@ -383,7 +399,7 @@ mod tests {
     fn test_sign_verify_session_id_roundtrip() {
         let secret = "a-very-long-session-signing-secret-32";
         let id = generate_session_id();
-        let signed = sign_session_id(&id, secret);
+        let signed = sign_session_id(&id, secret).expect("signing must succeed");
         assert_eq!(verify_session_id(&signed, secret), Some(id));
         assert_eq!(verify_session_id(&signed, "wrong-secret"), None);
     }

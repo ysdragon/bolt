@@ -65,7 +65,7 @@ new Bolt() {
         $bolt.json([:encoded = encoded, :decoded = decoded])
     })
 
-    enableCsrf("csrf-test-secret")
+    enableCsrf("csrf-test-secret-0123456789abcdef")
 
     @get("/csrf/token", func {
         $bolt.json([:csrf_token = $bolt.csrfToken()])

@@ -44,22 +44,27 @@ fn redact_pii(msg: &str) -> String {
     //
     // Consumes the keyword, its separator, any chained keywords/auth schemes
     // ("Bearer eyJ...", "bearer token: x"), and exactly ONE following token.
-    // Everything after the secret is preserved — do not replace `\S+` with a
-    // multi-token quantifier like `(\S+\s*)*`, which erases the rest of the
-    // log line (and subsequent lines) whenever a message merely contains the
-    // word "token"/"password"/etc.
+    // Everything after the secret is preserved — do not replace `[^\s&]+`
+    // with a multi-token quantifier like `(\S+\s*)*`, which erases the rest
+    // of the log line (and subsequent lines) whenever a message merely
+    // contains the word "token"/"password"/etc.
+    //
+    // Also covers auth_token/token_id, JSON form
+    // (`"password": "x"` — optional quote after the keyword and around the
+    // separator), and spaces before the separator (`password : x`).
     static TOKEN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)\b((?:access|refresh|id)[_-]?token|client[_-]?secret|bearer|api[_-]?key|token|secret|password|authorization)\b(?:[:=]\s*|\s+)(?:(?:bearer|basic|digest|negotiate|api[_-]?key|token|secret|password|authorization)\b(?:[:=]\s*|\s+))*[^\s&]+",
+            r#"(?i)\b((?:access|refresh|id|auth)[_-]?token|token[_-]?id|client[_-]?secret|bearer|api[_-]?key|token|secret|password|authorization)\b["']?(?:\s*[:=]\s*["']?|\s+)(?:(?:bearer|basic|digest|negotiate|api[_-]?key|token|secret|password|authorization)\b["']?(?:\s*[:=]\s*["']?|\s+))*[^\s&]+"#,
         )
         .expect("valid regex")
     });
     // Secrets in query strings (?code=..., &api_key=...).
-    // Only matches key=value pairs after ? or &, so prose like
-    // "status code: 200" is never touched.
+    // Only matches key=value pairs after ?, & or # (the
+    // fragment form `#access_token=...` from OAuth implicit flow), so
+    // prose like "status code: 200" is never touched.
     static QUERY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)([?&](?:code|token|access_token|refresh_token|id_token|api_key|apikey|client_secret|secret|password|auth)=)[^&\s#]+",
+            r"(?i)([?&#](?:code|token|access_token|refresh_token|id_token|auth_token|token_id|api[_-]?key|client[_-]?secret|secret|password|auth)=)[^&\s#]+",
         )
         .expect("valid regex")
     });
@@ -240,5 +245,28 @@ mod tests {
     #[test]
     fn test_code_word_outside_query_not_redacted() {
         assert_eq!(redact_pii("status code: 200"), "status code: 200");
+    }
+
+    #[test]
+    fn test_redact_more_secret_shapes() {
+        // Shapes the old patterns missed.
+        let cases = [
+            ("auth_token=aaa111", "aaa111"),
+            ("token_id=bbb222", "bbb222"),
+            ("GET /x?api-key=k9secret", "k9secret"),
+            ("GET /x?apiKey=camel1", "camel1"),
+            ("GET /x?clientSecret=camel2", "camel2"),
+            ("GET /cb#access_token=fragsecret&state=ok", "fragsecret"),
+            (r#"{"password": "jsonsecret"}"#, "jsonsecret"),
+            ("password : spacedsecret", "spacedsecret"),
+            ("auth_token: toksecret", "toksecret"),
+        ];
+        for (input, secret) in cases {
+            let out = redact_pii(input);
+            assert!(!out.contains(secret), "{secret} leaked in {out:?}");
+        }
+        // Surrounding data survives the fragment and JSON forms.
+        let out = redact_pii("GET /cb#access_token=fragsecret&state=ok");
+        assert!(out.contains("state=ok"), "got: {out}");
     }
 }

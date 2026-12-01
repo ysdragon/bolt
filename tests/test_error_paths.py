@@ -76,9 +76,11 @@ def test_aes_wrong_key_decrypt(client):
 
 
 def test_base64_decode_bad_input(client):
+    # Invalid input now raises (500) instead of
+    # silently returning an empty string.
     try:
         r = client.get("/base64/bad")
-        assert r.status_code == 200
+        assert r.status_code == 500
     except Exception:
         pass
 
@@ -110,9 +112,11 @@ def test_env_load_missing_file(client):
 
 
 def test_base64_url_decode_bad_input(client):
+    # Invalid input now raises (500) instead of
+    # silently returning an empty string.
     try:
         r = client.get("/base64/url-bad")
-        assert r.status_code == 200
+        assert r.status_code == 500
     except Exception:
         pass
 

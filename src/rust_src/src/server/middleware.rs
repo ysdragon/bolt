@@ -18,7 +18,16 @@ use crate::HTTP_SERVER_TYPE;
 
 use super::HttpServer;
 
-/// bolt_set_error_handler(server, handler_name) → set global error handler
+/// Validate a Ring function identifier used in generated error-handler code.
+fn valid_handler_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// bolt_set_error_handler(server, handler_name) → register a global error handler
 ring_func!(bolt_set_error_handler, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
@@ -31,14 +40,10 @@ ring_func!(bolt_set_error_handler, |p| {
     }
 
     let handler_name = ring_get_string!(p, 2);
-
-    if !handler_name
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '_')
-    {
+    if !valid_handler_identifier(handler_name) {
         ring_error!(
             p,
-            "set error handler: handler name must contain only alphanumeric characters and underscores"
+            "set error handler: handler name must be a non-empty identifier (letter/underscore first, then alphanumerics/underscores)"
         );
         return;
     }
@@ -57,7 +62,21 @@ ring_func!(bolt_set_error_handler, |p| {
     // parsed as a variable reference (R24), not a call.
     let vm = p as RingVM;
     let code = format!("func ringvm_errorhandler\n{handler_name}()\nringvm_passerror()\n");
+    // ring_vm_runcode returns void, so a
+    // failed definition was invisible. Clear the error flag, run the
+    // definition, and check the flag via the shim; on failure, clear
+    // again (so the stuck flag cannot suppress later errors) and raise.
+    let vm_ptr = vm.cast::<std::ffi::c_void>();
+    // SAFETY: vm_ptr is the live VM on the VM thread (ring_func body).
+    unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
     ring_vm_runcode_str(vm, &code);
+    // SAFETY: same live VM pointer as above.
+    if unsafe { super::bolt_vm_error_active(vm_ptr) } != 0 {
+        // SAFETY: same live VM pointer as above.
+        unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
+        ring_error!(p, "set error handler: failed to define ringvm_errorhandler");
+        return;
+    }
 
     ring_ret_number!(p, 1.0);
 });
@@ -174,6 +193,7 @@ ring_func!(bolt_before, |p| {
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
         return;
     }
 
@@ -196,6 +216,7 @@ ring_func!(bolt_after, |p| {
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
         return;
     }
 
@@ -209,3 +230,18 @@ ring_func!(bolt_after, |p| {
 
     ring_ret_number!(p, 1.0);
 });
+
+#[cfg(test)]
+mod tests {
+    use super::valid_handler_identifier;
+
+    #[test]
+    fn test_handler_identifier_validation() {
+        assert!(valid_handler_identifier("ringvm_errorhandler"));
+        assert!(valid_handler_identifier("_handler1"));
+        assert!(!valid_handler_identifier(""));
+        assert!(!valid_handler_identifier("9handler"));
+        assert!(!valid_handler_identifier("my-handler"));
+        assert!(!valid_handler_identifier("handler space"));
+    }
+}

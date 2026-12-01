@@ -39,12 +39,8 @@ type HmacSha256 = hmac::Hmac<sha2::Sha256>;
 /// Verifies a signed CSRF token against a session id and secret.
 ///
 /// The token format is `session_id.timestamp.signature`. Tokens older than one
-/// hour or more than 60 seconds in the future are rejected.
-///
-/// # Panics
-///
-/// Panics only if HMAC-SHA256 rejected the secret as an invalid key length;
-/// SHA-256 accepts keys of every length, so this cannot happen in practice.
+/// hour or more than 60 seconds in the future are rejected. Fails closed on
+/// every error, including HMAC construction.
 pub fn verify_csrf_token(token: &str, session_id: &str, secret: &str) -> bool {
     if token.is_empty() || secret.is_empty() || session_id.is_empty() {
         return false;
@@ -69,16 +65,32 @@ pub fn verify_csrf_token(token: &str, session_id: &str, secret: &str) -> bool {
         Err(_) => return false,
     };
 
+    // Verify the HMAC BEFORE the session-id comparison so
+    // response timing does not reveal which check failed.
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(payload.as_bytes());
+    let sig = hex::encode(mac.finalize().into_bytes());
+
+    if provided_sig.len() != sig.len() {
+        return false;
+    }
+    let signature_eq: bool = provided_sig.as_bytes().ct_eq(sig.as_bytes()).into();
+    if !signature_eq {
+        return false;
+    }
+
     // Constant-time session-id comparison (length guard first -
     // ct_eq requires equal lengths).
     if token_session_id.len() != session_id.len() {
         return false;
     }
-    let sid_eq: bool = token_session_id
+    let session_id_eq: bool = token_session_id
         .as_bytes()
         .ct_eq(session_id.as_bytes())
         .into();
-    if !sid_eq {
+    if !session_id_eq {
         return false;
     }
 
@@ -95,15 +107,7 @@ pub fn verify_csrf_token(token: &str, session_id: &str, secret: &str) -> bool {
         return false;
     }
 
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .expect("HMAC-SHA256 accepts keys of any length");
-    mac.update(payload.as_bytes());
-    let sig = hex::encode(mac.finalize().into_bytes());
-
-    if provided_sig.len() != sig.len() {
-        return false;
-    }
-    provided_sig.as_bytes().ct_eq(sig.as_bytes()).into()
+    true
 }
 
 /// bolt_enable_csrf(server, secret) → enable CSRF protection
@@ -127,6 +131,13 @@ ring_func!(bolt_enable_csrf, |p| {
     }
 
     let secret = ring_get_string!(p, 2);
+    if secret.len() < 32 {
+        ring_error!(
+            p,
+            "csrf: secret must be at least 32 bytes (use a random 32+ byte value)"
+        );
+        return;
+    }
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
@@ -191,7 +202,7 @@ ring_func!(bolt_csrf_token, |p| {
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     let secret = unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*ptr.cast::<HttpServer>();
         server.csrf_secret.clone().unwrap_or_default()
     };
     if secret.is_empty() {
@@ -217,29 +228,37 @@ ring_func!(bolt_csrf_token, |p| {
     // Ensure BOLTSESSION cookie is set in response so client returns it
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
-        let has_session_cookie = {
+        let server = &*ptr.cast::<HttpServer>();
+        // Clone the cookie header out and drop the
+        // request lock before the HMAC verify, so the VM thread does not
+        // hold current_request during cryptographic work.
+        let cookie_header = {
             let guard = server.current_request.lock();
-            guard.as_ref().is_some_and(|ctx| {
-                // Presence is not validity - an unverifiable
-                // cookie must be treated as absent so a fresh, signed
-                // cookie is issued for the current session id.
-                let raw = ctx
-                    .cookies
-                    .get("__Host-BOLTSESSION")
-                    .or_else(|| ctx.cookies.get("BOLTSESSION"));
-                match raw {
-                    Some(signed) => {
-                        crate::server::sessions::verify_session_id(signed, &server.session_secret)
-                            .is_some()
-                    }
-                    None => false,
-                }
-            })
+            guard
+                .as_ref()
+                .map(|ctx| ctx.cookie_header.clone())
+                .unwrap_or_default()
+        };
+        // Presence is not validity - an unverifiable cookie
+        // must be treated as absent so a fresh, signed cookie is issued
+        // for the current session id.
+        let raw = crate::server::cookie_value(&cookie_header, "__Host-BOLTSESSION")
+            .or_else(|| crate::server::cookie_value(&cookie_header, "BOLTSESSION"));
+        let has_session_cookie = match raw {
+            Some(signed) => {
+                crate::server::sessions::verify_session_id(&signed, &server.session_secret)
+                    .is_some()
+            }
+            None => false,
         };
         if !has_session_cookie {
-            let signed_id =
-                crate::server::sessions::sign_session_id(&session_id, &server.session_secret);
+            // Fail closed: never emit an unsigned id.
+            let Some(signed_id) =
+                crate::server::sessions::sign_session_id(&session_id, &server.session_secret)
+            else {
+                ring_ret_string!(p, "");
+                return;
+            };
             let (cookie_name, secure_flag) =
                 if server.tls.enabled || server.config.force_secure_cookies {
                     ("__Host-BOLTSESSION", "; Secure")
@@ -275,8 +294,11 @@ ring_func!(bolt_csrf_token, |p| {
         .as_secs();
     let payload = format!("{session_id}.{timestamp}");
 
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .expect("HMAC-SHA256 accepts keys of any length");
+    // Fail closed instead of expect across the FFI.
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+        ring_ret_string!(p, "");
+        return;
+    };
     mac.update(payload.as_bytes());
     let result = mac.finalize();
     let hmac_hex = hex::encode(result.into_bytes());
@@ -300,7 +322,7 @@ ring_func!(bolt_verify_csrf, |p| {
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     let (secret, session_id) = unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*ptr.cast::<HttpServer>();
         let session_id = server
             .current_request
             .lock()
@@ -342,7 +364,12 @@ fn default_jwt_ttl_seconds() -> u64 {
 fn valid_jwt_ttl(seconds: f64) -> bool {
     // Upper bound u32::MAX (~136 years): keeps `exp = now + ttl` far from
     // u64 overflow (which wrapped to an already-expired token in release).
-    seconds.is_finite() && seconds > 0.0 && seconds <= f64::from(u32::MAX)
+    // Integral and >= 1: 0.5 used to truncate to exp=now (the 30s leeway
+    // then made a half-second token live ~60x longer than requested).
+    seconds.is_finite()
+        && seconds >= 1.0
+        && seconds <= f64::from(u32::MAX)
+        && seconds.fract() == 0.0
 }
 
 /// Parse and validate JWT claim data: must be valid JSON
@@ -365,10 +392,19 @@ fn build_jwt_claims(data_json: &str, expires_in: Option<u64>) -> Result<JwtClaim
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    // Checked add; an overflowing exp used to wrap to an
+    // already-expired (or never-expiring) token in release builds.
+    let exp = match expires_in {
+        Some(e) => Some(
+            now.checked_add(e)
+                .ok_or_else(|| "JWT expiry overflow".to_string())?,
+        ),
+        None => None,
+    };
     Ok(JwtClaims {
         data,
         iat: Some(now),
-        exp: expires_in.map(|e| now + e),
+        exp,
     })
 }
 
@@ -1070,6 +1106,8 @@ mod tests {
         // Zero, negative, NaN and infinity previously saturated to 0 through
         // the float→u64 cast (immediately-expired tokens); now rejected.
         assert!(!valid_jwt_ttl(0.0));
+        assert!(!valid_jwt_ttl(0.5));
+        assert!(!valid_jwt_ttl(1.5));
         assert!(!valid_jwt_ttl(-60.0));
         assert!(!valid_jwt_ttl(f64::NAN));
         assert!(!valid_jwt_ttl(f64::INFINITY));
