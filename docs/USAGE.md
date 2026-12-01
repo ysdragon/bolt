@@ -316,9 +316,11 @@ When the same key appears multiple times, use `queryAll()` to get all values:
 @post("/login", func {
     username = $bolt.formField("username")
     password = $bolt.formField("password")
-    remember = $bolt.formField("remember")
-    
-    if username = "admin" and password = "secret"
+
+    # Never hardcode credentials. Store a password HASH (hash.bcrypt())
+    # in the environment/config and verify against it. Rate-limit /login.
+    cAdminHash = sysget("ADMIN_PASSWORD_HASH")
+    if username = "admin" and hash.verifyBcrypt(password, cAdminHash)
         $bolt.setSession("user", username)
         $bolt.redirect("/dashboard")
     else
@@ -1312,10 +1314,14 @@ new Bolt() {
     # Enable TLS
     enableTls("./certs/server.crt", "./certs/server.key")
     
-    # Force HTTPS redirect
+    # Force HTTPS redirect.
+    # Only trust X-Forwarded-Proto behind a configured proxy whitelist
+    # (proxyWhitelist()). Never echo the Host header into a redirect —
+    # use your own domain (or a validated allowlist). $bolt.uri() returns
+    # the real request path+query; $bolt.path() returns the route pattern.
     @before(func {
         if $bolt.header("X-Forwarded-Proto") = "http"
-            $bolt.redirectPermanent("https://" + $bolt.header("Host") + $bolt.path())
+            $bolt.redirectPermanent("https://app.example.com" + $bolt.uri())
         ok
     })
     

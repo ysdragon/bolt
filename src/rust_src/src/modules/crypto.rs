@@ -4,27 +4,63 @@
 
 //! Encryption/HMAC — AES-GCM and HMAC-SHA256
 
+// `#[allow]` is required here: clippy::wildcard_imports is evaluated before
+// rustc checks lint expectations, so `#[expect]` is always reported unfulfilled.
+#![expect(
+    clippy::allow_attributes,
+    reason = "clippy evaluates wildcard_imports before lint-expectation checks"
+)]
+// ring_func! generates pub extern fn items whose doc comments are dropped by expansion.
+#![expect(
+    missing_docs,
+    reason = "ring_func! discards doc comments on its generated pub items"
+)]
+
 use aes_gcm::aead::generic_array::typenum::U12;
 use aes_gcm::aead::rand_core::RngCore;
 use aes_gcm::aead::{Aead, KeyInit, OsRng};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
+use base64::Engine;
 use hmac::Mac;
+// ring_func! expands to code that calls the crate's free functions; glob keeps every helper in scope.
+#[allow(
+    clippy::wildcard_imports,
+    reason = "ring_func! expansions require all ring-lang-rs helpers in scope"
+)]
 use ring_lang_rs::*;
 
 type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+/// Cache key for Argon2-derived keys: (password string, 16-byte salt).
+type KdfCacheKey = (String, [u8; ARGON2_SALT_LEN]);
+/// Bounded cache of 32-byte AES keys derived by Argon2id.
+type KdfCache = std::sync::LazyLock<moka::sync::Cache<KdfCacheKey, [u8; 32]>>;
 
 const ARGON2_SALT_LEN: usize = 16;
+
+/// Bounded cache of derived keys: avoids repeating Argon2id for
+/// the same (key, salt) on legitimate re-decryption. Does NOT mitigate
+/// random-salt floods — every distinct salt still costs one full KDF run;
+/// rate-limit endpoints that decrypt untrusted input, or use raw 32-byte keys.
+static KDF_CACHE: KdfCache =
+    std::sync::LazyLock::new(|| moka::sync::Cache::builder().max_capacity(1024).build());
 
 /// Derive a 32-byte AES key from a password-like string key using Argon2id
 /// and a random 16-byte salt. String keys are NOT raw AES keys; stretching
 /// with a per-encryption salt defeats precomputed password guessing.
 fn derive_key_with_argon2(key_str: &str, salt: &[u8; ARGON2_SALT_LEN]) -> [u8; 32] {
-    let params = argon2::Params::new(19 * 1024, 2, 1, Some(32)).unwrap();
+    let cache_key = (key_str.to_string(), *salt);
+    if let Some(cached) = KDF_CACHE.get(&cache_key) {
+        return cached;
+    }
+    // Compile-time constants (19 MiB, t=2, p=1, 32-byte output) always satisfy Argon2's parameter bounds.
+    let params = argon2::Params::new(19 * 1024, 2, 1, Some(32))
+        .expect("valid Argon2 parameters (19 MiB, t=2, p=1, 32-byte output)");
     let argon2 = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut out = [0u8; 32];
     argon2
         .hash_password_into(key_str.as_bytes(), salt, &mut out)
         .expect("argon2 key derivation must not fail");
+    KDF_CACHE.insert(cache_key, out);
     out
 }
 
@@ -136,18 +172,13 @@ ring_func!(bolt_aes_decrypt, |p| {
     let ciphertext_b64 = ring_get_string!(p, 1);
     let key_str = ring_get_string!(p, 2);
 
-    use base64::Engine;
-    let combined = match base64::engine::general_purpose::STANDARD.decode(ciphertext_b64) {
-        Ok(v) => v,
-        Err(_) => {
-            ring_error!(p, "Invalid base64 ciphertext");
-            return;
-        }
+    let Ok(combined) = base64::engine::general_purpose::STANDARD.decode(ciphertext_b64) else {
+        ring_error!(p, "Invalid base64 ciphertext");
+        return;
     };
 
     match aes_decrypt_bytes(&combined, key_str) {
         Ok(plaintext) => {
-            use base64::Engine;
             let encoded = base64::engine::general_purpose::STANDARD.encode(&plaintext);
             ring_ret_string!(p, &encoded);
         }
@@ -168,12 +199,9 @@ ring_func!(bolt_hmac_sha256, |p| {
     let message = ring_get_string!(p, 1);
     let key = ring_get_string!(p, 2);
 
-    let mut mac = match <HmacSha256 as Mac>::new_from_slice(key.as_bytes()) {
-        Ok(m) => m,
-        Err(_) => {
-            ring_ret_string!(p, "");
-            return;
-        }
+    let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(key.as_bytes()) else {
+        ring_ret_string!(p, "");
+        return;
     };
     mac.update(message.as_bytes());
     let result = mac.finalize();
@@ -191,20 +219,14 @@ ring_func!(bolt_hmac_verify, |p| {
     let key = ring_get_string!(p, 2);
     let sig_hex = ring_get_string!(p, 3);
 
-    let sig_bytes = match hex::decode(sig_hex) {
-        Ok(v) => v,
-        Err(_) => {
-            ring_ret_number!(p, 0.0);
-            return;
-        }
+    let Ok(sig_bytes) = hex::decode(sig_hex) else {
+        ring_ret_number!(p, 0.0);
+        return;
     };
 
-    let mut mac = match <HmacSha256 as Mac>::new_from_slice(key.as_bytes()) {
-        Ok(m) => m,
-        Err(_) => {
-            ring_ret_number!(p, 0.0);
-            return;
-        }
+    let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(key.as_bytes()) else {
+        ring_ret_number!(p, 0.0);
+        return;
     };
     mac.update(message.as_bytes());
     let ok = mac.verify_slice(&sig_bytes).is_ok();

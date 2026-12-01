@@ -4,6 +4,32 @@
 
 //! HTTP Server Core
 
+// ring_func! expands to public extern "C" items whose generated span cannot carry
+// per-invocation attributes; the source-side `///` comments above each invocation
+// document the same FFI entry points for readers.
+#![expect(
+    missing_docs,
+    reason = "ring_func! generated FFI wrappers are documented at the macro call site"
+)]
+// The crate has no log/tracing dependency; startup diagnostics and Ring-facing
+// errors go to stderr/stdout from the C ABI boundary.
+#![expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "Ring C ABI entry points emit diagnostics directly; no logging facade is a dependency"
+)]
+// Ring's C ABI delivers all numbers as f64. Setters range-validate where the
+// domain requires it (rate limits, JWT TTL, SSE cap, timeouts); the remaining
+// casts are lossless widening or saturating f64→int conversions whose
+// semantics are part of the established C ABI contract.
+#![expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "Ring f64 ABI boundary: domain values are range-checked at setters; other casts are widening or documented saturating conversions"
+)]
+
 pub mod auth;
 pub mod cache;
 pub mod logging;
@@ -16,6 +42,12 @@ pub mod sse;
 pub mod templates;
 pub mod uploads;
 pub mod websocket;
+
+unsafe extern "C" {
+    /// Clears Ring's stuck error flags before each handler dispatch.
+    /// Compiled from `shim/bolt_vm_shim.c` by build.rs against $RING's headers.
+    fn bolt_vm_clear_error_flag(pVM: *mut std::ffi::c_void);
+}
 
 pub use auth::*;
 pub use cache::*;
@@ -31,7 +63,6 @@ pub use uploads::*;
 pub use websocket::*;
 
 use actix_cors::Cors;
-use actix_files::Files;
 use actix_web::{
     App, HttpRequest, HttpResponse, HttpServer as ActixHttpServer, Responder,
     http::{StatusCode, header},
@@ -42,7 +73,13 @@ use dashmap::DashMap;
 use futures_util::StreamExt;
 use moka::sync::Cache;
 use parking_lot::Mutex;
-use ring_lang_rs::*;
+use ring_lang_rs::{
+    ring_api_getcpointer, ring_api_isnumber, ring_api_isstring, ring_api_paracount,
+    ring_check_cpointer, ring_check_number, ring_check_paracount, ring_check_paracount_range,
+    ring_check_string, ring_error, ring_func, ring_get_number, ring_get_string,
+    ring_list_addstring_str, ring_new_list, ring_ret_cpointer, ring_ret_list, ring_ret_number,
+    ring_ret_string, ring_vm_callfunction_str, ring_vm_runcode_str,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -50,12 +87,14 @@ use std::time::{Duration, Instant};
 
 use crate::HTTP_SERVER_TYPE;
 
-use cookie::{Cookie, CookieJar, Key};
+use cookie::{Cookie, CookieJar};
 use governor::{Quota, RateLimiter};
 use ipnetwork::IpNetwork;
 use moka::policy::Expiry;
+use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 struct BoltCacheExpiry(u64);
 
@@ -86,41 +125,64 @@ impl Expiry<String, (String, u64)> for BoltCacheExpiry {
 }
 
 /// Route definition
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct RouteDefinition {
+    /// Method.
     pub method: String,
+    /// Path.
     pub path: String,
+    /// Handler name.
     pub handler_name: String,
+    /// Description.
     pub description: Option<String>,
+    /// Tags.
     pub tags: Vec<String>,
+    /// Constraints.
     pub constraints: Vec<(String, String)>,
+    /// Rate limit.
     pub rate_limit: Option<(u64, u64)>,
+    /// Before middleware.
     pub before_middleware: Vec<String>,
+    /// After middleware.
     pub after_middleware: Vec<String>,
 }
 
 /// Static file route
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct StaticRoute {
+    /// Url path.
     pub url_path: String,
+    /// Dir path.
     pub dir_path: String,
 }
 
+/// Enum responsebody.
+#[non_exhaustive]
+#[derive(Debug)]
 pub enum ResponseBody {
+    /// Bytes(vec<u8>),.
     Bytes(Vec<u8>),
+    /// File(string),.
     File(String),
 }
 
 /// Pending response (set by Ring handler)
+#[derive(Debug)]
 pub struct PendingResponse {
+    /// Status.
     pub status: u16,
+    /// Headers.
     pub headers: HashMap<String, String>,
+    /// Cookies.
     pub cookies: Vec<String>,
+    /// Body.
     pub body: ResponseBody,
+    /// Only headers.
     pub only_headers: bool,
 }
 
 impl PendingResponse {
+    /// Take existing.
     pub fn take_existing(
         response: &Arc<Mutex<Option<PendingResponse>>>,
     ) -> (HashMap<String, String>, Vec<String>) {
@@ -133,110 +195,163 @@ impl PendingResponse {
 }
 
 /// Current request context (accessible from Ring)
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct RequestContext {
+    /// Id.
     pub id: u64,
+    /// Request id.
     pub request_id: String,
+    /// Method.
     pub method: String,
+    /// Path.
     pub path: String,
+    /// Uri.
     pub uri: String,
+    /// Params.
     pub params: HashMap<String, String>,
+    /// Query.
     pub query: HashMap<String, Vec<String>>,
+    /// Form.
     pub form: HashMap<String, Vec<String>>,
+    /// Headers.
     pub headers: HashMap<String, String>,
+    /// Cookies.
     pub cookies: HashMap<String, String>,
+    /// Body.
     pub body: Vec<u8>,
+    /// Handler name.
     pub handler_name: String,
+    /// Files.
     pub files: Vec<UploadedFile>,
+    /// Session id.
     pub session_id: String,
+    /// Peer addr.
     pub peer_addr: String,
 }
 
 /// Uploaded file from multipart form
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct UploadedFile {
+    /// Name.
     pub name: String,
+    /// Filename.
     pub filename: String,
+    /// Content type.
     pub content_type: String,
+    /// Data.
     pub data: Vec<u8>,
 }
 
 /// CORS configuration
-#[derive(Clone)]
+#[derive(Clone, Debug, Default)]
 pub struct CorsConfig {
+    /// Enabled.
     pub enabled: bool,
+    /// Origins.
     pub origins: Vec<String>,
+    /// Credentials.
     pub credentials: bool,
 }
 
-impl Default for CorsConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            origins: Vec::new(),
-            credentials: false,
-        }
-    }
-}
-
 /// WebSocket route definition
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct WsRouteDefinition {
+    /// Path.
     pub path: String,
+    /// On connect.
     pub on_connect: Option<String>,
+    /// On message.
     pub on_message: Option<String>,
+    /// On disconnect.
     pub on_disconnect: Option<String>,
+    /// Before middleware.
     pub before_middleware: Vec<(String, String)>,
+    /// After middleware.
     pub after_middleware: Vec<(String, String)>,
 }
 
 /// Outgoing WebSocket message (per-client channel)
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum WsOutMessage {
+    /// Text(string),.
     Text(String),
+    /// Binary(vec<u8>),.
     Binary(Vec<u8>),
+    /// Pong(bytes.
     Pong(bytes::Bytes),
+    /// Close.
     Close {
+        /// Code.
         code: Option<u16>,
+        /// Reason.
         reason: Option<String>,
     },
 }
 
 /// WebSocket event context (accessible from Ring during WS callbacks)
+#[derive(Debug)]
 pub struct WsEventContext {
+    /// Client id.
     pub client_id: String,
+    /// Event type.
     pub event_type: String,
+    /// Message.
     pub message: String,
+    /// Is binary.
     pub is_binary: bool,
+    /// Binary data.
     pub binary_data: Vec<u8>,
+    /// Path.
     pub path: String,
+    /// Params.
     pub params: HashMap<String, String>,
 }
 
 /// TLS Configuration
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TlsConfig {
+    /// Enabled.
     pub enabled: bool,
+    /// Cert path.
     pub cert_path: String,
+    /// Key path.
     pub key_path: String,
 }
 
 /// Server Configuration
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// Request timeout ms.
     pub request_timeout_ms: u64,
+    /// Body size limit.
     pub body_size_limit: usize,
+    /// Ip whitelist.
     pub ip_whitelist: Vec<IpNetwork>,
+    /// Ip blacklist.
     pub ip_blacklist: Vec<IpNetwork>,
+    /// Proxy whitelist.
     pub proxy_whitelist: Vec<String>,
+    /// Session max capacity.
     pub session_max_capacity: u64,
+    /// Session ttl secs.
     pub session_ttl_secs: u64,
+    /// Cache max capacity.
     pub cache_max_capacity: u64,
+    /// Cache ttl secs.
     pub cache_ttl_secs: u64,
+    /// Force secure cookies.
     pub force_secure_cookies: bool,
+    /// Max multipart fields.
     pub max_multipart_fields: usize,
+    /// Max multipart field size.
     pub max_multipart_field_size: usize,
+    /// Csrf auto verify.
     pub csrf_auto_verify: bool,
+    /// When true, X-Request-Id is a `UUIDv4` (globally unique, ~262ns/req).
+    /// Default false: process-tagged monotonic counter (~50ns/req), unique
+    /// across restarts/instances — enough for log correlation.
+    pub request_id_uuid: bool,
 }
 
 impl Default for ServerConfig {
@@ -255,93 +370,161 @@ impl Default for ServerConfig {
             max_multipart_fields: 1000,
             max_multipart_field_size: 10 * 1024 * 1024,
             csrf_auto_verify: false,
+            request_id_uuid: false,
         }
     }
 }
 
 /// SSE route definition
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct SseRouteDefinition {
+    /// Path.
     pub path: String,
+    /// Handler name.
     pub handler_name: String,
+    /// Filter params.
     pub filter_params: bool,
 }
 
+/// Struct vmptr(pub *mut c void);.
+#[derive(Debug)]
 pub struct VmPtr(pub *mut c_void);
 
-// SAFETY: VmPtr is only accessed through Arc<Mutex<VmPtr>> (see HttpServer.vm field).
-// The Mutex ensures exclusive access when the pointer is dereferenced, and Arc ensures
-// the pointer outlives all references. The raw pointer is never dereferenced outside
-// the dedicated VM thread without going through the Mutex.
+// SAFETY: The VM pointer is only dereferenced on the dedicated bolt-vm thread
+// while run_server is active, and on the Ring main thread strictly BEFORE
+// bolt_listen starts or AFTER it returns (run_server joins the VM thread
+// before returning). The Mutex serializes handle ownership, not
+// VM access; exclusion comes from that lifecycle, not from the lock.
 unsafe impl Send for VmPtr {}
+// SAFETY: `VmPtr` is only dereferenced from the single bolt-vm thread, or on the
+// Ring main thread before the VM starts / after it is joined.
 unsafe impl Sync for VmPtr {}
 
 /// HTTP Server state
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "HttpServer fields mirror the Ring-facing state layout"
+)]
+#[derive(Debug)]
 pub struct HttpServer {
+    /// Port.
     pub port: u16,
+    /// Host.
     pub host: String,
+    /// Routes.
     pub routes: Vec<RouteDefinition>,
+    /// Ws routes.
     pub ws_routes: Vec<WsRouteDefinition>,
+    /// Sse routes.
     pub sse_routes: Vec<SseRouteDefinition>,
+    /// Static routes.
     pub static_routes: Vec<StaticRoute>,
+    /// Middlewares.
     pub middlewares: Vec<String>,
+    /// Before handlers.
     pub before_handlers: Vec<String>,
+    /// After handlers.
     pub after_handlers: Vec<String>,
+    /// Cors.
     pub cors: CorsConfig,
+    /// Compression.
     pub compression: bool,
+    /// Tls.
     pub tls: TlsConfig,
+    /// Config.
     pub config: ServerConfig,
+    /// Start time.
     pub start_time: Instant,
-    pub sessions: Arc<Cache<String, Arc<std::sync::Mutex<HashMap<String, String>>>>>,
+    /// Sessions.
+    pub sessions: Arc<Cache<String, Arc<Mutex<HashMap<String, String>>>>>,
+    /// Max multipart fields.
     pub max_multipart_fields: usize,
+    /// Max multipart field size.
     pub max_multipart_field_size: usize,
+    /// Cache.
     pub cache: Arc<Cache<String, (String, u64)>>,
+    /// Ws broadcast tx.
     pub ws_broadcast_tx: tokio::sync::broadcast::Sender<String>,
+    /// Vm.
     pub vm: Arc<Mutex<VmPtr>>,
+    /// Running.
     pub running: Arc<Mutex<bool>>,
+    /// Current request.
     pub current_request: Arc<Mutex<Option<RequestContext>>>,
+    /// Current response.
     pub current_response: Arc<Mutex<Option<PendingResponse>>>,
+    /// Ws clients.
     pub ws_clients: Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>>,
+    /// Ws rooms.
     pub ws_rooms: Arc<DashMap<String, HashSet<String>>>,
+    /// Ws client rooms.
     pub ws_client_rooms: Arc<DashMap<String, HashSet<String>>>,
+    /// Ws event.
     pub ws_event: Arc<Mutex<Option<WsEventContext>>>,
+    /// Sse broadcast channels.
     pub sse_broadcast_channels:
         Arc<Mutex<HashMap<String, tokio::sync::broadcast::Sender<SseEvent>>>>,
+    /// Error handler.
     pub error_handler: Option<String>,
+    /// Openapi spec.
     pub openapi_spec: Option<String>,
+    /// Openapi enabled.
     pub openapi_enabled: bool,
+    /// Openapi title.
     pub openapi_title: String,
+    /// Openapi version.
     pub openapi_version: String,
+    /// Openapi description.
     pub openapi_description: String,
+    /// Server shutdown tx.
     pub server_shutdown_tx: tokio::sync::broadcast::Sender<()>,
+    /// Template cache.
     pub template_cache: Arc<std::sync::RwLock<HashMap<String, (String, u128)>>>,
+    /// Regex cache.
     pub regex_cache: Arc<Mutex<HashMap<String, regex::Regex>>>,
+    /// Csrf secret.
     pub csrf_secret: Option<String>,
+    /// Session secret.
     pub session_secret: String,
+    /// Body size limit.
     pub body_size_limit: Arc<std::sync::atomic::AtomicUsize>,
+    /// Ws connection count.
     pub ws_connection_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// Ws per ip count.
     pub ws_per_ip_count: Arc<DashMap<String, usize>>,
+    /// Ws client ips.
     pub ws_client_ips: Arc<DashMap<String, String>>,
+    /// Ws max connections.
     pub ws_max_connections: usize,
+    /// Ws max per ip.
     pub ws_max_per_ip: usize,
+    /// Ws message rate limit.
     pub ws_message_rate_limit: u64,
+    /// Ws event aborted.
     pub ws_event_aborted: Arc<Mutex<bool>>,
+    /// Ws dropped count.
     pub ws_dropped_count: Arc<std::sync::atomic::AtomicU64>,
+    /// Sse max subscribers.
     pub sse_max_subscribers: usize,
 }
 
 #[derive(Clone, Debug)]
+/// Struct sseevent.
 pub struct SseEvent {
+    /// Event.
     pub event: Option<String>,
+    /// Data.
     pub data: String,
+    /// Params.
     pub params: HashMap<String, String>,
+    /// Id.
     pub id: Option<String>,
+    /// Retry.
     pub retry: Option<u64>,
 }
 
 impl HttpServer {
-    #[allow(clippy::arc_with_non_send_sync)]
+    /// New.
     pub fn new(vm: *mut c_void) -> Self {
         let mut server = Self {
             port: 3000,
@@ -409,6 +592,7 @@ impl HttpServer {
         server
     }
 
+    /// Add ws route.
     pub fn add_ws_route(
         &mut self,
         path: &str,
@@ -426,6 +610,7 @@ impl HttpServer {
         });
     }
 
+    /// Add static.
     pub fn add_static(&mut self, url_path: &str, dir_path: &str) {
         self.static_routes.push(StaticRoute {
             url_path: url_path.to_string(),
@@ -433,6 +618,7 @@ impl HttpServer {
         });
     }
 
+    /// Add route.
     pub fn add_route(&mut self, method: &str, path: &str, handler_name: &str) {
         let actix_path = convert_path_params(path);
         self.routes.push(RouteDefinition {
@@ -448,6 +634,7 @@ impl HttpServer {
         });
     }
 
+    /// Set route description.
     pub fn set_route_description(&mut self, method: &str, path: &str, description: &str) {
         let actix_path = convert_path_params(path);
         for route in &mut self.routes {
@@ -458,6 +645,7 @@ impl HttpServer {
         }
     }
 
+    /// Add route tag.
     pub fn add_route_tag(&mut self, method: &str, path: &str, tag: &str) {
         let actix_path = convert_path_params(path);
         for route in &mut self.routes {
@@ -470,6 +658,7 @@ impl HttpServer {
         }
     }
 
+    /// Add constraint.
     pub fn add_constraint(&mut self, handler_name: &str, param_name: &str, pattern: &str) {
         for route in &mut self.routes {
             if route.handler_name == handler_name {
@@ -483,6 +672,10 @@ impl HttpServer {
 }
 
 /// VM thread work item: either an HTTP request or a WebSocket event
+#[expect(
+    clippy::large_enum_variant,
+    reason = "both variants are sent through the same channel; boxing would add an allocation per request"
+)]
 pub(crate) enum VmWork {
     Http {
         ctx: RequestContext,
@@ -494,6 +687,9 @@ pub(crate) enum VmWork {
         ctx: WsEventContext,
         done_tx: Option<tokio::sync::oneshot::Sender<()>>,
     },
+    /// Deterministic teardown signal: the VM thread exits its
+    /// loop so `run_server` can join it before returning to the Ring main thread.
+    Shutdown,
 }
 
 // SAFETY: All fields in VmWork (RequestContext, String, oneshot::Sender) are already Send.
@@ -502,7 +698,6 @@ unsafe impl Send for VmWork {}
 
 // Actix Web application state
 #[derive(Clone)]
-#[allow(clippy::type_complexity)]
 pub(crate) struct AppState {
     routes: Vec<RouteDefinition>,
     sse_broadcast_channels: Arc<Mutex<HashMap<String, tokio::sync::broadcast::Sender<SseEvent>>>>,
@@ -533,9 +728,28 @@ pub(crate) struct AppState {
     sse_subscriber_counts: Arc<DashMap<String, usize>>,
     sse_max_subscribers: usize,
     request_timeout_ms: u64,
+    request_id_uuid: bool,
 }
 
-/// Check route constraints (standalone function for AppState)
+/// Any method that is not explicitly safe is state-changing
+/// and must pass CSRF verification (covers custom verbs too).
+pub(crate) fn is_state_changing(method: &str) -> bool {
+    !matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE")
+}
+
+/// Check route constraints (standalone function for `AppState`).
+///
+/// A malformed constraint regex cannot fail to compile here because an empty
+/// fallback pattern is used; no reachable panic path exists.
+///
+/// # Panics
+///
+/// Panics only if the shared regex fallback itself is invalid, which cannot
+/// happen for the literal `^$` used by this function.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "call sites always use the standard HashMap hasher"
+)]
 pub fn check_route_constraints(
     routes: &[RouteDefinition],
     handler_name: &str,
@@ -546,17 +760,24 @@ pub fn check_route_constraints(
         if route.handler_name == handler_name {
             for (param_name, pattern) in &route.constraints {
                 if let Some(value) = params.get(param_name) {
-                    // Narrow lock scope: clone regex, drop lock before matching
-                    let re = {
+                    // Compile WITHOUT holding the cache lock;
+                    // double-check after compile so racers share one regex.
+                    let cached = {
+                        let cache = regex_cache.lock();
+                        cache.get(pattern).cloned()
+                    };
+                    let re = if let Some(re) = cached {
+                        re
+                    } else {
+                        #[expect(
+                            clippy::regex_creation_in_loops,
+                            reason = "compiled regexes are cached in the shared Arc<Mutex<HashMap>> cache"
+                        )]
+                        let compiled = regex::Regex::new(pattern).unwrap_or_else(|_| {
+                            regex::Regex::new("^$").expect("literal fallback regex always compiles")
+                        });
                         let mut cache = regex_cache.lock();
-                        #[allow(clippy::regex_creation_in_loops)]
-                        cache
-                            .entry(pattern.clone())
-                            .or_insert_with(|| {
-                                regex::Regex::new(pattern)
-                                    .unwrap_or_else(|_| regex::Regex::new("^$").unwrap())
-                            })
-                            .clone()
+                        cache.entry(pattern.clone()).or_insert(compiled).clone()
                     };
                     if !re.is_match(value) {
                         return Some(param_name.clone());
@@ -574,6 +795,11 @@ pub fn check_route_constraints(
 /// Also converts wildcard segments:
 ///   - `*name` → `{name:.*}`  (catch-all, accessible via $bolt.param("name"))
 ///   - `*`    → `{_:.*}`      (anonymous catch-all, not exposed as a named param)
+///
+/// # Panics
+///
+/// Does not panic: a peeked character is always available to `next()`, and all
+/// allocations are infallible for valid string input.
 pub fn convert_path_params(path: &str) -> String {
     let mut result = String::new();
     let mut chars = path.chars().peekable();
@@ -584,7 +810,7 @@ pub fn convert_path_params(path: &str) -> String {
             result.push('{');
             while let Some(&next) = chars.peek() {
                 if next.is_alphanumeric() || next == '_' {
-                    result.push(chars.next().unwrap());
+                    result.push(chars.next().expect("peeked character must exist"));
                 } else {
                     break;
                 }
@@ -595,7 +821,7 @@ pub fn convert_path_params(path: &str) -> String {
             let mut name = String::new();
             while let Some(&next) = chars.peek() {
                 if next.is_alphanumeric() || next == '_' {
-                    name.push(chars.next().unwrap());
+                    name.push(chars.next().expect("peeked character must exist"));
                 } else {
                     break;
                 }
@@ -623,7 +849,7 @@ fn is_catch_all_path(path: &str) -> bool {
     path.trim_start_matches('/')
         .split('/')
         .next()
-        .map_or(false, |seg| seg.starts_with('{') && seg.ends_with(":.*}"))
+        .is_some_and(|seg| seg.starts_with('{') && seg.ends_with(":.*}"))
 }
 
 /// Register a single HTTP route on the app for the given method.
@@ -715,8 +941,7 @@ where
                 }
                 Err(_) => {
                     eprintln!(
-                        "[bolt] Warning: invalid HTTP method '{}' for route {}",
-                        custom_method, path
+                        "[bolt] Warning: invalid HTTP method '{custom_method}' for route {path}"
                     );
                 }
             }
@@ -779,8 +1004,16 @@ where
 ///
 /// Registration order matters: actix matches routes in registration order,
 /// so catch-all routes (`/*`, `/*name`) are registered last to prevent them
-/// from shadowing framework endpoints (OpenAPI spec, docs UI) and static
+/// from shadowing framework endpoints (`OpenAPI` spec, docs UI) and static
 /// file mounts.
+#[expect(
+    clippy::too_many_lines,
+    reason = "route registration is kept in one place so ordering guarantees are visible"
+)]
+#[expect(
+    clippy::ref_option,
+    reason = "the OpenAPI spec is optional and borrowed from the shared config"
+)]
 fn build_route_app<T>(
     mut app: actix_web::App<T>,
     routes: &[RouteDefinition],
@@ -839,22 +1072,80 @@ where
         let url_path = if url_path.is_empty() { "/" } else { url_path };
         let dir_path = static_route.dir_path.clone();
         let canonical_root = std::path::Path::new(&dir_path).canonicalize().ok();
-        app = app.service(
-            Files::new(url_path, &static_route.dir_path)
-                .index_file("index.html")
-                .path_filter(move |path, _| {
-                    let full_path = std::path::Path::new(&dir_path).join(path);
-                    let resolved = match full_path.canonicalize() {
-                        Ok(p) => p,
-                        Err(_) => return false,
-                    };
-                    if let Some(ref root) = canonical_root {
-                        resolved.starts_with(root)
-                    } else {
-                        false
-                    }
-                }),
+        // The raw Files service bypassed IP allow/deny lists.
+        // Guarded handler keeps the canonicalized path filter, index_file
+        // and dotfile-hiding semantics, and answers GET + HEAD.
+        let mount = format!("{url_path}/{{bolt_static_path:.*}}");
+        let dir_for_handler = dir_path.clone();
+        let root_for_handler = canonical_root.clone();
+        let handler = move |req: HttpRequest, state: web::Data<AppState>| {
+            let dir = dir_for_handler.clone();
+            let root = root_for_handler.clone();
+            async move {
+                let peer = req
+                    .peer_addr()
+                    .map(|a| a.ip().to_string())
+                    .unwrap_or_default();
+                let headers: std::collections::HashMap<String, String> = req
+                    .headers()
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        v.to_str()
+                            .ok()
+                            .map(|s| (k.as_str().to_lowercase(), s.to_string()))
+                    })
+                    .collect();
+                let ip_str = resolve_client_ip(&peer, &headers, &state.proxy_whitelist);
+                if let Ok(ip) = ip_str.parse::<std::net::IpAddr>()
+                    && !is_ip_allowed(ip, &state.ip_whitelist, &state.ip_blacklist)
+                {
+                    return HttpResponse::Forbidden().body("Forbidden");
+                }
+                let rel: String = req
+                    .match_info()
+                    .get("bolt_static_path")
+                    .unwrap_or("")
+                    .to_string();
+                // Preserve actix-files dotfile hiding (also blocks '..').
+                if std::path::Path::new(&rel)
+                    .components()
+                    .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+                {
+                    return HttpResponse::NotFound().body("Not Found");
+                }
+                let mut full = std::path::Path::new(&dir).join(&rel);
+                if rel.is_empty() || full.is_dir() {
+                    full = full.join("index.html");
+                }
+                let Ok(resolved) = full.canonicalize() else {
+                    return HttpResponse::NotFound().body("Not Found");
+                };
+                match root {
+                    Some(ref r) if resolved.starts_with(r) => {}
+                    _ => return HttpResponse::NotFound().body("Not Found"),
+                }
+                match actix_files::NamedFile::open_async(resolved).await {
+                    Ok(f) => f.into_response(&req),
+                    Err(_) => HttpResponse::NotFound().body("Not Found"),
+                }
+            }
+        };
+        app = app.route(
+            &mount,
+            web::route()
+                .guard(actix_web::guard::Any(actix_web::guard::Get()).or(actix_web::guard::Head()))
+                .to(handler.clone()),
         );
+        if url_path != "/" {
+            app = app.route(
+                url_path,
+                web::route()
+                    .guard(
+                        actix_web::guard::Any(actix_web::guard::Get()).or(actix_web::guard::Head()),
+                    )
+                    .to(handler),
+            );
+        }
     }
 
     if let Some(spec) = openapi_spec {
@@ -913,6 +1204,23 @@ where
     app
 }
 
+/// IP-list guard for `SwaggerUi` asset routes under /docs/
+/// (the /docs redirect and /openapi.json self-check via `check_openapi_ip`).
+/// Applied in the outer middleware chain; a no-op for non-/docs/ paths, so
+/// it is safe to wrap unconditionally even when docs are disabled.
+async fn docs_ip_guard<B: actix_web::body::MessageBody + 'static>(
+    req: actix_web::dev::ServiceRequest,
+    next: actix_web::middleware::Next<B>,
+) -> Result<actix_web::dev::ServiceResponse<actix_web::body::EitherBody<B>>, actix_web::Error> {
+    if req.path().starts_with("/docs/")
+        && let Some(state) = req.app_data::<web::Data<AppState>>()
+        && let Some(resp) = check_openapi_ip(req.request(), state)
+    {
+        return Ok(req.into_response(resp).map_into_right_body());
+    }
+    Ok(next.call(req).await?.map_into_left_body())
+}
+
 fn check_openapi_ip(req: &HttpRequest, state: &AppState) -> Option<HttpResponse> {
     let headers: HashMap<String, String> = req
         .headers()
@@ -930,12 +1238,15 @@ fn check_openapi_ip(req: &HttpRequest, state: &AppState) -> Option<HttpResponse>
     }
 
     let parsed_ip = if client_ip_str == "::1" {
-        std::net::IpAddr::from_str("127.0.0.1")
-            .unwrap_or_else(|_| std::net::IpAddr::from_str("0.0.0.0").unwrap())
+        std::net::IpAddr::from_str("127.0.0.1").unwrap_or_else(|_| {
+            std::net::IpAddr::from_str("0.0.0.0").expect("literal IP address always parses")
+        })
     } else {
         client_ip_str
             .parse::<std::net::IpAddr>()
-            .unwrap_or_else(|_| std::net::IpAddr::from_str("0.0.0.0").unwrap())
+            .unwrap_or_else(|_| {
+                std::net::IpAddr::from_str("0.0.0.0").expect("literal IP address always parses")
+            })
     };
 
     if !is_ip_allowed(parsed_ip, &state.ip_whitelist, &state.ip_blacklist) {
@@ -955,22 +1266,18 @@ fn resolve_client_ip(
     }
 
     let is_trusted = proxy_whitelist.iter().any(|allowed| {
-        allowed
-            .parse::<IpNetwork>()
-            .map(|net| {
-                peer_addr
-                    .parse::<std::net::IpAddr>()
-                    .map(|ip| net.contains(ip))
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
+        allowed.parse::<IpNetwork>().is_ok_and(|net| {
+            peer_addr
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| net.contains(ip))
+        })
     });
 
     if is_trusted {
         if let Some(forwarded) = headers.get("x-forwarded-for") {
             let ips: Vec<&str> = forwarded
                 .split(',')
-                .map(|s| s.trim())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
 
@@ -984,8 +1291,7 @@ fn resolve_client_ip(
                 let is_trusted_proxy = proxy_whitelist.iter().any(|allowed| {
                     allowed
                         .parse::<IpNetwork>()
-                        .map(|net| net.contains(addr))
-                        .unwrap_or(false)
+                        .is_ok_and(|net| net.contains(addr))
                 });
                 client_ip = addr.to_string();
                 if !is_trusted_proxy {
@@ -996,7 +1302,9 @@ fn resolve_client_ip(
         }
         if let Some(real_ip) = headers.get("x-real-ip") {
             let trimmed = real_ip.trim();
-            if !trimmed.is_empty() {
+            // Only honor a parseable IP - garbage values
+            // used to become the client identity for rate limits/IP lists.
+            if trimmed.parse::<std::net::IpAddr>().is_ok() {
                 return trimmed.to_string();
             }
         }
@@ -1005,7 +1313,30 @@ fn resolve_client_ip(
     peer_addr.to_string()
 }
 
+/// True while a server is listening. Security/session/cache
+/// configuration must not change under running workers; reset on stop so a
+/// restarted server can be reconfigured before its next listen.
+pub static SERVER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 static REQUEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Hex chars taken from the high 64 bits of a `UUIDv4` (48 bits of entropy;
+/// the version nibble sits at hex index 12, so all 12 chars are random).
+const REQUEST_TAG_HEX_CHARS: usize = 12;
+
+/// Per-process tag (12 hex chars = 48 bits, generated ONCE at first use).
+/// Prefixing the counter makes request ids unique across restarts/instances
+/// without paying UUID cost per request (Fastify uses a bare counter, which
+/// collides after a restart). Collision chance after 1k restarts: ~1e-9.
+/// ~50ns/req total vs ~262ns for `UUIDv4`.
+static REQUEST_TAG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let (hi, _lo) = uuid::Uuid::new_v4().as_u64_pair();
+    format!("{hi:016x}")
+        .chars()
+        .take(REQUEST_TAG_HEX_CHARS)
+        .collect()
+});
 
 fn next_request_id() -> u64 {
     REQUEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1038,8 +1369,9 @@ ring_func!(bolt_set_host, |p| {
 
     let host = ring_get_string!(p, 2);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.host = host.to_string();
     }
 
@@ -1064,13 +1396,58 @@ ring_func!(bolt_route, |p| {
     let path = ring_get_string!(p, 3);
     let handler_name = ring_get_string!(p, 4);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.add_route(method, path, handler_name);
     }
 
     ring_ret_number!(p, 1.0);
 });
+
+/// Releases the boxed `HttpServer`. Only valid after `bolt_listen`
+/// has returned; the handle is unusable afterwards. Call exactly once.
+fn bolt_free_impl(ptr: *mut HttpServer) {
+    if !ptr.is_null() {
+        // SAFETY: ptr came from Box::into_raw in bolt_new; this is the single
+        // matching reclamation (documented call-once contract).
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+/// bolt_free(server) → number (1) — release the server object after stop.
+ring_func!(bolt_free, |p| {
+    ring_check_paracount!(p, 1);
+    ring_check_cpointer!(p, 1);
+
+    let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    if ptr.is_null() {
+        ring_ret_number!(p, 1.0);
+        return;
+    }
+
+    // Refuse to free a running server: that would be use-after-free.
+    // SAFETY: ptr is a live HttpServer cpointer (null-checked above); this
+    // read runs on the Ring VM thread like every ring_func body.
+    let running = unsafe {
+        let server = &*(ptr.cast::<HttpServer>());
+        *server.running.lock()
+    };
+    if running {
+        ring_error!(p, "bolt_free: server is still running; stop it first");
+        return;
+    }
+
+    bolt_free_impl(ptr.cast::<HttpServer>());
+    ring_ret_number!(p, 1.0);
+});
+
+/// Integral, in-range port check (no silent u16 wrap).
+pub(crate) fn valid_port(p: f64) -> bool {
+    p.is_finite() && p >= 1.0 && p <= 65535.0 && p.fract() == 0.0
+}
 
 /// bolt_listen(server, port) → starts server (blocks!)
 ring_func!(bolt_listen, |p| {
@@ -1084,10 +1461,30 @@ ring_func!(bolt_listen, |p| {
         return;
     }
 
-    let port = ring_get_number!(p, 2) as u16;
+    let port_f = ring_get_number!(p, 2);
+    // Reject out-of-range/non-integral ports instead of wrapping
+    // (70000 used to wrap to 4464).
+    if !valid_port(port_f) {
+        ring_error!(p, "port must be an integer between 1 and 65535");
+        return;
+    }
+    let port = port_f as u16;
 
-    unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+    // A second bolt_listen while one is active would spawn another VM
+    // thread sharing the same VM. Reject it explicitly.
+    // Read through a shared ref so no &mut alias is live across ring_error!
+    // (Ring may re-enter user bytecode synchronously).
+    // SAFETY: `ptr` is a validated, non-null HttpServer cpointer and the read
+    // happens on the single Ring VM thread with no live mutable alias.
+    let already_running = unsafe { *(*ptr.cast::<HttpServer>()).running.lock() };
+    if already_running {
+        ring_error!(p, "bolt_listen: server is already running");
+        return;
+    }
+
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
+    let start_failed = unsafe {
+        let server = &mut *ptr.cast::<HttpServer>();
         server.port = port;
         *server.running.lock() = true;
 
@@ -1102,25 +1499,25 @@ ring_func!(bolt_listen, |p| {
         let compression = server.compression;
         let tls = server.tls.clone();
         let ws_broadcast_tx = server.ws_broadcast_tx.clone();
-        let ws_clients = server.ws_clients.clone();
-        let ws_rooms = server.ws_rooms.clone();
-        let ws_client_rooms = server.ws_client_rooms.clone();
-        let ws_event = server.ws_event.clone();
+        let ws_clients = Arc::clone(&server.ws_clients);
+        let ws_rooms = Arc::clone(&server.ws_rooms);
+        let ws_client_rooms = Arc::clone(&server.ws_client_rooms);
+        let ws_event = Arc::clone(&server.ws_event);
         let error_handler = server.error_handler.clone();
         // When no @error() handler is registered, install a default
         // ringvm_errorhandler that just calls ringvm_passerror().
         if server.error_handler.is_none() {
             ring_vm_runcode_str(
-                p as RingVM,
+                p.cast::<ring_lang_rs::ffi::VM>(),
                 "func ringvm_errorhandler\nringvm_passerror()\n",
             );
         }
-        let sse_broadcast_channels = server.sse_broadcast_channels.clone();
+        let sse_broadcast_channels = Arc::clone(&server.sse_broadcast_channels);
         let server_shutdown_rx = server.server_shutdown_tx.subscribe();
-        let vm = server.vm.clone();
-        let current_request = server.current_request.clone();
-        let current_response = server.current_response.clone();
-        let running = server.running.clone();
+        let vm = Arc::clone(&server.vm);
+        let current_request = Arc::clone(&server.current_request);
+        let current_response = Arc::clone(&server.current_response);
+        let running = Arc::clone(&server.running);
         let openapi_spec = if server.openapi_enabled {
             Some(self::openapi::generate_openapi_spec(
                 &routes,
@@ -1131,16 +1528,16 @@ ring_func!(bolt_listen, |p| {
         } else {
             server.openapi_spec.clone()
         };
-        let body_size_limit = server.body_size_limit.clone();
+        let body_size_limit = Arc::clone(&server.body_size_limit);
 
-        let ws_connection_count = server.ws_connection_count.clone();
-        let ws_per_ip_count = server.ws_per_ip_count.clone();
-        let ws_client_ips = server.ws_client_ips.clone();
+        let ws_connection_count = Arc::clone(&server.ws_connection_count);
+        let ws_per_ip_count = Arc::clone(&server.ws_per_ip_count);
+        let ws_client_ips = Arc::clone(&server.ws_client_ips);
         let ws_max_connections = server.ws_max_connections;
         let ws_max_per_ip = server.ws_max_per_ip;
         let ws_message_rate_limit = server.ws_message_rate_limit;
-        let ws_event_aborted = server.ws_event_aborted.clone();
-        let ws_dropped_count = server.ws_dropped_count.clone();
+        let ws_event_aborted = Arc::clone(&server.ws_event_aborted);
+        let ws_dropped_count = Arc::clone(&server.ws_dropped_count);
         let sse_subscriber_counts = Arc::new(DashMap::<String, usize>::new());
         let sse_max_subscribers = server.sse_max_subscribers;
 
@@ -1153,7 +1550,7 @@ ring_func!(bolt_listen, |p| {
             Arc<governor::DefaultKeyedRateLimiter<String>>,
         >::new());
 
-        let old_cache = server.cache.clone();
+        let old_cache = Arc::clone(&server.cache);
         server.cache = Arc::new(
             Cache::builder()
                 .max_capacity(server.config.cache_max_capacity)
@@ -1164,7 +1561,7 @@ ring_func!(bolt_listen, |p| {
             server.cache.insert((*k).clone(), v.clone());
         }
 
-        let old_sessions = server.sessions.clone();
+        let old_sessions = Arc::clone(&server.sessions);
         server.sessions = Arc::new(
             Cache::builder()
                 .max_capacity(server.config.session_max_capacity)
@@ -1172,11 +1569,12 @@ ring_func!(bolt_listen, |p| {
                 .build(),
         );
         for (k, v) in old_sessions.iter() {
-            server.sessions.insert((*k).clone(), v.clone());
+            server.sessions.insert((*k).clone(), Arc::clone(&v));
         }
 
         let system = actix_web::rt::System::new();
         crate::modules::env::ENV_SET_ALLOWED.store(false, std::sync::atomic::Ordering::SeqCst);
+        SERVER_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
         let result = system.block_on(async {
             run_server(
                 host,
@@ -1224,14 +1622,22 @@ ring_func!(bolt_listen, |p| {
                 ws_dropped_count,
                 sse_subscriber_counts,
                 sse_max_subscribers,
+                server.config.request_id_uuid,
             )
             .await
         });
+        // Stopped (or failed to start): allow reconfiguration before the
+        // next listen.
+        SERVER_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
 
-        if let Err(_) = result {
-            ring_error!(p, "Failed to start server");
-            return;
-        }
+        result.is_err()
+    };
+
+    if start_failed {
+        // SAFETY: the &mut server alias is dropped before
+        // ring_error! — Ring may re-enter user bytecode synchronously.
+        ring_error!(p, "Failed to start server");
+        return;
     }
 
     ring_ret_number!(p, 1.0);
@@ -1254,6 +1660,10 @@ fn take_previous_vm_thread(
 
 /// Only invoke the error handler when the handler produced no response at
 /// all — headers-only responses are legitimate and must not be replaced.
+#[expect(
+    clippy::ref_option,
+    reason = "the response is borrowed to avoid cloning the pending body"
+)]
 fn should_run_error_handler(resp: &Option<PendingResponse>) -> bool {
     resp.is_none()
 }
@@ -1267,7 +1677,15 @@ fn vm_thread_lock() -> std::sync::MutexGuard<'static, Option<std::thread::JoinHa
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
+    reason = "run_server is the single Ring entry point that owns the server lifecycle"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "all state is passed explicitly to the long-lived server task"
+)]
 async fn run_server(
     host: String,
     port: u16,
@@ -1314,26 +1732,34 @@ async fn run_server(
     ws_dropped_count: Arc<std::sync::atomic::AtomicU64>,
     sse_subscriber_counts: Arc<DashMap<String, usize>>,
     sse_max_subscribers: usize,
+    request_id_uuid: bool,
 ) -> Result<(), std::io::Error> {
+    const MAX_LIMITER_KEYS: usize = 10_000;
+    use rustls_pemfile::{certs, ec_private_keys, pkcs8_private_keys, rsa_private_keys};
+    use std::io::BufReader;
     // Wait for a previous VM thread to finish before spawning a new one on
     // the same vm_ptr (two threads calling the non-thread-safe VM would race).
-    if let Some(h) = take_previous_vm_thread(&mut vm_thread_lock()) {
+    // Bind first so the mutex guard drops BEFORE the blocking join.
+    let prev_vm_thread = take_previous_vm_thread(&mut vm_thread_lock());
+    if let Some(h) = prev_vm_thread {
         let _ = h.join();
     }
 
     let openapi_spec_clone = openapi_spec.clone();
 
     let (vm_tx, mut vm_rx) = tokio::sync::mpsc::channel::<VmWork>(256);
+    // Dedicated sender for the teardown signal; outlives AppState.
+    let vm_tx_shutdown = vm_tx.clone();
     let vm_thread_handle = {
-        let current_request = current_request.clone();
-        let current_response = current_response.clone();
-        let ws_event_for_vm = ws_event.clone();
+        let current_request = Arc::clone(&current_request);
+        let current_response = Arc::clone(&current_response);
+        let ws_event_for_vm = Arc::clone(&ws_event);
         let routes_for_vm = routes.clone();
         let ws_routes_for_vm = ws_routes.clone();
         let error_handler_for_vm = error_handler.clone();
-        let ws_event_aborted_for_vm = ws_event_aborted.clone();
+        let ws_event_aborted_for_vm = Arc::clone(&ws_event_aborted);
 
-        let vm_ptr = (*vm.lock()).0 as usize;
+        let vm_ptr = vm.lock().0 as usize;
 
         std::thread::Builder::new()
             .name("bolt-vm".into())
@@ -1347,6 +1773,7 @@ async fn run_server(
                     if ws_backlog.is_empty() {
                         match vm_rx.blocking_recv() {
                             Some(work) => match work {
+                                VmWork::Shutdown => break 'vm_loop,
                                 http @ VmWork::Http { .. } => http_batch.push(http),
                                 ws @ VmWork::WsEvent { .. } => ws_backlog.push_back(ws),
                             },
@@ -1356,6 +1783,7 @@ async fn run_server(
 
                     loop {
                         match vm_rx.try_recv() {
+                            Ok(VmWork::Shutdown) => break 'vm_loop,
                             Ok(http @ VmWork::Http { .. }) => http_batch.push(http),
                             Ok(ws @ VmWork::WsEvent { .. }) => ws_backlog.push_back(ws),
                             Err(_) => break,
@@ -1363,191 +1791,255 @@ async fn run_server(
                     }
 
                     for work in http_batch {
-                        match work {
-                            VmWork::Http {
-                                ctx,
-                                handler_name,
-                                response_tx,
-                            } => {
-                                let handler_name_clone = handler_name.clone();
-                                let result =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        *current_request.lock() = Some(ctx);
-                                        *current_response.lock() = None;
+                        if let VmWork::Http {
+                            ctx,
+                            handler_name,
+                            response_tx,
+                        } = work
+                        {
+                            // The requester already timed out;
+                            // skip the handler so it causes no side effects.
+                            if response_tx.is_closed() {
+                                continue;
+                            }
+                            let handler_name_clone = handler_name.clone();
+                            // Effective because the release profile uses panic=unwind
+                            // After a caught panic the VM may hold
+                            // mid-call state; the error flag is cleared before the
+                            // next dispatch.
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    // Fresh error state per request: Ring's passerror
+                                    // path leaves lActiveError set.
+                                    // SAFETY: vm_ptr is the live VM, used only on this
+                                    // thread while run_server is active.
+                                    unsafe { bolt_vm_clear_error_flag(vm_ptr) };
+                                    *current_request.lock() = Some(ctx);
+                                    *current_response.lock() = None;
 
-                                        let route_def = routes_for_vm
-                                            .iter()
-                                            .find(|r| r.handler_name == handler_name_clone);
+                                    let route_def = routes_for_vm
+                                        .iter()
+                                        .find(|r| r.handler_name == handler_name_clone);
 
-                                        let mut aborted = false;
+                                    let mut aborted = false;
 
-                                        for bh in &before_handlers {
-                                            ring_vm_callfunction_str(vm_ptr as RingVM, bh);
+                                    for bh in &before_handlers {
+                                        ring_vm_callfunction_str(
+                                            vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                                            bh,
+                                        );
+                                        {
+                                            let guard = current_response.lock();
+                                            if let Some(ref res) = *guard
+                                                && !res.only_headers
+                                            {
+                                                aborted = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    if !aborted && let Some(rd) = route_def {
+                                        for bh in &rd.before_middleware {
+                                            ring_vm_callfunction_str(
+                                                vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                                                bh,
+                                            );
                                             {
                                                 let guard = current_response.lock();
-                                                if let Some(ref res) = *guard {
-                                                    if !res.only_headers {
+                                                if let Some(ref res) = *guard
+                                                    && !res.only_headers
+                                                {
+                                                    aborted = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if !aborted {
+                                        ring_vm_callfunction_str(
+                                            vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                                            &handler_name_clone,
+                                        );
+                                    }
+
+                                    if !aborted {
+                                        if let Some(rd) = route_def {
+                                            for ah in &rd.after_middleware {
+                                                ring_vm_callfunction_str(
+                                                    vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                                                    ah,
+                                                );
+                                            }
+                                        }
+                                        for ah in &after_handlers {
+                                            ring_vm_callfunction_str(
+                                                vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                                                ah,
+                                            );
+                                        }
+                                    }
+
+                                    let mut response = current_response.lock().take();
+
+                                    if should_run_error_handler(&response)
+                                        && let Some(ref eh) = error_handler_for_vm
+                                    {
+                                        ring_vm_callfunction_str(
+                                            vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                                            eh,
+                                        );
+                                        response = current_response.lock().take();
+                                    }
+
+                                    response
+                                }));
+
+                            if let Ok(response) = result {
+                                let _ = response_tx.send(response);
+                                *current_request.lock() = None;
+                            } else {
+                                eprintln!("[bolt] VM panic in HTTP handler: {handler_name}");
+                                *current_request.lock() = None;
+                                *current_response.lock() = None;
+                                let _ = response_tx.send(Some(PendingResponse {
+                                    status: 500,
+                                    headers: HashMap::new(),
+                                    cookies: Vec::new(),
+                                    body: ResponseBody::Bytes(b"Internal Server Error".to_vec()),
+                                    only_headers: false,
+                                }));
+                            }
+                        }
+                    }
+
+                    // Budget of up to 8 WS events per loop iteration
+                    // so a WS flood cannot starve HTTP work indefinitely.
+                    // (Events dropped at the reader's try_send are counted in
+                    // ws_dropped_count — silent drops are observable there.)
+                    for _ in 0..8 {
+                        let Some(work) = ws_backlog.pop_front() else {
+                            break;
+                        };
+                        if let VmWork::WsEvent {
+                            handler_name,
+                            ctx,
+                            done_tx,
+                        } = work
+                        {
+                            let handler_name_clone = handler_name.clone();
+                            let ws_path = ctx.path.clone();
+                            // Effective because the release profile uses panic=unwind
+                            // Error flag cleared per dispatch.
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    // Fresh error state per event.
+                                    // SAFETY: vm_ptr is the live VM, used only on this
+                                    // thread while run_server is active.
+                                    unsafe { bolt_vm_clear_error_flag(vm_ptr) };
+                                    // Fresh abort/response state per event:
+                                    // a previous event's abort must not leak forward.
+                                    *ws_event_aborted_for_vm.lock() = false;
+                                    *current_response.lock() = None;
+                                    *ws_event_for_vm.lock() = Some(ctx);
+
+                                    let ws_route_def =
+                                        ws_routes_for_vm.iter().find(|r| r.path == ws_path);
+
+                                    let mut aborted = false;
+
+                                    for bh in &before_handlers {
+                                        ring_vm_callfunction_str(
+                                            vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                                            bh,
+                                        );
+                                        if *ws_event_aborted_for_vm.lock() {
+                                            aborted = true;
+                                            *ws_event_aborted_for_vm.lock() = false;
+                                            break;
+                                        }
+                                        // Middleware that produced a response
+                                        // aborts the event, same as HTTP.
+                                        {
+                                            let guard = current_response.lock();
+                                            if let Some(ref res) = *guard
+                                                && !res.only_headers
+                                            {
+                                                aborted = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    if !aborted && let Some(rd) = ws_route_def {
+                                        for (hn, bh) in &rd.before_middleware {
+                                            if hn == &handler_name_clone {
+                                                ring_vm_callfunction_str(
+                                                    vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                                                    bh,
+                                                );
+                                                if *ws_event_aborted_for_vm.lock() {
+                                                    aborted = true;
+                                                    *ws_event_aborted_for_vm.lock() = false;
+                                                    break;
+                                                }
+                                                // Response-based abort parity.
+                                                {
+                                                    let guard = current_response.lock();
+                                                    if let Some(ref res) = *guard
+                                                        && !res.only_headers
+                                                    {
                                                         aborted = true;
                                                         break;
                                                     }
                                                 }
                                             }
                                         }
-
-                                        if !aborted {
-                                            if let Some(rd) = route_def {
-                                                for bh in &rd.before_middleware {
-                                                    ring_vm_callfunction_str(vm_ptr as RingVM, bh);
-                                                    {
-                                                        let guard = current_response.lock();
-                                                        if let Some(ref res) = *guard {
-                                                            if !res.only_headers {
-                                                                aborted = true;
-                                                                break;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        if !aborted {
-                                            ring_vm_callfunction_str(
-                                                vm_ptr as RingVM,
-                                                &handler_name_clone,
-                                            );
-                                        }
-
-                                        if !aborted {
-                                            if let Some(rd) = route_def {
-                                                for ah in &rd.after_middleware {
-                                                    ring_vm_callfunction_str(vm_ptr as RingVM, ah);
-                                                }
-                                            }
-                                            for ah in &after_handlers {
-                                                ring_vm_callfunction_str(vm_ptr as RingVM, ah);
-                                            }
-                                        }
-
-                                        let mut response = current_response.lock().take();
-
-                                        if should_run_error_handler(&response) {
-                                            if let Some(ref eh) = error_handler_for_vm {
-                                                ring_vm_callfunction_str(vm_ptr as RingVM, eh);
-                                                response = current_response.lock().take();
-                                            }
-                                        }
-
-                                        response
-                                    }));
-
-                                match result {
-                                    Ok(response) => {
-                                        let _ = response_tx.send(response);
-                                        *current_request.lock() = None;
                                     }
-                                    Err(_) => {
-                                        eprintln!(
-                                            "[bolt] VM panic in HTTP handler: {}",
-                                            handler_name
+
+                                    if !aborted {
+                                        ring_vm_callfunction_str(
+                                            vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                                            &handler_name_clone,
                                         );
-                                        *current_request.lock() = None;
-                                        *current_response.lock() = None;
-                                        let _ = response_tx.send(Some(PendingResponse {
-                                            status: 500,
-                                            headers: HashMap::new(),
-                                            cookies: Vec::new(),
-                                            body: ResponseBody::Bytes(
-                                                b"Internal Server Error".to_vec(),
-                                            ),
-                                            only_headers: false,
-                                        }));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    if let Some(work) = ws_backlog.pop_front() {
-                        match work {
-                            VmWork::WsEvent {
-                                handler_name,
-                                ctx,
-                                done_tx,
-                            } => {
-                                let handler_name_clone = handler_name.clone();
-                                let ws_path = ctx.path.clone();
-                                let result =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        *ws_event_for_vm.lock() = Some(ctx);
-
-                                        let ws_route_def =
-                                            ws_routes_for_vm.iter().find(|r| r.path == ws_path);
-
-                                        let mut aborted = false;
-
-                                        for bh in &before_handlers {
-                                            ring_vm_callfunction_str(vm_ptr as RingVM, bh);
-                                            if *ws_event_aborted_for_vm.lock() {
-                                                aborted = true;
-                                                *ws_event_aborted_for_vm.lock() = false;
-                                                break;
-                                            }
+                                        // The handler may abort its own event
+                                        // via wsEventAbort.
+                                        if *ws_event_aborted_for_vm.lock() {
+                                            aborted = true;
+                                            *ws_event_aborted_for_vm.lock() = false;
                                         }
+                                    }
 
-                                        if !aborted {
-                                            if let Some(ref rd) = ws_route_def {
-                                                for (hn, bh) in &rd.before_middleware {
-                                                    if hn == &handler_name_clone {
-                                                        ring_vm_callfunction_str(
-                                                            vm_ptr as RingVM,
-                                                            bh,
-                                                        );
-                                                        if *ws_event_aborted_for_vm.lock() {
-                                                            aborted = true;
-                                                            *ws_event_aborted_for_vm.lock() = false;
-                                                            break;
-                                                        }
-                                                    }
+                                    if !aborted {
+                                        if let Some(rd) = ws_route_def {
+                                            for (hn, ah) in &rd.after_middleware {
+                                                if hn == &handler_name_clone {
+                                                    ring_vm_callfunction_str(
+                                                        vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                                                        ah,
+                                                    );
                                                 }
                                             }
                                         }
-
-                                        if !aborted {
+                                        for ah in &after_handlers {
                                             ring_vm_callfunction_str(
-                                                vm_ptr as RingVM,
-                                                &handler_name_clone,
+                                                vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                                                ah,
                                             );
                                         }
+                                    }
 
-                                        if !aborted {
-                                            if let Some(ref rd) = ws_route_def {
-                                                for (hn, ah) in &rd.after_middleware {
-                                                    if hn == &handler_name_clone {
-                                                        ring_vm_callfunction_str(
-                                                            vm_ptr as RingVM,
-                                                            ah,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                            for ah in &after_handlers {
-                                                ring_vm_callfunction_str(vm_ptr as RingVM, ah);
-                                            }
-                                        }
-
-                                        *ws_event_for_vm.lock() = None;
-                                    }));
-                                if let Err(_) = result {
-                                    eprintln!("[bolt] VM panic in WS handler: {}", handler_name);
                                     *ws_event_for_vm.lock() = None;
-                                }
-                                if let Some(done_tx) = done_tx {
-                                    let _ = done_tx.send(());
-                                }
+                                    *current_response.lock() = None;
+                                }));
+                            if result.is_err() {
+                                eprintln!("[bolt] VM panic in WS handler: {handler_name}");
+                                *ws_event_for_vm.lock() = None;
                             }
-                            _ => {}
+                            if let Some(done_tx) = done_tx {
+                                let _ = done_tx.send(());
+                            }
                         }
                     }
                 }
@@ -1569,7 +2061,7 @@ async fn run_server(
         ip_blacklist,
         proxy_whitelist,
         regex_cache: Arc::new(Mutex::new(HashMap::new())),
-        body_size_limit: body_size_limit.clone(),
+        body_size_limit: Arc::clone(&body_size_limit),
         session_secret,
         csrf_secret,
         csrf_auto_verify,
@@ -1586,10 +2078,10 @@ async fn run_server(
         sse_subscriber_counts,
         sse_max_subscribers,
         request_timeout_ms,
+        request_id_uuid,
     };
 
-    const MAX_LIMITER_KEYS: usize = 10_000;
-    let limiters_clone = state.route_limiters.clone();
+    let limiters_clone = Arc::clone(&state.route_limiters);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(300));
         loop {
@@ -1628,11 +2120,22 @@ async fn run_server(
         let cors = if cors_config.enabled {
             let has_wildcard = cors_config.origins.iter().any(|o| o == "*");
             if cors_config.origins.is_empty() || has_wildcard {
+                // Wildcard CORS stays restricted to standard
+                // methods/headers (allow_any_method/header let browsers
+                // preflight arbitrary verbs like PURGE with any header).
                 Cors::default()
                     .allow_any_origin()
                     .send_wildcard()
-                    .allow_any_method()
-                    .allow_any_header()
+                    .allowed_methods(vec![
+                        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
+                    ])
+                    .allowed_headers(vec![
+                        header::CONTENT_TYPE,
+                        header::AUTHORIZATION,
+                        header::ACCEPT,
+                        header::HeaderName::from_static("x-csrf-token"),
+                        header::HeaderName::from_static("x-requested-with"),
+                    ])
                     .block_on_origin_mismatch(false)
             } else {
                 let mut cors = Cors::default();
@@ -1676,14 +2179,15 @@ async fn run_server(
         app.wrap(default_headers)
             .wrap(Condition::new(compression, Compress::default()))
             .wrap(Condition::new(cors_config.enabled, cors))
+            .wrap(actix_web::middleware::from_fn(docs_ip_guard))
     })
     .keep_alive(Duration::from_secs(75))
     .client_request_timeout(Duration::from_millis(request_timeout_ms))
     .h1_allow_half_closed(false);
 
-    let addr = format!("{}:{}", host, port);
+    let addr = format!("{host}:{port}");
 
-    let running_for_signal = running.clone();
+    let running_for_signal = Arc::clone(&running);
 
     let shutdown_future = async move {
         #[cfg(unix)]
@@ -1701,10 +2205,10 @@ async fn run_server(
             _ = tokio::signal::ctrl_c() => {
                 println!("\n[bolt] Received Ctrl+C, shutting down...");
             }
-            _ = terminate => {
+            () = terminate => {
                 println!("\n[bolt] Received SIGTERM, shutting down...");
             }
-            _ = async {
+            () = async {
                 let _ = server_shutdown_rx.recv().await;
             } => {
                 println!("[bolt] Shutdown requested, stopping...");
@@ -1716,63 +2220,52 @@ async fn run_server(
     if tls_config.enabled && !tls_config.cert_path.is_empty() && !tls_config.key_path.is_empty() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-        use rustls::ServerConfig;
-        use rustls_pemfile::{certs, ec_private_keys, pkcs8_private_keys, rsa_private_keys};
-        use std::io::BufReader;
-
         let cert_file = match std::fs::File::open(&tls_config.cert_path) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("\n[error] Failed to load TLS certificates");
                 eprintln!("        Cert: {}", tls_config.cert_path);
-                eprintln!("        {}\n", e);
+                eprintln!("        {e}\n");
+                *running.lock() = false;
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("Failed to load TLS certificates: {}", e),
+                    format!("Failed to load TLS certificates: {e}"),
                 ));
             }
         };
 
-        let cert_chain: Vec<rustls::pki_types::CertificateDer> =
+        let cert_chain: Vec<rustls::pki_types::CertificateDer<'_>> =
             certs(&mut BufReader::new(cert_file))
                 .filter_map(Result::ok)
                 .collect();
 
-        let key_bytes = match std::fs::read(&tls_config.key_path) {
-            Ok(b) => b,
-            _ => {
-                eprintln!(
-                    "\n[error] Failed to read TLS key: {}\n",
-                    tls_config.key_path
-                );
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Failed to read TLS key file",
-                ));
-            }
+        let Ok(key_bytes) = std::fs::read(&tls_config.key_path) else {
+            eprintln!(
+                "\n[error] Failed to read TLS key: {}\n",
+                tls_config.key_path
+            );
+            *running.lock() = false;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Failed to read TLS key file",
+            ));
         };
 
-        let mut keys: Vec<rustls::pki_types::PrivateKeyDer> = Vec::new();
+        let mut keys: Vec<rustls::pki_types::PrivateKeyDer<'_>> = Vec::new();
 
-        for k in pkcs8_private_keys(&mut std::io::Cursor::new(&key_bytes)) {
-            if let Ok(key) = k {
-                keys.push(rustls::pki_types::PrivateKeyDer::Pkcs8(key));
+        for key in pkcs8_private_keys(&mut std::io::Cursor::new(&key_bytes)).flatten() {
+            keys.push(rustls::pki_types::PrivateKeyDer::Pkcs8(key));
+        }
+
+        if keys.is_empty() {
+            for key in rsa_private_keys(&mut std::io::Cursor::new(&key_bytes)).flatten() {
+                keys.push(rustls::pki_types::PrivateKeyDer::Pkcs1(key));
             }
         }
 
         if keys.is_empty() {
-            for k in rsa_private_keys(&mut std::io::Cursor::new(&key_bytes)) {
-                if let Ok(key) = k {
-                    keys.push(rustls::pki_types::PrivateKeyDer::Pkcs1(key));
-                }
-            }
-        }
-
-        if keys.is_empty() {
-            for k in ec_private_keys(&mut std::io::Cursor::new(&key_bytes)) {
-                if let Ok(key) = k {
-                    keys.push(rustls::pki_types::PrivateKeyDer::Sec1(key));
-                }
+            for key in ec_private_keys(&mut std::io::Cursor::new(&key_bytes)).flatten() {
+                keys.push(rustls::pki_types::PrivateKeyDer::Sec1(key));
             }
         }
 
@@ -1781,34 +2274,37 @@ async fn run_server(
                 "\n[error] No valid private keys found in {}\n",
                 tls_config.key_path
             );
+            *running.lock() = false;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "No valid private keys found",
             ));
         }
 
-        let tls_config = match ServerConfig::builder()
+        let tls_config = match rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(cert_chain, keys.remove(0))
         {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("\n[error] Failed to build TLS config: {}\n", e);
+                eprintln!("\n[error] Failed to build TLS config: {e}\n");
+                *running.lock() = false;
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("Failed to build TLS config: {}", e),
+                    format!("Failed to build TLS config: {e}"),
                 ));
             }
         };
 
-        println!("[bolt] HTTPS server running on https://{}:{}", host, port);
+        println!("[bolt] HTTPS server running on https://{host}:{port}");
 
         let server_handle: actix_web::dev::Server = match server.bind_rustls_0_23(&addr, tls_config)
         {
             Ok(s) => s.run(),
             Err(e) => {
-                eprintln!("\n[error] Failed to bind HTTPS server on {}", addr);
-                eprintln!("        {}\n", e);
+                eprintln!("\n[error] Failed to bind HTTPS server on {addr}");
+                eprintln!("        {e}\n");
+                *running.lock() = false;
                 return Err(e);
             }
         };
@@ -1816,22 +2312,22 @@ async fn run_server(
         tokio::select! {
             result = server_handle => {
                 if let Err(e) = result {
-                    eprintln!("[error] HTTPS server: {}", e);
+                    eprintln!("[error] HTTPS server: {e}");
                 }
             }
-            _ = shutdown_future => {
+            () = shutdown_future => {
                 println!("[bolt] Shutdown complete");
             }
         }
     } else {
-        println!("[bolt] Server running on http://{}:{}", host, port);
+        println!("[bolt] Server running on http://{host}:{port}");
 
         let server_handle: actix_web::dev::Server = match server.bind(&addr) {
             Ok(s) => s.run(),
             Err(e) => {
                 match e.kind() {
                     std::io::ErrorKind::AddrInUse => {
-                        eprintln!("\n[error] Port {} is already in use.", port);
+                        eprintln!("\n[error] Port {port} is already in use.");
                         #[cfg(target_os = "windows")]
                         {
                             eprintln!("        Try: netstat -ano | findstr :{}", port);
@@ -1841,8 +2337,7 @@ async fn run_server(
                         #[cfg(not(target_os = "windows"))]
                         {
                             eprintln!(
-                                "        Try: kill $(lsof -t -i:{}) or use a different port.\n",
-                                port
+                                "        Try: kill $(lsof -t -i:{port}) or use a different port.\n"
                             );
                         }
                     }
@@ -1850,8 +2345,8 @@ async fn run_server(
                         eprintln!("\n[error] Permission denied. Ports below 1024 require root.\n");
                     }
                     _ => {
-                        eprintln!("\n[error] Failed to bind server on {}", addr);
-                        eprintln!("        {}\n", e);
+                        eprintln!("\n[error] Failed to bind server on {addr}");
+                        eprintln!("        {e}\n");
                     }
                 }
                 *running.lock() = false;
@@ -1862,15 +2357,23 @@ async fn run_server(
         tokio::select! {
             result = server_handle => {
                 if let Err(e) = result {
-                    eprintln!("[error] Server: {}", e);
+                    eprintln!("[error] Server: {e}");
                 }
             }
-            _ = shutdown_future => {
+            () = shutdown_future => {
                 println!("[bolt] Shutdown complete");
             }
         }
     }
 
+    // Deterministic VM teardown: tell the VM thread to stop and
+    // WAIT for it before returning to Ring — the VM is not thread-safe and the
+    // main thread resumes using it as soon as bolt_listen returns.
+    let _ = vm_tx_shutdown.send(VmWork::Shutdown).await;
+    let prev_vm_thread = take_previous_vm_thread(&mut vm_thread_lock());
+    if let Some(h) = prev_vm_thread {
+        let _ = h.join();
+    }
     *running.lock() = false;
     Ok(())
 }
@@ -1887,12 +2390,21 @@ const BLOCKED_RESPONSE_HEADERS: &[&str] = &[
     "upgrade",
 ];
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the request pipeline is a single ordered sequence of authentication, parsing and dispatch steps"
+)]
 async fn handle_request(
     req: HttpRequest,
     state: web::Data<AppState>,
     mut payload: web::Payload,
     handler_name: String,
 ) -> HttpResponse {
+    enum VmOutcome {
+        Done(Option<PendingResponse>),
+        ChannelDown,
+    }
+
     let path_params: HashMap<String, String> = req
         .match_info()
         .iter()
@@ -1907,7 +2419,7 @@ async fn handle_request(
     ) {
         return HttpResponse::BadRequest()
             .content_type("text/plain; charset=utf-8")
-            .body(format!("Invalid parameter: {}", failed_param));
+            .body(format!("Invalid parameter: {failed_param}"));
     }
 
     let headers: HashMap<String, String> = req
@@ -1926,8 +2438,14 @@ async fn handle_request(
         })
         .unwrap_or_default();
 
-    let request_id_str = uuid::Uuid::new_v4().to_string();
+    // Request id: process-tagged counter by default (~50ns); UUIDv4 (~262ns)
+    // only when explicitly opted in via requestIdUuid().
     let request_id = next_request_id();
+    let request_id_str = if state.request_id_uuid {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        format!("{}-{:x}", *REQUEST_TAG, request_id)
+    };
 
     // Enforce IP allow/deny BEFORE buffering the body (cheap rejection).
     let peer_addr = req
@@ -1938,12 +2456,15 @@ async fn handle_request(
 
     if !state.ip_whitelist.is_empty() || !state.ip_blacklist.is_empty() {
         let parsed_ip = if client_ip_str == "::1" {
-            std::net::IpAddr::from_str("127.0.0.1")
-                .unwrap_or_else(|_| std::net::IpAddr::from_str("0.0.0.0").unwrap())
+            std::net::IpAddr::from_str("127.0.0.1").unwrap_or_else(|_| {
+                std::net::IpAddr::from_str("0.0.0.0").expect("literal IP address always parses")
+            })
         } else {
             client_ip_str
                 .parse::<std::net::IpAddr>()
-                .unwrap_or_else(|_| std::net::IpAddr::from_str("0.0.0.0").unwrap())
+                .unwrap_or_else(|_| {
+                    std::net::IpAddr::from_str("0.0.0.0").expect("literal IP address always parses")
+                })
         };
 
         if !is_ip_allowed(parsed_ip, &state.ip_whitelist, &state.ip_blacklist) {
@@ -1955,8 +2476,7 @@ async fn handle_request(
 
     let content_type = headers
         .get("content-type")
-        .map(|s| s.as_str())
-        .unwrap_or("");
+        .map_or("", std::string::String::as_str);
     let is_multipart = content_type.starts_with("multipart/form-data");
     let is_form_urlencoded = content_type.starts_with("application/x-www-form-urlencoded");
 
@@ -1975,35 +2495,29 @@ async fn handle_request(
                     .body("Too many multipart fields");
             }
 
-            let mut field = match field_result {
-                Ok(f) => f,
-                Err(_) => {
-                    return HttpResponse::BadRequest()
-                        .insert_header(("X-Request-Id", request_id_str.clone()))
-                        .body("Bad Request");
-                }
+            let Ok(mut field) = field_result else {
+                return HttpResponse::BadRequest()
+                    .insert_header(("X-Request-Id", request_id_str.clone()))
+                    .body("Bad Request");
             };
 
             let name = field.name().unwrap_or("").to_string();
             let filename = field
                 .content_disposition()
                 .and_then(|cd| cd.get_filename())
-                .map(|s| s.to_string());
-            let ct = field
-                .content_type()
-                .map(|m| m.to_string())
-                .unwrap_or_else(|| "application/octet-stream".to_string());
+                .map(std::string::ToString::to_string);
+            let ct = field.content_type().map_or_else(
+                || "application/octet-stream".to_string(),
+                std::string::ToString::to_string,
+            );
 
             let mut data = Vec::new();
             let mut field_size = 0usize;
             while let Some(chunk) = field.next().await {
-                let bytes = match chunk {
-                    Ok(b) => b,
-                    Err(_) => {
-                        return HttpResponse::BadRequest()
-                            .insert_header(("X-Request-Id", request_id_str.clone()))
-                            .body("Bad Request");
-                    }
+                let Ok(bytes) = chunk else {
+                    return HttpResponse::BadRequest()
+                        .insert_header(("X-Request-Id", request_id_str.clone()))
+                        .body("Bad Request");
                 };
                 data.extend_from_slice(&bytes);
                 field_size += bytes.len();
@@ -2078,28 +2592,27 @@ async fn handle_request(
         .iter()
         .find(|r| r.handler_name == handler_name)
         .and_then(|r| r.rate_limit)
+        && !client_ip_str.is_empty()
     {
-        if !client_ip_str.is_empty() {
-            let limiter = state
-                .route_limiters
-                .entry(handler_name.clone())
-                .or_insert_with(|| {
-                    let burst = NonZeroU32::new(max_req as u32)
-                        .unwrap_or_else(|| NonZeroU32::new(1).unwrap());
-                    let max_req_u32 = (max_req as u32).max(1);
-                    let window_nanos = Duration::from_secs(window_secs.max(1)).as_nanos();
-                    let period_nanos = (window_nanos / max_req_u32 as u128).max(1) as u64;
-                    let quota = Quota::with_period(Duration::from_nanos(period_nanos))
-                        .unwrap()
-                        .allow_burst(burst);
-                    Arc::new(RateLimiter::keyed(quota))
-                })
-                .clone();
-            if limiter.check_key(&client_ip_str).is_err() {
-                return HttpResponse::TooManyRequests()
-                    .insert_header(("X-Request-Id", request_id_str.clone()))
-                    .body("Too Many Requests");
-            }
+        let limiter = state
+            .route_limiters
+            .entry(handler_name.clone())
+            .or_insert_with(|| {
+                let burst = NonZeroU32::new(max_req as u32)
+                    .unwrap_or_else(|| NonZeroU32::new(1).expect("one is non-zero"));
+                let max_req_u32 = (max_req as u32).max(1);
+                let window_nanos = Duration::from_secs(window_secs.max(1)).as_nanos();
+                let period_nanos = (window_nanos / u128::from(max_req_u32)).max(1) as u64;
+                let quota = Quota::with_period(Duration::from_nanos(period_nanos))
+                    .expect("period is clamped to at least one nanosecond")
+                    .allow_burst(burst);
+                Arc::new(RateLimiter::keyed(quota))
+            })
+            .clone();
+        if limiter.check_key(&client_ip_str).is_err() {
+            return HttpResponse::TooManyRequests()
+                .insert_header(("X-Request-Id", request_id_str.clone()))
+                .body("Too Many Requests");
         }
     }
 
@@ -2112,7 +2625,7 @@ async fn handle_request(
 
         match raw_cookie {
             Some(signed) => sessions::verify_session_id(&signed, &state.session_secret)
-                .unwrap_or_else(|| sessions::generate_session_id()),
+                .unwrap_or_else(sessions::generate_session_id),
             None => sessions::generate_session_id(),
         }
     };
@@ -2120,20 +2633,21 @@ async fn handle_request(
     let method = req.method().to_string();
     let matched_path = req.match_pattern().unwrap_or_default();
 
-    if state.csrf_auto_verify {
-        if let Some(ref secret) = state.csrf_secret {
-            let is_state_changing = matches!(method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH");
-            if is_state_changing {
-                let csrf_token = {
-                    let from_header = headers.get("x-csrf-token").cloned();
-                    let from_form = form.get("_csrf").and_then(|v| v.first()).cloned();
-                    from_header.or(from_form).unwrap_or_default()
-                };
-                if !crate::server::auth::verify_csrf_token(&csrf_token, &session_id, secret) {
-                    return HttpResponse::Forbidden()
-                        .insert_header(("X-Request-Id", request_id_str.clone()))
-                        .body("CSRF token verification failed");
-                }
+    if state.csrf_auto_verify
+        && let Some(ref secret) = state.csrf_secret
+    {
+        // Every non-safe method is state-changing (custom
+        // verbs like PURGE used to bypass CSRF verification).
+        if is_state_changing(method.as_str()) {
+            let csrf_token = {
+                let from_header = headers.get("x-csrf-token").cloned();
+                let from_form = form.get("_csrf").and_then(|v| v.first()).cloned();
+                from_header.or(from_form).unwrap_or_default()
+            };
+            if !crate::server::auth::verify_csrf_token(&csrf_token, &session_id, secret) {
+                return HttpResponse::Forbidden()
+                    .insert_header(("X-Request-Id", request_id_str.clone()))
+                    .body("CSRF token verification failed");
             }
         }
     }
@@ -2180,11 +2694,6 @@ async fn handle_request(
     // - `Done(Some/None)`: the VM produced a response (or produced nothing),
     // - `ChannelDown`: the VM side is gone (server not running / crashed),
     // - outer `Err`: the deadline elapsed (enqueue OR response wait).
-    enum VmOutcome {
-        Done(Option<PendingResponse>),
-        ChannelDown,
-    }
-
     let outcome = tokio::time::timeout(Duration::from_millis(state.request_timeout_ms), async {
         if state.vm_tx.send(vm_req).await.is_err() {
             return VmOutcome::ChannelDown;
@@ -2218,43 +2727,41 @@ async fn handle_request(
         Ok(VmOutcome::Done(Some(res))) => res,
     };
 
-    let http_response = {
-        let status = match StatusCode::from_u16(response.status) {
-            Ok(s) => s,
-            Err(_) => {
-                // Warn on the first occurrence of each distinct bad status
-                // (0 = none warned yet), not just once per process.
-                static LAST_WARNED_STATUS: std::sync::atomic::AtomicU32 =
-                    std::sync::atomic::AtomicU32::new(0);
-                let raw = response.status as u32;
-                if LAST_WARNED_STATUS.swap(raw, std::sync::atomic::Ordering::SeqCst) != raw {
-                    eprintln!(
-                        "[bolt] handler returned out-of-range status {}; coercing to 200",
-                        response.status
-                    );
-                }
-                StatusCode::OK
+    {
+        let status = if let Ok(s) = StatusCode::from_u16(response.status) {
+            s
+        } else {
+            // Warn on the first occurrence of each distinct bad status
+            // (0 = none warned yet), not just once per process.
+            static LAST_WARNED_STATUS: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let raw = u32::from(response.status);
+            if LAST_WARNED_STATUS.swap(raw, std::sync::atomic::Ordering::SeqCst) != raw {
+                eprintln!(
+                    "[bolt] handler returned out-of-range status {}; coercing to 200",
+                    response.status
+                );
             }
+            StatusCode::OK
         };
         let headers = response.headers;
         let cookies = response.cookies;
         let body = response.body;
 
-        if let Some(etag) = headers.get("ETag").or_else(|| headers.get("etag")) {
-            if req
+        if let Some(etag) = headers.get("ETag").or_else(|| headers.get("etag"))
+            && req
                 .headers()
                 .get("if-none-match")
                 .and_then(|v| v.to_str().ok())
                 == Some(etag)
-            {
-                let mut builder = HttpResponse::NotModified();
-                builder.insert_header(("X-Request-Id", request_id_str.clone()));
-                builder.insert_header(("ETag", etag.clone()));
-                for cookie in &cookies {
-                    builder.append_header((header::SET_COOKIE, cookie.clone()));
-                }
-                return builder.finish();
+        {
+            let mut builder = HttpResponse::NotModified();
+            builder.insert_header(("X-Request-Id", request_id_str.clone()));
+            builder.insert_header(("ETag", etag.clone()));
+            for cookie in &cookies {
+                builder.append_header((header::SET_COOKIE, cookie.clone()));
             }
+            return builder.finish();
         }
 
         match body {
@@ -2319,9 +2826,7 @@ async fn handle_request(
                     .body("File not found"),
             },
         }
-    };
-
-    http_response
+    }
 }
 
 // ========================================
@@ -2339,8 +2844,9 @@ ring_func!(bolt_stop, |p| {
         return;
     }
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         *server.running.lock() = false;
         let _ = server.server_shutdown_tx.send(());
     }
@@ -2362,8 +2868,9 @@ ring_func!(bolt_req_method, |p| {
         return;
     }
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
             ring_ret_string!(p, &ctx.method);
@@ -2373,7 +2880,9 @@ ring_func!(bolt_req_method, |p| {
     }
 });
 
-/// bolt_req_request_id(server) → string (UUID)
+/// bolt_req_request_id(server) → string (process-tagged counter hex by
+/// default; UUIDv4 when `requestIdUuid()` was set before listen). Always
+/// matches the `X-Request-Id` response header.
 ring_func!(bolt_req_request_id, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
@@ -2383,8 +2892,9 @@ ring_func!(bolt_req_request_id, |p| {
         return;
     }
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
             ring_ret_string!(p, &ctx.request_id);
@@ -2404,8 +2914,9 @@ ring_func!(bolt_req_path, |p| {
         return;
     }
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
             ring_ret_string!(p, &ctx.path);
@@ -2425,8 +2936,9 @@ ring_func!(bolt_req_uri, |p| {
         return;
     }
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
             ring_ret_string!(p, &ctx.uri);
@@ -2449,11 +2961,12 @@ ring_func!(bolt_req_param, |p| {
 
     let name = ring_get_string!(p, 2);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
-            let value = ctx.params.get(name).map(|s| s.as_str()).unwrap_or("");
+            let value = ctx.params.get(name).map_or("", std::string::String::as_str);
             ring_ret_string!(p, value);
         } else {
             ring_ret_string!(p, "");
@@ -2474,16 +2987,16 @@ ring_func!(bolt_req_query, |p| {
 
     let name = ring_get_string!(p, 2);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
             let value = ctx
                 .query
                 .get(name)
                 .and_then(|vals| vals.first())
-                .map(|s| s.as_str())
-                .unwrap_or("");
+                .map_or("", std::string::String::as_str);
             ring_ret_string!(p, value);
         } else {
             ring_ret_string!(p, "");
@@ -2504,15 +3017,16 @@ ring_func!(bolt_req_query_all, |p| {
 
     let name = ring_get_string!(p, 2);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         let list = ring_new_list!(p);
-        if let Some(ref ctx) = *guard {
-            if let Some(vals) = ctx.query.get(name) {
-                for v in vals {
-                    ring_list_addstring_str(list, v);
-                }
+        if let Some(ref ctx) = *guard
+            && let Some(vals) = ctx.query.get(name)
+        {
+            for v in vals {
+                ring_list_addstring_str(list, v);
             }
         }
         ring_ret_list!(p, list);
@@ -2532,11 +3046,15 @@ ring_func!(bolt_req_header, |p| {
 
     let name = ring_get_string!(p, 2).to_lowercase();
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
-            let value = ctx.headers.get(&name).map(|s| s.as_str()).unwrap_or("");
+            let value = ctx
+                .headers
+                .get(&name)
+                .map_or("", std::string::String::as_str);
             ring_ret_string!(p, value);
         } else {
             ring_ret_string!(p, "");
@@ -2555,8 +3073,9 @@ ring_func!(bolt_req_body, |p| {
         return;
     }
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
             let body_str = String::from_utf8_lossy(&ctx.body);
@@ -2577,8 +3096,9 @@ ring_func!(bolt_req_body_base64, |p| {
         return;
     }
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
             use base64::Engine;
@@ -2603,16 +3123,16 @@ ring_func!(bolt_req_form_field, |p| {
 
     let name = ring_get_string!(p, 2);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
             let value = ctx
                 .form
                 .get(name)
                 .and_then(|vals| vals.first())
-                .map(|s| s.as_str())
-                .unwrap_or("");
+                .map_or("", std::string::String::as_str);
             ring_ret_string!(p, value);
         } else {
             ring_ret_string!(p, "");
@@ -2633,15 +3153,16 @@ ring_func!(bolt_req_form_field_all, |p| {
 
     let name = ring_get_string!(p, 2);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         let list = ring_new_list!(p);
-        if let Some(ref ctx) = *guard {
-            if let Some(vals) = ctx.form.get(name) {
-                for v in vals {
-                    ring_list_addstring_str(list, v);
-                }
+        if let Some(ref ctx) = *guard
+            && let Some(vals) = ctx.form.get(name)
+        {
+            for v in vals {
+                ring_list_addstring_str(list, v);
             }
         }
         ring_ret_list!(p, list);
@@ -2658,8 +3179,9 @@ ring_func!(bolt_req_client_ip, |p| {
         return;
     }
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
             ring_ret_string!(
@@ -2692,8 +3214,9 @@ ring_func!(bolt_static, |p| {
     let url_path = ring_get_string!(p, 2);
     let dir_path = ring_get_string!(p, 3);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.add_static(url_path, dir_path);
     }
 
@@ -2714,8 +3237,9 @@ ring_func!(bolt_use, |p| {
 
     let middleware_name = ring_get_string!(p, 2);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.middlewares.push(middleware_name.to_string());
     }
 
@@ -2739,8 +3263,9 @@ ring_func!(bolt_cors, |p| {
         true
     };
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.cors.enabled = enabled;
     }
 
@@ -2761,9 +3286,13 @@ ring_func!(bolt_cors_origin, |p| {
 
     let origin = ring_get_string!(p, 2);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.cors.origins.push(origin.to_string());
+        // Adding an origin implies intent to enable CORS;
+        // previously the origins list was ignored without enableCors().
+        server.cors.enabled = true;
     }
 
     ring_ret_number!(p, 1.0);
@@ -2786,11 +3315,15 @@ ring_func!(bolt_req_cookie, |p| {
 
     let name = ring_get_string!(p, 2);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let guard = server.current_request.lock();
         if let Some(ref ctx) = *guard {
-            let value = ctx.cookies.get(name).map(|s| s.as_str()).unwrap_or("");
+            let value = ctx
+                .cookies
+                .get(name)
+                .map_or("", std::string::String::as_str);
             ring_ret_string!(p, value);
         } else {
             ring_ret_string!(p, "");
@@ -2835,13 +3368,26 @@ ring_func!(bolt_set_cookie, |p| {
         return;
     }
 
-    let cookie_str = format!("{}={}; {}", name, value, options);
-    let cookie = cookie::Cookie::parse(cookie_str)
-        .map(|c| c.to_string())
-        .unwrap_or_else(|_| format!("{}={}; {}", name, value, options));
+    // TLS (or forceSecureCookies) implies the Secure flag
+    // unless the caller explicitly set it; setCookieEx is the opt-out path.
+    // SAFETY: ptr is a live HttpServer cpointer (null-checked above); this
+    // read runs on the Ring VM thread like every ring_func body.
+    let force_secure = unsafe {
+        let server = &*(ptr.cast::<HttpServer>());
+        server.tls.enabled || server.config.force_secure_cookies
+    };
+    let mut options = options;
+    if force_secure && !options.to_ascii_lowercase().contains("secure") {
+        options.push_str("; Secure");
+    }
 
+    let cookie_str = format!("{name}={value}; {options}");
+    let cookie = cookie::Cookie::parse(cookie_str)
+        .map_or_else(|_| format!("{name}={value}; {options}"), |c| c.to_string());
+
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let mut guard = server.current_response.lock();
         if let Some(ref mut res) = *guard {
             res.cookies.push(cookie);
@@ -2860,7 +3406,7 @@ ring_func!(bolt_set_cookie, |p| {
 });
 
 /// bolt_sign_cookie(value, secret) → signed value using cookie crate
-/// Secrets of any length are accepted: short secrets are hashed to 32 bytes via SHA-256
+/// Requires a secret of at least 32 bytes.
 ring_func!(bolt_sign_cookie, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
@@ -2869,32 +3415,33 @@ ring_func!(bolt_sign_cookie, |p| {
     let value = ring_get_string!(p, 1);
     let secret = ring_get_string!(p, 2);
 
+    // Short secrets are brute-forceable; mirror the JWT minimum.
+    if secret.len() < 32 {
+        ring_error!(p, "cookie secret must be at least 32 bytes");
+        return;
+    }
+
     let key = derive_cookie_key(secret);
 
     let mut jar = CookieJar::new();
     jar.signed_mut(&key).add(Cookie::new("bolt", value));
-    let signed = match jar.get("bolt") {
-        Some(c) => c.value().to_string(),
-        None => {
-            ring_ret_string!(p, "");
-            return;
-        }
+    let signed = if let Some(c) = jar.get("bolt") {
+        c.value().to_string()
+    } else {
+        ring_ret_string!(p, "");
+        return;
     };
     ring_ret_string!(p, &signed);
 });
 
+/// Derives a cookie signing key. Callers must enforce `secret.len()` >= 32.
+/// The old SHA-256 stretch of short secrets hid weak secrets.
 fn derive_cookie_key(secret: &str) -> cookie::Key {
-    if secret.len() < 32 {
-        use sha2::{Digest, Sha256};
-        let hash = Sha256::digest(secret.as_bytes());
-        Key::derive_from(&hash)
-    } else {
-        Key::derive_from(secret.as_bytes())
-    }
+    cookie::Key::derive_from(secret.as_bytes())
 }
 
 /// bolt_verify_cookie(signed_value, secret) → original value or ""
-/// Secrets of any length are accepted: short secrets are hashed to 32 bytes via SHA-256
+/// Requires a secret of at least 32 bytes.
 ring_func!(bolt_verify_cookie, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
@@ -2902,6 +3449,11 @@ ring_func!(bolt_verify_cookie, |p| {
 
     let signed_value = ring_get_string!(p, 1);
     let secret = ring_get_string!(p, 2);
+
+    if secret.len() < 32 {
+        ring_error!(p, "cookie secret must be at least 32 bytes");
+        return;
+    }
 
     let key = derive_cookie_key(secret);
 
@@ -2935,8 +3487,9 @@ ring_func!(bolt_compression, |p| {
         true
     };
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.compression = enabled;
     }
 
@@ -2959,8 +3512,40 @@ ring_func!(bolt_set_header, |p| {
     let name = ring_get_string!(p, 2);
     let value = ring_get_string!(p, 3);
 
+    // Reject CR/LF/NUL at the boundary so they can never be
+    // injected into the response (actix would otherwise 500 at send time).
+    // Header names must be non-empty ASCII graphic (token chars). Answers
+    // 400 directly and returns 0 so callers can branch on the result.
+    if name.is_empty()
+        || !name.bytes().all(|b| b.is_ascii_graphic())
+        || value.contains(['\r', '\n', '\0'])
+    {
+        // SAFETY: ptr is a live HttpServer cpointer (checked above); no lock
+        // guards or &mut aliases are live across this block.
+        unsafe {
+            let server = &*(ptr.cast::<HttpServer>());
+            let mut headers = HashMap::new();
+            headers.insert(
+                "content-type".to_string(),
+                "text/plain; charset=utf-8".to_string(),
+            );
+            *server.current_response.lock() = Some(PendingResponse {
+                status: 400,
+                headers,
+                cookies: Vec::new(),
+                body: ResponseBody::Bytes(
+                    b"header: invalid name or value (CR/LF/NUL rejected)".to_vec(),
+                ),
+                only_headers: false,
+            });
+        }
+        ring_ret_number!(p, 0.0);
+        return;
+    }
+
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let mut guard = server.current_response.lock();
         if let Some(ref mut res) = *guard {
             res.headers.insert(name.to_string(), value.to_string());
@@ -2988,7 +3573,6 @@ ring_func!(bolt_set_header, |p| {
 ring_func!(bolt_unixtime, |p| {
     ring_check_paracount!(p, 0);
 
-    use std::time::{SystemTime, UNIX_EPOCH};
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -3001,7 +3585,6 @@ ring_func!(bolt_unixtime, |p| {
 ring_func!(bolt_unixtime_ms, |p| {
     ring_check_paracount!(p, 0);
 
-    use std::time::{SystemTime, UNIX_EPOCH};
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -3017,12 +3600,15 @@ ring_func!(bolt_hash_sha256, |p| {
 
     let data = ring_get_string!(p, 1);
 
-    use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(data.as_bytes());
     let result = hasher.finalize();
 
-    let hex: String = result.iter().map(|b| format!("{:02x}", b)).collect();
+    #[expect(
+        clippy::format_collect,
+        reason = "the hex digest is tiny and built once per request"
+    )]
+    let hex: String = result.iter().map(|b| format!("{b:02x}")).collect();
     ring_ret_string!(p, &hex);
 });
 
@@ -3050,8 +3636,9 @@ ring_func!(bolt_tls, |p| {
     let cert_path = ring_get_string!(p, 2);
     let key_path = ring_get_string!(p, 3);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.tls.enabled = true;
         server.tls.cert_path = cert_path.to_string();
         server.tls.key_path = key_path.to_string();
@@ -3071,11 +3658,10 @@ ring_func!(bolt_etag, |p| {
 
     let content = ring_get_string!(p, 1);
 
-    use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
     let hash = hasher.finalize();
-    let etag = format!("\"{}\"", hex::encode(&hash));
+    let etag = format!("\"{}\"", hex::encode(hash));
 
     ring_ret_string!(p, &etag);
 });
@@ -3103,10 +3689,17 @@ ring_func!(bolt_set_timeout, |p| {
         ring_error!(p, "timeout: milliseconds must be a positive number");
         return;
     }
+    // Cap at one year: huge values saturate the u64 cast and overflow
+    // Instant/Duration arithmetic downstream.
+    if ms_f > 31_557_600_000.0 {
+        ring_error!(p, "timeout: milliseconds must not exceed one year");
+        return;
+    }
     let ms = ms_f as u64;
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.config.request_timeout_ms = ms;
     }
 
@@ -3126,8 +3719,9 @@ ring_func!(bolt_set_body_limit, |p| {
 
     let bytes = ring_get_number!(p, 2) as usize;
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.config.body_size_limit = bytes;
         server
             .body_size_limit
@@ -3150,8 +3744,9 @@ ring_func!(bolt_set_multipart_field_count_limit, |p| {
 
     let max_fields = ring_get_number!(p, 2) as usize;
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.config.max_multipart_fields = max_fields;
         server.max_multipart_fields = max_fields;
     }
@@ -3172,8 +3767,9 @@ ring_func!(bolt_set_multipart_field_size_limit, |p| {
 
     let max_bytes = ring_get_number!(p, 2) as usize;
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.config.max_multipart_field_size = max_bytes;
         server.max_multipart_field_size = max_bytes;
     }
@@ -3183,6 +3779,15 @@ ring_func!(bolt_set_multipart_field_size_limit, |p| {
 
 /// bolt_set_session_capacity(server, max_entries) → set session cache max capacity
 ring_func!(bolt_set_session_capacity, |p| {
+    // Refuse post-start reconfiguration.
+    if SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -3194,8 +3799,9 @@ ring_func!(bolt_set_session_capacity, |p| {
 
     let capacity = ring_get_number!(p, 2) as u64;
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.config.session_max_capacity = capacity;
     }
 
@@ -3215,9 +3821,42 @@ ring_func!(bolt_force_secure_cookies, |p| {
 
     let enabled = ring_get_number!(p, 2) != 0.0;
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.config.force_secure_cookies = enabled;
+    }
+
+    ring_ret_number!(p, 1.0);
+});
+
+/// bolt_request_id_uuid(server, enabled) → use UUIDv4 X-Request-Id values
+/// (globally unique across processes/restarts) instead of the default
+/// cheap hex counter. Pre-listen configuration only.
+ring_func!(bolt_request_id_uuid, |p| {
+    // Refuse post-start reconfiguration.
+    if SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+    ring_check_paracount!(p, 2);
+    ring_check_cpointer!(p, 1);
+    ring_check_number!(p, 2);
+
+    let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    if ptr.is_null() {
+        return;
+    }
+
+    let enabled = ring_get_number!(p, 2) != 0.0;
+
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
+    unsafe {
+        let server = &mut *ptr.cast::<HttpServer>();
+        server.config.request_id_uuid = enabled;
     }
 
     ring_ret_number!(p, 1.0);
@@ -3225,6 +3864,15 @@ ring_func!(bolt_force_secure_cookies, |p| {
 
 /// bolt_set_session_ttl(server, seconds) → set session TTL in seconds
 ring_func!(bolt_set_session_ttl, |p| {
+    // Refuse post-start reconfiguration.
+    if SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -3236,8 +3884,9 @@ ring_func!(bolt_set_session_ttl, |p| {
 
     let seconds = ring_get_number!(p, 2) as u64;
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.config.session_ttl_secs = seconds;
     }
 
@@ -3246,6 +3895,15 @@ ring_func!(bolt_set_session_ttl, |p| {
 
 /// bolt_set_cache_capacity(server, max_entries) → set cache max capacity
 ring_func!(bolt_set_cache_capacity, |p| {
+    // Refuse post-start reconfiguration.
+    if SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -3257,8 +3915,9 @@ ring_func!(bolt_set_cache_capacity, |p| {
 
     let capacity = ring_get_number!(p, 2) as u64;
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.config.cache_max_capacity = capacity;
     }
 
@@ -3267,6 +3926,15 @@ ring_func!(bolt_set_cache_capacity, |p| {
 
 /// bolt_set_cache_ttl(server, seconds) → set cache default TTL in seconds
 ring_func!(bolt_set_cache_ttl, |p| {
+    // Refuse post-start reconfiguration.
+    if SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -3278,8 +3946,9 @@ ring_func!(bolt_set_cache_ttl, |p| {
 
     let seconds = ring_get_number!(p, 2) as u64;
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.config.cache_ttl_secs = seconds;
     }
 
@@ -3299,18 +3968,19 @@ ring_func!(bolt_ip_whitelist, |p| {
 
     let ip = ring_get_string!(p, 2);
 
+    // Parse before taking the &mut alias so no alias is live across
+    // ring_error! (Ring may re-enter user bytecode synchronously).
+    let network = ip.parse::<IpNetwork>();
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
-        match ip.parse::<IpNetwork>() {
-            Ok(network) => {
-                server.config.ip_whitelist.push(network);
-                ring_ret_number!(p, 1.0);
-            }
-            Err(_) => {
-                ring_error!(p, "invalid IP/CIDR");
-            }
+        let server = &mut *ptr.cast::<HttpServer>();
+        if let Ok(network) = network {
+            server.config.ip_whitelist.push(network);
+            ring_ret_number!(p, 1.0);
+            return;
         }
     }
+    ring_error!(p, "invalid IP/CIDR");
 });
 
 /// bolt_ip_blacklist(server, ip) → add IP to blacklist
@@ -3326,22 +3996,32 @@ ring_func!(bolt_ip_blacklist, |p| {
 
     let ip = ring_get_string!(p, 2);
 
+    // Parse before taking the &mut alias so no alias is live across
+    // ring_error! (Ring may re-enter user bytecode synchronously).
+    let network = ip.parse::<IpNetwork>();
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
-        match ip.parse::<IpNetwork>() {
-            Ok(network) => {
-                server.config.ip_blacklist.push(network);
-                ring_ret_number!(p, 1.0);
-            }
-            Err(_) => {
-                ring_error!(p, "invalid IP/CIDR");
-            }
+        let server = &mut *ptr.cast::<HttpServer>();
+        if let Ok(network) = network {
+            server.config.ip_blacklist.push(network);
+            ring_ret_number!(p, 1.0);
+            return;
         }
     }
+    ring_error!(p, "invalid IP/CIDR");
 });
 
 /// bolt_proxy_whitelist(server, ip) → add trusted proxy IP
 ring_func!(bolt_proxy_whitelist, |p| {
+    // Refuse post-start reconfiguration.
+    if SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -3353,8 +4033,9 @@ ring_func!(bolt_proxy_whitelist, |p| {
 
     let ip = ring_get_string!(p, 2);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.config.proxy_whitelist.push(ip.to_string());
     }
 
@@ -3374,8 +4055,9 @@ ring_func!(bolt_ws_max_connections, |p| {
 
     let max = ring_get_number!(p, 2) as usize;
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.ws_max_connections = max;
     }
 
@@ -3395,8 +4077,9 @@ ring_func!(bolt_ws_max_per_ip, |p| {
 
     let max = ring_get_number!(p, 2) as usize;
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     unsafe {
-        let server = &mut *(ptr as *mut HttpServer);
+        let server = &mut *ptr.cast::<HttpServer>();
         server.ws_max_per_ip = max;
     }
 
@@ -3418,8 +4101,9 @@ ring_func!(bolt_health_status, |p| {
         return;
     }
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
         let uptime = server.start_time.elapsed().as_secs();
         let json = format!(
             r#"{{"status":"healthy","uptime_seconds":{},"cache_size":{}}}"#,
@@ -3525,22 +4209,27 @@ ring_func!(bolt_validate_param, |p| {
     let param_name = ring_get_string!(p, 2);
     let pattern = ring_get_string!(p, 3);
 
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
-        let server = &*(ptr as *const HttpServer);
+        let server = &*(ptr.cast::<HttpServer>());
 
         let request_guard = server.current_request.lock();
         if let Some(ref ctx) = *request_guard {
             let param_key = param_name.to_string();
             if let Some(value) = ctx.params.get(&param_key) {
-                let re = {
+                // Compile without holding the cache lock.
+                let cached = {
+                    let cache = server.regex_cache.lock();
+                    cache.get(pattern).cloned()
+                };
+                let re = if let Some(re) = cached {
+                    re
+                } else {
+                    let compiled = regex::Regex::new(pattern).unwrap_or_else(|_| {
+                        regex::Regex::new("^$").expect("literal fallback regex always compiles")
+                    });
                     let mut cache = server.regex_cache.lock();
-                    cache
-                        .entry(pattern.to_string())
-                        .or_insert_with(|| {
-                            regex::Regex::new(pattern)
-                                .unwrap_or_else(|_| regex::Regex::new("^$").unwrap())
-                        })
-                        .clone()
+                    cache.entry(pattern.to_string()).or_insert(compiled).clone()
                 };
                 if re.is_match(value) {
                     ring_ret_number!(p, 1.0);
@@ -3568,25 +4257,22 @@ ring_func!(bolt_validate_regex, |p| {
 
     let cache = VALIDATE_REGEX_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let re = {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cached) = guard.get(pattern) {
             cached.clone()
+        } else if let Ok(re) = regex::RegexBuilder::new(pattern)
+            .size_limit(1_000_000)
+            .dfa_size_limit(1_000_000)
+            .build()
+        {
+            let cloned = re.clone();
+            guard.insert(pattern.to_string(), re);
+            cloned
         } else {
-            match regex::RegexBuilder::new(pattern)
-                .size_limit(1_000_000)
-                .dfa_size_limit(1_000_000)
-                .build()
-            {
-                Ok(re) => {
-                    let cloned = re.clone();
-                    guard.insert(pattern.to_string(), re);
-                    cloned
-                }
-                Err(_) => {
-                    ring_ret_number!(p, 0.0);
-                    return;
-                }
-            }
+            ring_ret_number!(p, 0.0);
+            return;
         }
     };
 
@@ -3597,6 +4283,7 @@ ring_func!(bolt_validate_regex, |p| {
     }
 });
 
+/// Returns whether an IP address passes the whitelist and blacklist.
 pub fn is_ip_allowed(
     ip: std::net::IpAddr,
     whitelist: &[ipnetwork::IpNetwork],
@@ -3608,11 +4295,11 @@ pub fn is_ip_allowed(
 
     let mapped_v4 = match ip {
         std::net::IpAddr::V6(ref v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::from),
-        _ => None,
+        std::net::IpAddr::V4(_) => None,
     };
 
     let whitelisted = ip_matches(ip, whitelist)
-        || mapped_v4.map_or(false, |ip| ip_matches(ip, whitelist))
+        || mapped_v4.is_some_and(|ip| ip_matches(ip, whitelist))
         || (ip.is_ipv6()
             && ip.is_loopback()
             && ip_matches(std::net::IpAddr::from([127, 0, 0, 1]), whitelist));
@@ -3622,7 +4309,7 @@ pub fn is_ip_allowed(
     }
 
     let blacklisted = ip_matches(ip, blacklist)
-        || mapped_v4.map_or(false, |ip| ip_matches(ip, blacklist))
+        || mapped_v4.is_some_and(|ip| ip_matches(ip, blacklist))
         || (ip.is_ipv6()
             && ip.is_loopback()
             && ip_matches(std::net::IpAddr::from([127, 0, 0, 1]), blacklist));
@@ -3639,6 +4326,40 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn test_free_null_is_noop() {
+        // must not crash on null
+        bolt_free_impl(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn test_xrealip_must_parse() {
+        // Unparseable X-Real-IP must fall back to the peer address.
+        let mut h = std::collections::HashMap::new();
+        h.insert("x-real-ip".to_string(), "not-an-ip".to_string());
+        let wl = vec!["127.0.0.1/32".to_string()];
+        assert_eq!(resolve_client_ip("127.0.0.1", &h, &wl), "127.0.0.1");
+        h.insert("x-real-ip".to_string(), "9.9.9.9".to_string());
+        assert_eq!(resolve_client_ip("127.0.0.1", &h, &wl), "9.9.9.9");
+        // untrusted peer: headers ignored entirely
+        assert_eq!(resolve_client_ip("8.8.8.8", &h, &wl), "8.8.8.8");
+        // empty whitelist: headers ignored
+        assert_eq!(resolve_client_ip("127.0.0.1", &h, &[]), "127.0.0.1");
+    }
+
+    #[test]
+    fn test_port_validation() {
+        assert!(valid_port(3000.0));
+        assert!(valid_port(1.0));
+        assert!(valid_port(65535.0));
+        assert!(!valid_port(0.0));
+        assert!(!valid_port(70000.0)); // used to wrap to 4464
+        assert!(!valid_port(-1.0));
+        assert!(!valid_port(3000.5));
+        assert!(!valid_port(f64::NAN));
+        assert!(!valid_port(f64::INFINITY));
+    }
 
     #[test]
     fn test_convert_path_params_no_params() {
@@ -3877,7 +4598,7 @@ mod tests {
     fn test_cors_config_default() {
         let config = CorsConfig::default();
         assert!(!config.enabled);
-        assert!(config.origins.is_empty());
+        assert_eq!(config.origins, [] as [std::string::String; 0]);
         assert!(!config.credentials);
     }
 
@@ -3896,8 +4617,8 @@ mod tests {
     fn test_tls_config_default() {
         let config = TlsConfig::default();
         assert!(!config.enabled);
-        assert!(config.cert_path.is_empty());
-        assert!(config.key_path.is_empty());
+        assert_eq!(config.cert_path, "");
+        assert_eq!(config.key_path, "");
     }
 
     #[test]
@@ -3905,7 +4626,7 @@ mod tests {
         let response = Arc::new(Mutex::new(None));
         let (headers, cookies) = PendingResponse::take_existing(&response);
         assert!(headers.is_empty());
-        assert!(cookies.is_empty());
+        assert_eq!(cookies, [] as [std::string::String; 0]);
     }
 
     #[test]
@@ -3954,7 +4675,7 @@ mod tests {
         let body = ResponseBody::Bytes(b"hello".to_vec());
         match body {
             ResponseBody::Bytes(data) => assert_eq!(data, b"hello".to_vec()),
-            _ => panic!("Expected Bytes variant"),
+            ResponseBody::File(_) => panic!("Expected Bytes variant"),
         }
     }
 
@@ -3963,7 +4684,7 @@ mod tests {
         let body = ResponseBody::File("/tmp/test.txt".into());
         match body {
             ResponseBody::File(path) => assert_eq!(path, "/tmp/test.txt"),
-            _ => panic!("Expected File variant"),
+            ResponseBody::Bytes(_) => panic!("Expected File variant"),
         }
     }
 
@@ -4000,7 +4721,7 @@ mod tests {
         assert_eq!(server.routes[0].path, "/users/{id}");
         assert_eq!(server.routes[0].handler_name, "get_user");
         assert!(server.routes[0].description.is_none());
-        assert!(server.routes[0].tags.is_empty());
+        assert_eq!(server.routes[0].tags, [] as [std::string::String; 0]);
     }
 
     #[test]
@@ -4136,6 +4857,8 @@ mod tests {
     fn test_ws_out_message_clone() {
         let msg = WsOutMessage::Text("hello".into());
         let cloned = msg.clone();
+        // The original must survive the clone (that is what Clone means).
+        assert!(matches!(msg, WsOutMessage::Text(_)));
         match cloned {
             WsOutMessage::Text(s) => assert_eq!(s, "hello"),
             _ => panic!("Expected Text variant"),
@@ -4258,7 +4981,10 @@ mod tests {
             before_middleware: vec![],
             after_middleware: vec![],
         };
-        assert!(route.constraints.is_empty());
+        assert_eq!(
+            route.constraints,
+            [] as [(std::string::String, std::string::String); 0]
+        );
         assert!(route.rate_limit.is_none());
     }
 
@@ -4276,13 +5002,16 @@ mod tests {
                 std::thread::spawn(move || {
                     for pattern in &patterns {
                         let mut guard = cache.lock();
-                        #[allow(clippy::regex_creation_in_loops)]
                         let re = guard
                             .entry(pattern.to_string())
                             .or_insert_with(|| regex::Regex::new(pattern).unwrap())
                             .clone();
                         drop(guard);
                         // Use inputs that match each pattern
+                        #[expect(
+                            clippy::match_same_arms,
+                            reason = "test inputs intentionally overlap for equivalent regexes"
+                        )]
                         let test_input = match *pattern {
                             r"^\d+$" => "12345",
                             r"^[a-z]+$" => "test",
@@ -4293,9 +5022,7 @@ mod tests {
                         };
                         assert!(
                             re.is_match(test_input),
-                            "Pattern '{}' failed on '{}'",
-                            pattern,
-                            test_input
+                            "Pattern '{pattern}' failed on '{test_input}'"
                         );
                     }
                 })
@@ -4317,15 +5044,14 @@ mod tests {
             .map(|i| {
                 let cache = Arc::clone(&cache);
                 std::thread::spawn(move || {
-                    let pattern = format!(r"^test{}$", i);
+                    let pattern = format!(r"^test{i}$");
                     let mut guard = cache.lock();
-                    #[allow(clippy::regex_creation_in_loops)]
                     let re = guard
                         .entry(pattern.clone())
                         .or_insert_with(|| regex::Regex::new(&pattern).unwrap())
                         .clone();
                     drop(guard);
-                    assert!(re.is_match(&format!("test{}", i)));
+                    assert!(re.is_match(&format!("test{i}")));
                 })
             })
             .collect();
@@ -4346,7 +5072,7 @@ mod tests {
             .map(|i| {
                 let map = Arc::clone(&map);
                 std::thread::spawn(move || {
-                    map.insert(i, format!("value{}", i));
+                    map.insert(i, format!("value{i}"));
                     assert!(map.contains_key(&i));
                 })
             })
@@ -4442,8 +5168,8 @@ mod tests {
                 std::thread::spawn(move || {
                     server
                         .cache
-                        .insert(format!("key{}", i), (format!("value{}", i), 0));
-                    let _ = server.cache.get(&format!("key{}", i));
+                        .insert(format!("key{i}"), (format!("value{i}"), 0));
+                    let _ = server.cache.get(&format!("key{i}"));
                 })
             })
             .collect();
@@ -4462,13 +5188,12 @@ mod tests {
             .map(|i| {
                 let server = Arc::clone(&server);
                 std::thread::spawn(move || {
-                    let session = Arc::new(std::sync::Mutex::new(HashMap::new()));
+                    let session = Arc::new(Mutex::new(HashMap::new()));
                     session
                         .lock()
-                        .unwrap()
-                        .insert(format!("key{}", i), format!("value{}", i));
-                    server.sessions.insert(format!("session{}", i), session);
-                    let _ = server.sessions.get(&format!("session{}", i));
+                        .insert(format!("key{i}"), format!("value{i}"));
+                    server.sessions.insert(format!("session{i}"), session);
+                    let _ = server.sessions.get(&format!("session{i}"));
                 })
             })
             .collect();
@@ -4511,7 +5236,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let guard = routes.lock();
                     let route = &guard[i % 2];
-                    assert!(!route.handler_name.is_empty());
+                    assert_ne!(route.handler_name, "");
                 })
             })
             .collect();
@@ -4544,7 +5269,7 @@ mod tests {
 
     use actix_web::{App, test as aw_test, web};
 
-    /// Direct test handler for .to() usage (4 params, no handler_name)
+    /// Direct test handler for .`to()` usage (4 params, no `handler_name`)
     async fn test_handle_request_direct(
         req: actix_web::HttpRequest,
         state: web::Data<AppState>,
@@ -4553,6 +5278,10 @@ mod tests {
         test_handle_request_core(req, state, payload, "direct".to_string()).await
     }
 
+    #[expect(
+        clippy::unused_async,
+        reason = "actix handler wrappers require a future-returning test helper"
+    )]
     async fn test_handle_request_core(
         req: actix_web::HttpRequest,
         state: web::Data<AppState>,
@@ -4575,7 +5304,7 @@ mod tests {
         ) {
             return actix_web::HttpResponse::BadRequest()
                 .content_type("text/plain; charset=utf-8")
-                .body(format!("Invalid parameter: {}", failed_param));
+                .body(format!("Invalid parameter: {failed_param}"));
         }
 
         let headers: HashMap<String, String> = req
@@ -4595,22 +5324,25 @@ mod tests {
             .unwrap_or_default();
 
         let request_id_str = uuid::Uuid::new_v4().to_string();
-        let req_id_header = request_id_str.clone();
+        let req_id_header = request_id_str;
 
         // Check IP filtering if configured
         let client_ip_str = req
             .peer_addr()
-            .map(|a| a.ip().to_string())
-            .unwrap_or_else(|| "unknown".to_string());
+            .map_or_else(|| "unknown".to_string(), |a| a.ip().to_string());
 
         if !state.ip_whitelist.is_empty() || !state.ip_blacklist.is_empty() {
             let parsed_ip = if client_ip_str == "::1" {
-                std::net::IpAddr::from_str("127.0.0.1")
-                    .unwrap_or_else(|_| std::net::IpAddr::from_str("0.0.0.0").unwrap())
+                std::net::IpAddr::from_str("127.0.0.1").unwrap_or_else(|_| {
+                    std::net::IpAddr::from_str("0.0.0.0").expect("literal IP address always parses")
+                })
             } else {
                 client_ip_str
                     .parse::<std::net::IpAddr>()
-                    .unwrap_or_else(|_| std::net::IpAddr::from_str("0.0.0.0").unwrap())
+                    .unwrap_or_else(|_| {
+                        std::net::IpAddr::from_str("0.0.0.0")
+                            .expect("literal IP address always parses")
+                    })
             };
 
             if !state.ip_whitelist.is_empty()
@@ -4688,9 +5420,14 @@ mod tests {
             sse_subscriber_counts: Arc::new(DashMap::new()),
             sse_max_subscribers: 1000,
             request_timeout_ms: 30000,
+            request_id_uuid: false,
         }
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "test helper consumes a fresh route vector at each call site"
+    )]
     fn build_test_app(
         routes: Vec<RouteDefinition>,
     ) -> App<
@@ -4706,7 +5443,7 @@ mod tests {
         let state_data = web::Data::new(state);
 
         let mut app = App::new()
-            .app_data(state_data.clone())
+            .app_data(state_data)
             .app_data(web::PayloadConfig::new(50 * 1024 * 1024));
 
         for route in &routes {
@@ -5106,7 +5843,7 @@ mod tests {
         let request_id = resp.headers().get("x-request-id");
         assert!(request_id.is_some());
         let id_str = request_id.unwrap().to_str().unwrap();
-        assert!(!id_str.is_empty());
+        assert_ne!(id_str, "");
         // Should be a valid UUID v4
         assert!(uuid::Uuid::parse_str(id_str).is_ok());
     }
@@ -5217,9 +5954,9 @@ mod tests {
         assert!(ctx.query.is_empty());
         assert!(ctx.headers.is_empty());
         assert!(ctx.cookies.is_empty());
-        assert!(ctx.body.is_empty());
+        assert_eq!(ctx.body, [] as [u8; 0]);
         assert!(ctx.files.is_empty());
-        assert!(ctx.session_id.is_empty());
+        assert_eq!(ctx.session_id, "");
     }
 
     #[test]
@@ -5233,10 +5970,10 @@ mod tests {
         };
         assert_eq!(pending.status, 200);
         assert!(pending.headers.is_empty());
-        assert!(pending.cookies.is_empty());
+        assert_eq!(pending.cookies, [] as [std::string::String; 0]);
         match pending.body {
-            ResponseBody::Bytes(b) => assert!(b.is_empty()),
-            _ => panic!("Expected Bytes variant"),
+            ResponseBody::Bytes(b) => assert_eq!(b, [] as [u8; 0]),
+            ResponseBody::File(_) => panic!("Expected Bytes variant"),
         }
     }
 
@@ -5253,7 +5990,7 @@ mod tests {
             ResponseBody::File(path) => {
                 assert_eq!(path, "/tmp/this_file_does_not_exist_99999.txt");
             }
-            _ => panic!("Expected File variant"),
+            ResponseBody::Bytes(_) => panic!("Expected File variant"),
         }
     }
 
@@ -5263,8 +6000,8 @@ mod tests {
         assert!(server.routes.is_empty());
         assert!(server.ws_routes.is_empty());
         assert!(server.static_routes.is_empty());
-        assert!(server.before_handlers.is_empty());
-        assert!(server.after_handlers.is_empty());
+        assert_eq!(server.before_handlers, [] as [std::string::String; 0]);
+        assert_eq!(server.after_handlers, [] as [std::string::String; 0]);
     }
 
     #[test]
@@ -5315,7 +6052,7 @@ mod tests {
         }]);
         // Empty whitelist should allow all IPs
         state.ip_whitelist = vec![];
-        assert!(state.ip_whitelist.is_empty());
+        assert_eq!(state.ip_whitelist, [] as [ipnetwork::IpNetwork; 0]);
     }
 
     #[test]
@@ -5333,7 +6070,7 @@ mod tests {
         }]);
         // Empty blacklist should not block any IP
         state.ip_blacklist = vec![];
-        assert!(state.ip_blacklist.is_empty());
+        assert_eq!(state.ip_blacklist, [] as [ipnetwork::IpNetwork; 0]);
     }
 
     #[test]
@@ -5360,10 +6097,10 @@ mod tests {
             path: String::new(),
             params: HashMap::new(),
         };
-        assert!(ctx.client_id.is_empty());
-        assert!(ctx.message.is_empty());
+        assert_eq!(ctx.client_id, "");
+        assert_eq!(ctx.message, "");
         assert!(!ctx.is_binary);
-        assert!(ctx.binary_data.is_empty());
+        assert_eq!(ctx.binary_data, [] as [u8; 0]);
         assert!(ctx.params.is_empty());
     }
 

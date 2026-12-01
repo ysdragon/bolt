@@ -4,7 +4,24 @@
 
 //! Date/Time utilities via chrono
 
+// `#[allow]` is required here: clippy::wildcard_imports is evaluated before
+// rustc checks lint expectations, so `#[expect]` is always reported unfulfilled.
+#![expect(
+    clippy::allow_attributes,
+    reason = "clippy evaluates wildcard_imports before lint-expectation checks"
+)]
+// ring_func! generates pub extern fn items whose doc comments are dropped by expansion.
+#![expect(
+    missing_docs,
+    reason = "ring_func! discards doc comments on its generated pub items"
+)]
+
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
+// ring_func! expands to code that calls the crate's free functions; glob keeps every helper in scope.
+#[allow(
+    clippy::wildcard_imports,
+    reason = "ring_func! expansions require all ring-lang-rs helpers in scope"
+)]
 use ring_lang_rs::*;
 
 /// True when every item in `fmt` is a valid strftime directive.
@@ -113,6 +130,11 @@ ring_func!(bolt_datetime_now_utc, |p| {
 /// bolt_datetime_timestamp() → number (unix seconds)
 ring_func!(bolt_datetime_timestamp, |p| {
     ring_check_paracount!(p, 0);
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "Ring's ABI is f64; millisecond timestamps within ±285k years of epoch (< 2^53) convert exactly, beyond that the f64 input is already lossy"
+    )]
     let ts = Utc::now().timestamp() as f64;
     ring_ret_number!(p, ts);
 });
@@ -120,6 +142,11 @@ ring_func!(bolt_datetime_timestamp, |p| {
 /// bolt_datetime_timestamp_ms() → number (unix millis)
 ring_func!(bolt_datetime_timestamp_ms, |p| {
     ring_check_paracount!(p, 0);
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "Ring's ABI is f64; millisecond timestamps within ±285k years of epoch (< 2^53) convert exactly, beyond that the f64 input is already lossy"
+    )]
     let ts = Utc::now().timestamp_millis() as f64;
     ring_ret_number!(p, ts);
 });
@@ -129,6 +156,11 @@ ring_func!(bolt_datetime_format, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_string!(p, 2);
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
+    )]
     let ts = ring_get_number!(p, 1) as i64;
     let fmt = ring_get_string!(p, 2);
     if !valid_strftime(fmt) {
@@ -154,7 +186,15 @@ ring_func!(bolt_datetime_parse, |p| {
     let date_str = ring_get_string!(p, 1);
     let fmt = ring_get_string!(p, 2);
     match parse_timestamp(date_str, fmt) {
-        Some(ts) => ring_ret_number!(p, ts as f64),
+        Some(ts) => {
+            #[expect(
+                clippy::as_conversions,
+                clippy::cast_precision_loss,
+                reason = "Ring's ABI is f64; millisecond timestamps within ±285k years of epoch (< 2^53) convert exactly, beyond that the f64 input is already lossy"
+            )]
+            let value = ts as f64;
+            ring_ret_number!(p, value);
+        }
         None => {
             ring_ret_number!(p, 0.0);
         }
@@ -166,8 +206,23 @@ ring_func!(bolt_datetime_diff, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_number!(p, 2);
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
+    )]
     let ts1 = ring_get_number!(p, 1) as i64;
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
+    )]
     let ts2 = ring_get_number!(p, 2) as i64;
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "Ring's ABI is f64; millisecond timestamps within ±285k years of epoch (< 2^53) convert exactly, beyond that the f64 input is already lossy"
+    )]
     let diff = (ts1 - ts2) as f64;
     ring_ret_number!(p, diff);
 });
@@ -177,10 +232,28 @@ ring_func!(bolt_datetime_add_days, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_number!(p, 2);
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
+    )]
     let ts = ring_get_number!(p, 1) as i64;
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
+    )]
     let days = ring_get_number!(p, 2) as i64;
     match add_days(ts, days) {
-        Some(new_ts) => ring_ret_number!(p, new_ts as f64),
+        Some(new_ts) => {
+            #[expect(
+                clippy::as_conversions,
+                clippy::cast_precision_loss,
+                reason = "Ring's ABI is f64; millisecond timestamps within ±285k years of epoch (< 2^53) convert exactly, beyond that the f64 input is already lossy"
+            )]
+            let value = new_ts as f64;
+            ring_ret_number!(p, value);
+        }
         None => {
             ring_ret_number!(p, 0.0);
         }
@@ -192,10 +265,28 @@ ring_func!(bolt_datetime_add_hours, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_number!(p, 2);
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
+    )]
     let ts = ring_get_number!(p, 1) as i64;
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "Ring passes timestamps as f64; saturating truncation to i64 preserves existing behavior"
+    )]
     let hours = ring_get_number!(p, 2) as i64;
     match add_hours(ts, hours) {
-        Some(new_ts) => ring_ret_number!(p, new_ts as f64),
+        Some(new_ts) => {
+            #[expect(
+                clippy::as_conversions,
+                clippy::cast_precision_loss,
+                reason = "Ring's ABI is f64; millisecond timestamps within ±285k years of epoch (< 2^53) convert exactly, beyond that the f64 input is already lossy"
+            )]
+            let value = new_ts as f64;
+            ring_ret_number!(p, value);
+        }
         None => {
             ring_ret_number!(p, 0.0);
         }

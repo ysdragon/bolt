@@ -85,4 +85,114 @@ new Bolt() {
         val = $bolt.getSession("session_key_100")
         $bolt.json([:found = val != ""])
     })
+
+    # Security/session/cache configuration must raise once
+    # the server is listening.
+    @get("/enable-csrf-after-start", func {
+        try
+            $bolt.enableCsrf(copy("x", 32))
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
+    @get("/csrf-auto-after-start", func {
+        try
+            $bolt.csrfAutoVerify()
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
+    @get("/proxy-whitelist-after-start", func {
+        try
+            $bolt.proxyWhitelist("10.0.0.0/8")
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
+    @get("/session-capacity-after-start", func {
+        try
+            $bolt.setSessionCapacity(500)
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
+    @get("/session-ttl-after-start", func {
+        try
+            $bolt.setSessionTTL(60)
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
+    @get("/cache-capacity-after-start", func {
+        try
+            $bolt.setCacheCapacity(500)
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
+    @get("/cache-ttl-after-start", func {
+        try
+            $bolt.setCacheTTL(60)
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
+    # forceSecureCookies() must add Secure to plain setCookie.
+    @get("/force-secure-cookie", func {
+        $bolt.setCookie("sec", "v")
+        $bolt.send("ok")
+    })
+
+    # Post-start requestIdUuid() must raise.
+    @get("/request-id-uuid-after-start", func {
+        try
+            $bolt.requestIdUuid()
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
+    # Out-of-range numeric config must raise, not truncate
+    # or saturate (2^32 used to wrap to a 1-request rate-limit burst).
+    @get("/rate-limit-huge-rejected", func {
+        try
+            $bolt.rateLimit(4294967296, 60)
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
+    @get("/sse-max-huge-rejected", func {
+        try
+            $bolt.sseMaxSubscribers(4294967296)
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
+    @get("/jwt-ttl-huge-rejected", func {
+        try
+            $bolt.jwtEncodeExp([:x = 1], "01234567890123456789012345678901", 4294967296)
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
 }

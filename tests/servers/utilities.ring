@@ -81,8 +81,12 @@ new Bolt() {
 
     @get("/env/load-file", func {
         env = new Env
-        env.loadFile(testDir + "/test.env")
-        $bolt.json([:value = env.getOr("TEST_ENV_VAR", "(not found)")])
+        try
+            env.loadFile(testDir + "/test.env")
+            $bolt.json([:value = env.getOr("TEST_ENV_VAR", "(not found)"), :blocked = 0])
+        catch
+            $bolt.json([:blocked = 1])
+        done
     })
 
     @post("/env/set", func {

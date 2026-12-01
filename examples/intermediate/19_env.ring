@@ -41,8 +41,17 @@ new Bolt() {
     })
 
     @post("/env/reload", func {
-        env.loadEnv()
-        $bolt.json([:reloaded = true])
+        # Reloading .env after start is refused: mutating the process
+        # environment while other threads read it is unsafe.
+        try
+            env.loadEnv()
+            $bolt.json([:reloaded = true])
+        catch
+            $bolt.jsonWithStatus(409, [
+                :reloaded = false,
+                :error = "env reload is only allowed before the server starts"
+            ])
+        done
     })
 
     @get("/config", func {

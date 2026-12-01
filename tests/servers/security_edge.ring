@@ -76,5 +76,20 @@ new Bolt() {
         $bolt.json([:success = 1])
     })
 
+    # Custom verbs must also require CSRF tokens.
+    @route("PURGE", "/csrf/purge", func {
+        $bolt.json([:purged = 1])
+    })
+
+    # CR/LF/NUL in header values or redirect URLs must be
+    # rejected cleanly (400), never injected into the response.
+    @get("/crlf-header", func {
+        $bolt.setHeader("X-Test", $bolt.query("v"))
+    })
+
+    @get("/crlf-redirect", func {
+        $bolt.redirect($bolt.query("u"))
+    })
+
     csrfAutoVerify()
 }

@@ -39,6 +39,18 @@ def test_csrf_auto_verify_no_token(client):
     assert r.status_code == 403
 
 
+def test_csrf_custom_verb_requires_token(client):
+    # PURGE used to bypass CSRF auto-verification entirely.
+    r = client.request("PURGE", "/csrf/purge")
+    assert r.status_code == 403
+
+
+def test_csrf_custom_verb_with_token(client):
+    token = _get_csrf_token(client)
+    r = client.request("PURGE", "/csrf/purge", headers={"X-CSRF-Token": token})
+    assert r.status_code == 200
+
+
 def test_csrf_via_header(client):
     token = _get_csrf_token(client)
     r = client.post("/csrf/header-token", headers={"X-CSRF-Token": token})
@@ -51,3 +63,22 @@ def test_csrf_via_query_param(client):
     token = _get_csrf_token(client)
     r = client.post(f"/csrf/query-token?_csrf={token}")
     assert r.status_code == 403
+
+
+def test_crlf_header_rejected_cleanly(client):
+    # CR/LF in a header value must be a clean 400, and the
+    # injected header must never appear in the response.
+    r = client.get("/crlf-header", params={"v": "ok\r\nX-Injected: 1"})
+    assert r.status_code == 400
+    assert "x-injected" not in {k.lower() for k in r.headers.keys()}
+
+
+def test_crlf_redirect_rejected_cleanly(client):
+    # CR/LF in a redirect URL must be a clean 400.
+    r = client.get(
+        "/crlf-redirect",
+        params={"u": "https://x.test/\r\nX-Injected: 1"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 400
+    assert "x-injected" not in {k.lower() for k in r.headers.keys()}

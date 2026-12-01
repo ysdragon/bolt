@@ -4,7 +4,24 @@
 
 //! Base64 encode/decode
 
+// `#[allow]` is required here: clippy::wildcard_imports is evaluated before
+// rustc checks lint expectations, so `#[expect]` is always reported unfulfilled.
+#![expect(
+    clippy::allow_attributes,
+    reason = "clippy evaluates wildcard_imports before lint-expectation checks"
+)]
+// ring_func! generates pub extern fn items whose doc comments are dropped by expansion.
+#![expect(
+    missing_docs,
+    reason = "ring_func! discards doc comments on its generated pub items"
+)]
+
 use base64::Engine;
+// ring_func! expands to code that calls the crate's free functions; glob keeps every helper in scope.
+#[allow(
+    clippy::wildcard_imports,
+    reason = "ring_func! expansions require all ring-lang-rs helpers in scope"
+)]
 use ring_lang_rs::*;
 
 /// bolt_base64_encode(str) → string

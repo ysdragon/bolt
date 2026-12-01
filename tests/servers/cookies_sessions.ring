@@ -16,6 +16,11 @@ new Bolt() {
         $bolt.json([:message = "Cookies set!"])
     })
 
+    @get("/set-default-cookie", func {
+        $bolt.setCookie("t", "v")
+        $bolt.send("ok")
+    })
+
     @get("/cookies/read", func {
         $bolt.json([:session_id = $bolt.cookie("session_id"), :prefs = $bolt.cookie("prefs")])
     })
@@ -25,7 +30,7 @@ new Bolt() {
         $bolt.json([:deleted = "session_id"])
     })
 
-    setCookieSecret("test-secret-key-32chars!")
+    setCookieSecret("test-secret-key-at-least-32-chars!!")
 
     @get("/cookies/signed/set", func {
         $bolt.setSignedCookie("user", "alice")

@@ -9,10 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### ⚠️ Breaking Changes
 
+- **JWT verification now requires `exp`**: `jwt_verify()`/`jwt_decode()` reject correctly-signed tokens that lack an `exp` claim (previously accepted as never-expiring), validate `nbf`, and use an explicit 30s clock-skew leeway. Tokens produced by `jwt_encode()`/`jwt_encode_exp()` always include `exp` and are unaffected.
+- **CSRF auto-verification covers all non-safe methods**: custom verbs (e.g. `PURGE`, `PROPFIND`) now require a valid CSRF token; only `GET`/`HEAD`/`OPTIONS`/`TRACE` are exempt. CSRF tokens dated more than 60s in the future are rejected.
+- **Signed-cookie secrets must be ≥ 32 bytes**: `signCookie`/`verifyCookie` raise on shorter secrets instead of SHA-256-stretching them.
+- **`.env` loading is pre-listen only**: `Env.loadEnv()`/`loadFile()`/`new Env()` raise after `bolt_listen` starts, like `setVar`.
+- **Template autoescaping is on for every extension** (`.jinja2` and unknown extensions previously rendered unescaped), and `{% include %}` is confined to the template's directory.
+- **Cookie defaults hardened**: `setCookie()`/`deleteCookie()` now send `HttpOnly; SameSite=Lax`, and `Secure` is appended automatically under TLS or `forceSecureCookies()` (use `setCookieEx()` to opt out).
+- **`corsOrigin()` auto-enables CORS**; wildcard CORS is restricted to standard methods/headers instead of any-method/any-header.
+- **WebSocket Origin check is exact-hostname**: subdomain origins are no longer accepted and an empty `Host` fails closed; WS client IPs now resolve through the proxy whitelist like HTTP.
+- **Post-start configuration raises**: CSRF, proxy-whitelist, session and cache setters refuse changes while the server is listening.
 - **JWT default TTL**: `jwt_encode()` now applies a default 3600-second TTL when `expires_in` is omitted. Previously, omitting `expires_in` produced a token with no `exp` claim (never expires). Explicitly pass `expires_in` to control token lifetime. Explicit TTLs that are zero, negative, NaN, or infinite are now rejected with an error instead of saturating to 0 (immediate expiry).
 - **CSRF query-string removed**: `_csrf` is no longer accepted via the GET query string. Tokens must be sent via the `X-CSRF-Token` header or the `_csrf` form field. Query-string CSRF tokens leak via server logs, browser history, and referrer headers.
 - **AES ciphertext format change**: String keys (anything that is not a raw 32-byte key) are now stretched with Argon2id (m=19MiB, t=2, p=1) using a random 16-byte salt prepended to the output. Ciphertexts produced with string keys by older versions will not decrypt. Raw 32-byte keys continue to use the legacy `nonce || ciphertext` format. A 32-character password is treated as a raw key (no stretching) — use a longer or shorter password to ensure Argon2id key derivation applies.
 - **WebSocket origin validation**: Origin check now requires exact host or subdomain match instead of substring containment. `example.com` no longer matches `example.com.attacker.tld`. Previous substring check allowed bypass via domain suffix tricks.
+- **`X-Request-Id` is now a process-tagged counter by default**: the global monotonic request counter prefixed with a 48-bit per-process tag (~50ns/req) replaces the per-request UUIDv4 (~262ns/req). Measured ~7–9% higher throughput than UUID mode in `wrk` testing on a contended 2-core box (the ~2% microbenchmark estimate was a lower bound); the gain is contention-dependent. IDs are monotonic, unique across process restarts/instances — all log correlation needs. Call `requestIdUuid()` before listen to restore globally-unique UUIDv4 IDs. `$bolt.requestId()` always matches the header.
+- **Numeric config upper bounds (u32::MAX)**: `rateLimit()`/`routeRateLimit()` now reject `max_requests` or `window_seconds` above 4294967295 — `2^32` previously truncated through the u32 quota cast and silently became a **1-request burst**; `sseMaxSubscribers()` rejects values above 4294967295 (previously saturated to `usize::MAX`, disabling the cap); `jwtEncodeExp()` rejects TTLs above 4294967295 seconds (~136 years), which previously overflowed the `exp` claim.
+
+### Fixed (security audit — continued)
+
+- **Error handlers now run during error handling**: the generated `ringvm_errorhandler` wrapper previously referenced the handler as a bare name (a Ring variable reference, R24), so `@error` only ever ran via the post-hoc fallback when a route produced no response. The handler is now called with parentheses, and Ring's stuck `lActiveError` flag is cleared before each dispatch (C shim; upstream Ring issue drafted). Effects: `cCatchError` inside `@error` now carries the ORIGINAL error (previously the wrapper's own R24); handler side effects are visible to code after the failing line; the handler runs even when the errored handler continues and responds.
+- **JSON boolean markers are process-random**: raw user input equal to the old fixed `__JSON_TRUE__`/`__JSON_FALSE__` strings can no longer be coerced into booleans.
+- **JWT claim validation**: `jwtEncode()` rejects invalid JSON claim data (previously silently encoded `{}`) and rejects caller-supplied registered claims (`exp`, `iat`, `nbf`, `aud`, `iss`) that would collide with encoder-added claims.
+- **Unified access control**: static file routes, SSE streams, and the docs UI assets (`/docs/*`) now enforce IP allow/deny lists like ordinary routes (previously bypassed). Ring middleware still does not run for SSE/docs (documented).
+- **CRLF injection rejected cleanly**: `setHeader()`/`redirect()` answer 400 on CR/LF/NUL in names/values/URLs instead of storing them and 500-ing at send time.
+- **Log redaction extended**: compound keys (`access_token`, `refresh_token`, `id_token`, `client_secret`) and query-string secrets (`?code=`, `&api_key=`, ...) are redacted; surrounding query parameters are preserved.
+- **Deterministic shutdown**: the VM thread is joined before `bolt_listen` returns (previously only on the NEXT listen), eliminating the stop-and-restart VM race; the `VmPtr` SAFETY invariant is documented.
+- **Panic isolation is effective**: release profile uses `panic=unwind`, so `catch_unwind` around handler dispatch actually isolates handler panics (previously `panic=abort` made it dead code).
+- **Rate limiter fail-closed**: single-CAS packed window+count state (no lost-increment race) and a configurable fail-closed cap (`setRateLimitCap`).
+- **Input validation**: ports must be integers 1–65535 (no u16 wrap), statuses 100–999, timeouts positive and ≤ 1 year (no Instant overflow).
+- **Reentrancy-safe error raises**: no `ring_error!` fires while a lock guard or `&mut HttpServer` alias is live (Ring re-enters user bytecode synchronously via `ringvm_errorhandler`).
+- **Argon2 KDF cache**: bounded (1024-entry) cache of derived keys avoids repeating Argon2id for legitimate re-decryption; does NOT mitigate random-salt floods - rate-limit endpoints decrypting untrusted input.
+- **Session locks**: parking_lot (no poisoning) + atomic get-or-create (no lost writes under concurrency).
+- **WebSocket/SSE lifecycle**: abort flag reset per event, abort-aware sends, atomic room/count removal, guaranteed Close frames, timed-out work skipped, SSE subscriber slots released on 404.
 
 ### Added
 

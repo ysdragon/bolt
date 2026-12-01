@@ -6,13 +6,21 @@ on:
     branches: [ master ]
     paths:
     - '**.rs'
+    - '**.ring'
     - '**/Cargo.toml'
     - '**/Cargo.lock'
+    - 'tests/**'
+    - 'lib/**'
+    - '.github/workflows/test.yml'
   pull_request:
     paths:
     - '**.rs'
+    - '**.ring'
     - '**/Cargo.toml'
     - '**/Cargo.lock'
+    - 'tests/**'
+    - 'lib/**'
+    - '.github/workflows/test.yml'
 
 jobs:
   test:
@@ -32,7 +40,7 @@ jobs:
       with:
         repository: ring-lang/ring
         path: ring
-        ref: master
+        ref: v1.28
         fetch-depth: 1
 
     - name: Build and Install Ring Language
@@ -63,3 +71,58 @@ jobs:
       env:
         LD_LIBRARY_PATH: ${{ env.RING }}/lib
       run: cargo test
+
+  # The pytest integration suite must run in CI, against the
+  # committed prebuilt engine and a pinned Ring (v1.28).
+  integration:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v6
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake build-essential
+
+    - name: Clone Ring Language (pinned)
+      uses: actions/checkout@v6
+      with:
+        repository: ring-lang/ring
+        path: ring
+        ref: v1.28
+        fetch-depth: 1
+
+    - name: Build Ring
+      run: |
+        cd ring/language
+        cmake . -DCMAKE_BUILD_TYPE=Release
+        make -j2
+
+    - name: Locate Ring runtime and install bolt.ring shim
+      run: |
+        RING_BIN=$(find "$PWD/ring" -type f -name ring -path '*bin*' | head -1)
+        RING_LIB=$(dirname "$(find "$PWD/ring" -name 'libring.so' | head -1)")
+        if [ -z "$RING_BIN" ] || [ -z "$RING_LIB" ]; then
+          echo "Could not locate ring binary/libring.so"; exit 1
+        fi
+        echo "RING_BIN=$RING_BIN" >> $GITHUB_ENV
+        echo "RING_LIB=$RING_LIB" >> $GITHUB_ENV
+        mkdir -p "$(dirname "$RING_BIN")/load"
+        echo "load \"$PWD/lib.ring\"" > "$(dirname "$RING_BIN")/load/bolt.ring"
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Install test deps
+      run: pip install -r tests/requirements.txt
+
+    - name: Run integration suite against committed prebuilt
+      working-directory: tests
+      env:
+        LD_LIBRARY_PATH: ${{ github.workspace }}/lib/linux/amd64:${{ env.RING_LIB }}
+        RING_CMD: ${{ env.RING_BIN }}
+      run: python -m pytest -q

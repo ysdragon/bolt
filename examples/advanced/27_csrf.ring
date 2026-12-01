@@ -6,12 +6,14 @@ load "bolt.ring"
 new Bolt() {
     port = 3000
 
-    # Load CSRF secret from environment variable
+    # Load CSRF secret from environment variable (fail-closed demo default)
     env = new Env()
-    enableCsrf(env.getOr("CSRF_SECRET", "change-me-csrf-secret-32chars!!"))
-    if env.getVar("CSRF_SECRET") = ""
-        ? "WARNING: CSRF_SECRET not set, using insecure default"
+    cCsrfSecret = env.getVar("CSRF_SECRET")
+    if cCsrfSecret = ""
+        cCsrfSecret = "demo-" + bolt_uuid() + "-" + bolt_uuid()
+        ? "WARNING: CSRF_SECRET not set; using a RANDOM per-process demo secret."
     ok
+    enableCsrf(cCsrfSecret)
 
     # Form with CSRF token
     @get("/form", func {
@@ -50,12 +52,13 @@ new Bolt() {
         cToken = $bolt.formField("_csrf")
 
         $bolt.json([
-            :csrf_valid = $bolt.verifyCsrf(cToken),
-            :token_received = cToken
+            :csrf_valid = $bolt.verifyCsrf(cToken)
         ])
     })
 
-    # Get a CSRF token for API usage
+    # Get a CSRF token for API usage.
+    # Keep this endpoint SAME-ORIGIN (no wildcard CORS): anyone who can
+    # read it can forge state-changing requests for that session.
     @get("/api/csrf-token", func {
         $bolt.json([
             :csrf_token = $bolt.csrfToken(),

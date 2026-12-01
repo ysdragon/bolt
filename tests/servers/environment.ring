@@ -2,6 +2,8 @@ load "bolt.ring"
 
 testDir = sysget("BOLT_TEST_DIR")
 env = new Env()
+# Pre-start loading is allowed and must keep working.
+env.loadFile(testDir + "/test.env")
 
 new Bolt() {
     cPort = sysget("BOLT_TEST_PORT")
@@ -17,9 +19,17 @@ new Bolt() {
         $bolt.json([:key = "HOME", :value = val])
     })
 
-    @get("/env/load-file", func {
-        env.loadFile(testDir + "/test.env")
+    @get("/env/preloaded", func {
         $bolt.json([:value = env.getOr("TEST_ENV_VAR", "(not found)")])
+    })
+
+    @get("/env/load-file", func {
+        try
+            env.loadFile(testDir + "/test.env")
+            $bolt.json([:value = env.getOr("TEST_ENV_VAR", "(not found)"), :blocked = 0])
+        catch
+            $bolt.json([:blocked = 1])
+        done
     })
 
     @post("/env/set", func {
@@ -35,7 +45,22 @@ new Bolt() {
     })
 
     @get("/env/load-env", func {
-        env.loadEnv()
-        $bolt.json([:home = env.getVar("HOME")])
+        try
+            env.loadEnv()
+            $bolt.json([:home = env.getVar("HOME"), :blocked = 0])
+        catch
+            $bolt.json([:blocked = 1])
+        done
+    })
+
+    @get("/env-load-after-start", func {
+        n = 0
+        try
+            oEnv = new Env()
+            n = oEnv.loadEnv()
+        catch
+            n = -1
+        done
+        $bolt.json([:ok = n])
     })
 }

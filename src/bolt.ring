@@ -669,7 +669,7 @@ class Bolt {
     /// @param cName Cookie name.
     /// @param cValue Cookie value.
     func setCookie(cName, cValue) {
-        bolt_set_cookie(pHandle, cName, cValue, "Path=/")
+        bolt_set_cookie(pHandle, cName, cValue, "Path=/; HttpOnly; SameSite=Lax")
     }
 
     /// @brief Sets a cookie with custom options.
@@ -683,7 +683,7 @@ class Bolt {
     /// @brief Deletes a cookie by name.
     /// @param cName Cookie name to delete.
     func deleteCookie(cName) {
-        bolt_set_cookie(pHandle, cName, "", "Path=/; Max-Age=0")
+        bolt_set_cookie(pHandle, cName, "", "Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
     }
 
     // ========================================
@@ -1059,6 +1059,15 @@ class Bolt {
     /// @brief Forces the Secure flag on session cookies even without TLS.
     func forceSecureCookies() {
         bolt_force_secure_cookies(pHandle, 1)
+    }
+
+    /// @brief Use UUIDv4 request IDs (globally unique across processes and
+    ///        restarts) instead of the default process-tagged counter. Call
+    ///        before listen; the default (12-hex process tag + counter hex)
+    ///        is already unique across restarts/instances and monotonic,
+    ///        which is all log correlation needs.
+    func requestIdUuid() {
+        bolt_request_id_uuid(pHandle, 1)
     }
 
     /// @brief Sets the maximum number of multipart form fields.
@@ -1515,6 +1524,13 @@ class Bolt {
         bolt_rate_limit(nMax, nWindow)
     }
 
+    /// @brief Sets the tracked-IP cap for the global rate limiter.
+    /// At the cap, requests are DENIED (fail-closed).
+    /// @param nCap Integer between 1 and 10000000 (default 200000).
+    func setRateLimitCap(nCap) {
+        bolt_set_rate_limit_cap(nCap)
+    }
+
     /// @brief Checks if the current request exceeds the per-IP rate limit.
     /// @return True (1) if allowed, false (0) if limited.
     func checkRateLimit() {
@@ -1620,6 +1636,14 @@ class Bolt {
         bolt_stop(pHandle)
     }
 
+    /// @brief Releases the server object.
+    /// Call only AFTER bolt_listen returns (server stopped); the handle is
+    /// unusable afterwards. Call exactly once. Typical apps create one
+    /// server per process, so skipping this leaks a bounded amount only.
+    func free() {
+        bolt_free(pHandle)
+    }
+
 }
 
 // ========================================
@@ -1637,16 +1661,19 @@ class Bolt {
 class Env {
 
     /// @brief Initializes the Env class and loads .env from current directory.
+    /// Only allowed before bolt_listen.
     func init() {
         bolt_env_load()
     }
 
     /// @brief Loads .env file from the current directory.
+    /// Only allowed before bolt_listen.
     func loadEnv() {
         bolt_env_load()
     }
 
     /// @brief Loads environment variables from a specific file.
+    /// Only allowed before bolt_listen.
     /// @param cPath Path to the env file.
     func loadFile(cPath) {
         bolt_env_load_file(cPath)
@@ -1865,8 +1892,9 @@ class Crypto {
     /// @brief Decrypts AES-256-GCM ciphertext.
     /// @param cCiphertext Base64-encoded ciphertext.
     /// @param cKey Decryption key (must match the encryption key).
-    /// @return Decrypted plaintext string; raises an error on a wrong key,
-    ///         corrupted data, or invalid base64.
+    /// @return Base64-encoded plaintext (decode with $bolt.base64Decode());
+    ///         raises an error on a wrong key, corrupted data, or invalid
+    ///         base64.
     func aesDecrypt(cCiphertext, cKey) {
         return bolt_aes_decrypt(cCiphertext, cKey)
     }

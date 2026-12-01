@@ -29,7 +29,6 @@ _MODULE_PORTS = {
     "test_cors_compression": 8815,
     "test_logging": 8816,
     "test_advanced_ws": 8817,
-    "test_server_config": 8818,
     "test_environment": 8819,
     "test_tls": 8820,
     "test_security_edge": 8821,
@@ -41,6 +40,18 @@ _MODULE_PORTS = {
     "test_wildcard_routes": 8827,
     "test_json_booleans": 8828,
     "test_openapi_wildcards": 8829,
+    "test_error_state": 8831,
+    "test_timeout_bounds": 8832,
+    "test_sanitizer_regressions": 8833,
+    "test_template_security": 8834,
+    "test_panic_isolation": 8835,
+    "test_server_config": 8836,
+    "test_cors_auto": 8837,
+    "test_sse_security": 8838,
+    "test_static_security": 8830,
+    "test_docs_security": 8839,
+    "test_request_id": 8840,
+    "test_request_id_uuid": 8841,
 }
 
 
@@ -92,7 +103,9 @@ def bolt_server(ring_cmd, request):
     for _ in range(40):
         try:
             r = httpx.get(f"{base_url}/health", timeout=1, verify=ctx or True)
-            if r.status_code == 200:
+            # 200 = normal. 403 = an IP-list fixture that deliberately blocks
+            # the probe's own address; a 403 still proves the server is up.
+            if r.status_code in (200, 403):
                 started = True
                 break
         except (httpx.ConnectError, httpx.ReadTimeout):

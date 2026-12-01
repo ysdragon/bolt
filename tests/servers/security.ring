@@ -95,4 +95,25 @@ new Bolt() {
         ip = $bolt.clientIp()
         $bolt.json([:ip = ip])
     })
+
+    @get("/sign-short-secret", func {
+        try
+            $bolt.setCookieSecret("short")
+            $bolt.setSignedCookie("k", "v")
+            $bolt.json([:ok = 1])
+        catch
+            $bolt.json([:ok = 0])
+        done
+    })
+
+    @get("/bcrypt-73", func {
+        # A 73-byte password must NOT verify against the hash of
+        # its 72-byte prefix (bcrypt truncation parity with hashing).
+        h = new Hash
+        cPrefix = copy("a", 72)
+        cLong = copy("a", 73)
+        cHash = h.bcrypt(cPrefix)
+        nOk = h.verifyBcrypt(cLong, cHash)
+        $bolt.json([:verified = nOk])
+    })
 }

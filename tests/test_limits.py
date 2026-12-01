@@ -46,7 +46,12 @@ def test_static_path_traversal(client):
 def test_signed_cookie_set_and_read(client):
     r1 = client.get("/signed/set")
     assert r1.status_code == 200
-    r2 = client.get("/signed/read")
+    # forceSecureCookies() now marks the cookie Secure; over
+    # plain HTTP the client jar won't return it, so send it explicitly.
+    sc = r1.headers.get("set-cookie", "")
+    assert "Secure" in sc
+    cookie_val = sc.split(";")[0]
+    r2 = client.get("/signed/read", headers={"Cookie": cookie_val})
     assert r2.status_code == 200
     data = unwrap(r2.json())
     assert data["user"] == "alice"

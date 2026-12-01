@@ -351,9 +351,10 @@ def test_env_set(client):
 
 
 def test_env_load_file(client):
+    # Dotenv loading is refused after the server has started.
     r = client.get("/env/load-file")
     assert r.status_code == 200
-    assert unwrap(r.json())["value"] == "loaded_from_file"
+    assert unwrap(r.json())["blocked"] == 1
 
 
 # ========================================

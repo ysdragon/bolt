@@ -44,10 +44,12 @@ new Bolt() {
     corsOrigin("http://localhost:8080")
     enableCompression()
     enableLogging()
-    setCookieSecret(env.getOr("COOKIE_SECRET", "cookie-secret-32-chars-min!"))
-    if env.getVar("COOKIE_SECRET") = ""
-        ? "WARNING: COOKIE_SECRET not set, using insecure default"
+    cCookieSecret = env.getVar("COOKIE_SECRET")
+    if cCookieSecret = ""
+        cCookieSecret = "demo-" + bolt_uuid() + "-" + bolt_uuid()
+        ? "WARNING: COOKIE_SECRET not set; using a RANDOM per-process demo secret."
     ok
+    setCookieSecret(cCookieSecret)
 
     setDocsInfo("Bolt Demo API", "1.0.0", "A full-featured demo combining all Bolt capabilities")
     enableDocs()

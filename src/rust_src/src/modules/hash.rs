@@ -4,10 +4,27 @@
 
 //! Password hashing — argon2, bcrypt, scrypt
 
+// `#[allow]` is required here: clippy::wildcard_imports is evaluated before
+// rustc checks lint expectations, so `#[expect]` is always reported unfulfilled.
+#![expect(
+    clippy::allow_attributes,
+    reason = "clippy evaluates wildcard_imports before lint-expectation checks"
+)]
+// ring_func! generates pub extern fn items whose doc comments are dropped by expansion.
+#![expect(
+    missing_docs,
+    reason = "ring_func! discards doc comments on its generated pub items"
+)]
+
 use argon2::{
     Argon2,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
 };
+// ring_func! expands to code that calls the crate's free functions; glob keeps every helper in scope.
+#[allow(
+    clippy::wildcard_imports,
+    reason = "ring_func! expansions require all ring-lang-rs helpers in scope"
+)]
 use ring_lang_rs::*;
 use scrypt::password_hash::{PasswordHasher as ScryptHasher, PasswordVerifier as ScryptVerifier};
 use scrypt::phc::PasswordHash as ScryptPasswordHash;
@@ -74,7 +91,9 @@ ring_func!(bolt_verify_bcrypt, |p| {
     let password = ring_get_string!(p, 1);
     let hash_str = ring_get_string!(p, 2);
 
-    let ok = bcrypt::verify(password, hash_str).unwrap_or(false);
+    // non_truncating_verify matches non_truncating_hash - a
+    // >72-byte password must fail, not verify against its 72-byte prefix.
+    let ok = bcrypt::non_truncating_verify(password, hash_str).unwrap_or(false);
     ring_ret_number!(p, if ok { 1.0 } else { 0.0 });
 });
 

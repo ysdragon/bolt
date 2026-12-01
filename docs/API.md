@@ -2,6 +2,17 @@
 
 Complete API documentation for the Bolt framework.
 
+**String semantics at the Rust boundary:** Ring strings passed to
+`bolt_*` functions are treated as NUL-terminated UTF-8. An embedded NUL
+truncates the string at that byte; invalid UTF-8 yields an empty string.
+Functions that accept paths or secrets reject NUL bytes explicitly where it
+matters security-wise (templates, uploads, env keys).
+
+**Server lifecycle:** `new Bolt()` allocates a server object; `bolt_listen`
+blocks until shutdown. After it returns, `$bolt.free()` releases the object
+(call exactly once; never while running). One server per process is the
+typical pattern, so omitting `free()` leaks only a bounded allocation.
+
 ## Table of Contents
 
 - [Server Configuration](#server-configuration)
@@ -37,6 +48,33 @@ Complete API documentation for the Bolt framework.
 - [Sanitize Class](#sanitize-class)
 
 ---
+
+## Defaults
+
+Security-relevant defaults. Change them explicitly where noted.
+
+| Setting | Default | Notes |
+|---|---|---|
+| Body size limit | 50 MiB | `setBodyLimit(bytes)` |
+| Request timeout | 30 s | `setTimeout(ms)`; 504 on expiry; positive, ≤ 1 year |
+| Session TTL | 300 s absolute | `sessionTtl(secs)`; reads do NOT extend it |
+| CSRF auto-verify | off | enable with `csrfAutoVerify()` after `enableCsrf(secret)`; covers all non-safe methods incl. custom verbs |
+| Cookies | `HttpOnly; SameSite=Lax` | `Secure` added automatically under TLS or `forceSecureCookies()`; `setCookieEx()` to opt out |
+| JWT | `exp` required on verify | `jwtEncode()` defaults to 3600 s TTL; registered claims (`exp/iat/nbf/aud/iss`) rejected in caller data |
+| JSON booleans | process-random markers | raw `__JSON_TRUE__`/`__JSON_FALSE__` input stays a string |
+| Rate limiting | process-wide | config/state shared across all servers in one process; fail-closed at the cap |
+| Request ID | per-process counter | `X-Request-Id` = 12-hex process tag + monotonic counter (~50ns); `requestIdUuid()` opts into global UUIDv4 (~262ns) |
+| Error handling | continue + 500 | Ring runtime errors call `@error` during error handling (`cCatchError` = original error), then execution continues after the failing line; no response → 500 |
+
+Framework endpoints and access control:
+
+- `/docs`, `/docs/*`, `/openapi.json` honor IP allow/deny lists. Ring
+  `@before`/`@after` middleware does **not** run for them.
+- SSE streams honor IP allow/deny lists. Ring middleware does **not** run
+  for the stream itself (documented opt-out).
+- Static file routes honor IP allow/deny lists, hide dotfiles, serve
+  `index.html`, and are confined to the configured directory (canonicalized).
+- WebSocket connections enforce exact-hostname Origin checks and IP lists.
 
 ## Server Configuration
 
@@ -330,7 +368,7 @@ after("logMiddleware")
 ```
 
 ### routeRateLimit(nMax, nWindow)
-Add rate limiting to the last registered route.
+Add rate limiting to the last registered route. Same bounds as `rateLimit()`: `nMax` 0–4294967295, `nWindow` positive and ≤ 4294967295; out-of-range values raise.
 
 ```ring
 @get("/api/data", func { ... })
@@ -924,6 +962,15 @@ Render template from file and send as response.
 })
 ```
 
+**Security contract:**
+- Autoescaping is ON for every template extension (HTML escaping of all
+  `{{ value }}` output). Use MiniJinja's `|safe` filter only for trusted HTML.
+- `{% include %}` names are confined to the template's own directory:
+  absolute names, `..`, NUL bytes, and symlinks escaping the directory are
+  rejected.
+- `..` components and NUL bytes in `cFilepath` are rejected. Absolute paths
+  are allowed by design — **never pass user input as the template path**.
+
 **Template Syntax (MiniJinja):**
 ```html
 <h1>{{ title }}</h1>
@@ -1064,7 +1111,7 @@ sseFilterParams("/channel/:name")
 ```
 
 ### $bolt.sseMaxSubscribers(nMax)
-Set the maximum concurrent SSE subscribers per route. When the limit is reached, new subscribers receive a 503 response with a `Retry-After` header. Default: 1000.
+Set the maximum concurrent SSE subscribers per route. When the limit is reached, new subscribers receive a 503 response with a `Retry-After` header. Default: 1000. `nMax` must be 0–4294967295; out-of-range values raise (0 leaves the default unchanged).
 
 ```ring
 sseMaxSubscribers(500)
@@ -1103,7 +1150,7 @@ token = $bolt.jwtEncode([:user_id = 123, :role = "admin"], "my-secret-key-at-lea
 ```
 
 ### $bolt.jwtEncodeExp(aData, cSecret, nExpires)
-Create JWT with expiration (seconds from now). Secret must be at least 32 bytes.
+Create JWT with expiration (seconds from now). Secret must be at least 32 bytes. `nExpires` must be positive and at most 4294967295 (~136 years); out-of-range values raise.
 
 ```ring
 token = $bolt.jwtEncodeExp([:user_id = 123], "my-secret-key-at-least-32-bytes!!", 3600)  # 1 hour
@@ -1236,7 +1283,7 @@ corsOrigin("*")  # Allow all origins
 ## Rate Limiting
 
 ### $bolt.rateLimit(nMax, nWindow)
-Configure per-IP rate limiting. Each client IP gets its own counter.
+Configure per-IP rate limiting. Each client IP gets its own counter. `nMax` must be 0–4294967295 and `nWindow` positive and at most 4294967295; out-of-range values raise.
 
 ```ring
 $bolt.rateLimit(100, 60)  # 100 requests per 60 seconds per IP
@@ -1803,11 +1850,12 @@ text = s.strict('<b>Bold</b> <script>evil()</script>')
 ```
 
 ### s.escapeHtml(cInput)
-Escape HTML special characters to entities.
+Escape HTML special characters to entities (`& < > " ' /`). Safe for both
+HTML body text and quoted attribute values.
 
 ```ring
 escaped = s.escapeHtml('<div class="test">Hello & goodbye</div>')
-# Returns: "&lt;div class=&quot;test&quot;&gt;Hello &amp; goodbye&lt;/div&gt;"
+# Returns: "&lt;div class=&quot;test&quot;&gt;Hello &amp; goodbye&lt;&#x2F;div&gt;"
 ```
 
 ### s.escapeAttr(cInput)
@@ -1820,6 +1868,8 @@ escaped = s.escapeAttr('x onerror=alert(1)')
 
 ### s.escapeJs(cInput)
 Escape string for safe use in single-quoted JavaScript string literals.
+Backslashes are doubled, quotes escaped, `</script`/`<!--` neutralized, and
+line terminators (LF, CR, U+2028, U+2029) emitted as escape sequences.
 
 ```ring
 escaped = s.escapeJs("hello 'world'" + nl + "newline")
@@ -1828,6 +1878,7 @@ escaped = s.escapeJs("hello 'world'" + nl + "newline")
 
 ### s.escapeJsDq(cInput)
 Escape string for safe use in double-quoted JavaScript string literals.
+Same guarantees as `escapeJs` (backslash doubling, line-terminator escaping).
 
 ```ring
 escaped = s.escapeJsDq('hello "world"')

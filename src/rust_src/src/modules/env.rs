@@ -4,11 +4,35 @@
 
 //! Environment variable management via dotenvy
 
+// `#[allow]` is required here: clippy::wildcard_imports is evaluated before
+// rustc checks lint expectations, so `#[expect]` is always reported unfulfilled.
+#![expect(
+    clippy::allow_attributes,
+    reason = "clippy evaluates wildcard_imports before lint-expectation checks"
+)]
+// ring_func! generates pub extern fn items whose doc comments are dropped by expansion.
+#![expect(
+    missing_docs,
+    reason = "ring_func! discards doc comments on its generated pub items"
+)]
+
+// ring_func! expands to code that calls the crate's free functions; glob keeps every helper in scope.
+#[allow(
+    clippy::wildcard_imports,
+    reason = "ring_func! expansions require all ring-lang-rs helpers in scope"
+)]
 use ring_lang_rs::*;
 
 /// bolt_env_load() → number (1 on success, 0 if .env not found) — load .env from current directory
 ring_func!(bolt_env_load, |p| {
     ring_check_paracount!(p, 0);
+
+    // Dotenvy mutates the process environment (set_var),
+    // which is unsound once other threads read it. Same gate as env_set.
+    if !ENV_SET_ALLOWED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(p, "env: cannot load .env after server has started");
+        return;
+    }
 
     match dotenvy::dotenv() {
         Ok(_) => ring_ret_number!(p, 1.0),
@@ -20,6 +44,12 @@ ring_func!(bolt_env_load, |p| {
 ring_func!(bolt_env_load_file, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
+
+    // Same pre-listen gate as bolt_env_load.
+    if !ENV_SET_ALLOWED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(p, "env: cannot load .env after server has started");
+        return;
+    }
 
     let path = ring_get_string!(p, 1);
 
@@ -74,6 +104,7 @@ ring_func!(bolt_env_set, |p| {
         return;
     }
 
+    // SAFETY: ENV_SET_ALLOWED is only true before bolt_listen spawns any threads, so no concurrent environment readers exist yet.
     unsafe {
         std::env::set_var(key, value);
     }

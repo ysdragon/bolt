@@ -7,12 +7,14 @@ load "bolt.ring"
 new Bolt() {
     port = 3000
 
-    # Load CSRF secret from environment variable
+    # Load CSRF secret from environment variable (fail-closed demo default)
     env = new Env()
-    enableCsrf(env.getOr("CSRF_SECRET", "change-me-csrf-secret-32chars!!"))
-    if env.getVar("CSRF_SECRET") = ""
-        ? "WARNING: CSRF_SECRET not set, using insecure default"
+    cCsrfSecret = env.getVar("CSRF_SECRET")
+    if cCsrfSecret = ""
+        cCsrfSecret = "demo-" + bolt_uuid() + "-" + bolt_uuid()
+        ? "WARNING: CSRF_SECRET not set; using a RANDOM per-process demo secret."
     ok
+    enableCsrf(cCsrfSecret)
     csrfAutoVerify()
 
     @get("/health", func {
@@ -20,7 +22,6 @@ new Bolt() {
     })
 
     @get("/", func {
-        cToken = $bolt.csrfToken()
         $bolt.renderFile("./templates/layout.html", [
             :title = "Bolt - Advanced CSRF",
             :subtitle = "Auto verification, token generation, manual verify",
@@ -48,12 +49,13 @@ curl -b cookies.txt -X POST http://localhost:3000/api/manual-verify \
                     "POST /api/manual-verify - Manual CSRF verification via verifyCsrf()",
                     "POST /api/no-csrf - Will be BLOCKED without CSRF token",
                     "GET /form - HTML form with hidden CSRF token"
-                ]],
-                [:title = "Current CSRF Token", :text = cToken]
+                ]]
             ]
         ])
     })
 
+    # Keep this endpoint SAME-ORIGIN (no wildcard CORS): anyone who can
+    # read it can forge state-changing requests for that session.
     @get("/api/csrf-token", func {
         cToken = $bolt.csrfToken()
         $bolt.json([:csrfToken = cToken, :note = "Include this in X-CSRF-Token header for POST/PUT/DELETE/PATCH"])

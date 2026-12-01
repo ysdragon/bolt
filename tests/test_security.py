@@ -97,3 +97,17 @@ def test_proxy_whitelist_without_header_uses_peer(bolt_server):
     assert r.status_code == 200
     data = unwrap(r.json())
     assert data["ip"] in ("127.0.0.1", "::1")
+
+
+def test_signed_cookie_rejects_short_secret(client):
+    # Cookie secrets must be >= 32 bytes (no SHA-256 stretching).
+    r = client.get("/sign-short-secret")
+    assert r.status_code == 200
+    assert unwrap(r.json())["ok"] == 0
+
+
+def test_bcrypt_long_password_consistency(client):
+    # 73-byte password must not verify against its 72-byte prefix hash.
+    r = client.get("/bcrypt-73")
+    assert r.status_code == 200
+    assert unwrap(r.json())["verified"] == 0
