@@ -44,8 +44,34 @@ use ring_lang_rs::{
     ring_check_string, ring_error, ring_func, ring_get_number, ring_get_string, ring_ret_number,
 };
 
-use super::{AppState, HttpServer, SseEvent, SseRouteDefinition, convert_path_params};
+use super::{AppState, HttpServer, convert_path_params};
 use crate::modules::json::ring_list_to_json;
+
+/// SSE route definition
+#[derive(Debug, Clone)]
+pub struct SseRouteDefinition {
+    /// Path.
+    pub path: String,
+    /// Handler name.
+    pub handler_name: String,
+    /// Filter params.
+    pub filter_params: bool,
+}
+
+#[derive(Clone, Debug)]
+/// Struct sseevent.
+pub struct SseEvent {
+    /// Event.
+    pub event: Option<String>,
+    /// Data.
+    pub data: String,
+    /// Params.
+    pub params: HashMap<String, String>,
+    /// Id.
+    pub id: Option<String>,
+    /// Retry.
+    pub retry: Option<u64>,
+}
 
 fn extract_sse_params(p: *mut c_void, param_index: i32) -> HashMap<String, String> {
     if ring_api_paracount(p) >= param_index && ring_api_islist(p, param_index) {
@@ -464,7 +490,8 @@ ring_func!(bolt_sse_max_subscribers, |p| {
 
 #[cfg(test)]
 mod tests {
-    use super::sse_data_lines;
+    use super::{SseEvent, SseRouteDefinition, sse_data_lines};
+    use std::collections::HashMap;
 
     #[test]
     fn test_sse_data_lines_bare_cr_split() {
@@ -503,5 +530,51 @@ mod tests {
         *counts.entry("/x".into()).or_insert(0) += 2;
         super::release_sse_slot(&counts, "/x");
         assert_eq!(counts.get("/x").map(|v| *v), Some(1));
+    }
+
+    #[test]
+    fn test_sse_event_creation() {
+        let event = SseEvent {
+            event: Some("update".into()),
+            data: r#"{"key":"value"}"#.into(),
+            params: HashMap::new(),
+            id: None,
+            retry: None,
+        };
+        assert_eq!(event.event, Some("update".into()));
+        assert_eq!(event.data, r#"{"key":"value"}"#);
+
+        let event = SseEvent {
+            event: None,
+            data: "data".into(),
+            params: HashMap::new(),
+            id: None,
+            retry: None,
+        };
+        assert!(event.event.is_none());
+    }
+
+    #[test]
+    fn test_sse_route_definition() {
+        let route = SseRouteDefinition {
+            path: "/events".into(),
+            handler_name: "sse_handler".into(),
+            filter_params: false,
+        };
+        assert_eq!(route.path, "/events");
+        assert_eq!(route.handler_name, "sse_handler");
+    }
+
+    #[test]
+    fn test_sse_event_no_event_name() {
+        let event = SseEvent {
+            event: None,
+            data: "plain data".into(),
+            params: HashMap::new(),
+            id: None,
+            retry: None,
+        };
+        assert!(event.event.is_none());
+        assert_eq!(event.data, "plain data");
     }
 }

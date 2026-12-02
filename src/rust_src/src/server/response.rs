@@ -16,7 +16,13 @@
 )]
 use base64::Engine;
 
-use super::{HttpServer, PendingResponse, ResponseBody};
+use cookie::{Cookie, CookieJar};
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::HttpServer;
 use crate::HTTP_SERVER_TYPE;
 use crate::ring_list_to_json;
 use ring_lang_rs::{
@@ -25,6 +31,72 @@ use ring_lang_rs::{
     ring_check_paracount_range, ring_check_string, ring_error, ring_func, ring_get_number,
     ring_get_string, ring_ret_number, ring_ret_string,
 };
+
+/// Enum responsebody.
+#[non_exhaustive]
+pub enum ResponseBody {
+    /// Bytes(vec<u8>),.
+    Bytes(Vec<u8>),
+    /// File(string),.
+    File(String),
+}
+
+/// Pending response (set by Ring handler)
+pub struct PendingResponse {
+    /// Status.
+    pub status: u16,
+    /// Headers.
+    pub headers: HashMap<String, String>,
+    /// Cookies.
+    pub cookies: Vec<String>,
+    /// Body.
+    pub body: ResponseBody,
+    /// Only headers.
+    pub only_headers: bool,
+}
+
+impl PendingResponse {
+    /// Take existing.
+    pub fn take_existing(
+        response: &Arc<Mutex<Option<PendingResponse>>>,
+    ) -> (HashMap<String, String>, Vec<String>) {
+        let guard = response.lock();
+        match guard.as_ref() {
+            Some(r) => (r.headers.clone(), r.cookies.clone()),
+            None => (HashMap::new(), Vec::new()),
+        }
+    }
+}
+
+// Hand-written Debug impls: derived Debug would print live
+// secrets (session/CSRF secrets, session ids, Authorization headers, cookie
+// values, request/response bodies) into any log line or panic message that
+// formats these types. Redact secret-bearing fields; print counts/lengths
+// for bulk data.
+
+impl std::fmt::Debug for ResponseBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bytes(bytes) => f
+                .debug_tuple("Bytes")
+                .field(&format_args!("<{} bytes>", bytes.len()))
+                .finish(),
+            Self::File(path) => f.debug_tuple("File").field(path).finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for PendingResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("cookies", &format_args!("<{} cookies>", self.cookies.len()))
+            .field("body", &self.body)
+            .field("only_headers", &self.only_headers)
+            .finish()
+    }
+}
 
 /// Integral, in-range HTTP status check (no silent u16 wrap).
 ///
@@ -465,6 +537,235 @@ ring_func!(bolt_urldecode, |p| {
     }
 });
 
+/// bolt_set_cookie(server, name, value, options) → set response cookie
+ring_func!(bolt_set_cookie, |p| {
+    ring_check_paracount_range!(p, 3, 4);
+    ring_check_cpointer!(p, 1);
+    ring_check_string!(p, 2);
+    ring_check_string!(p, 3);
+
+    let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
+        return;
+    }
+
+    let name = ring_get_string!(p, 2);
+    let value = ring_get_string!(p, 3);
+
+    let options = if ring_api_paracount(p) >= 4 && ring_api_isstring(p, 4) {
+        ring_get_string!(p, 4).to_string()
+    } else {
+        "Path=/".to_string()
+    };
+
+    // Reject cookie names/values containing control chars or newlines
+    if name
+        .chars()
+        .any(|c| c.is_control() || c == ';' || c == '=' || c == ' ' || c == ',' || c == '"')
+        || value
+            .chars()
+            .any(|c| c.is_control() || c == ';' || c == ',' || c == '\\' || c == '"')
+    {
+        ring_error!(
+            p,
+            "Invalid cookie name or value: contains control characters"
+        );
+        return;
+    }
+
+    // TLS (or forceSecureCookies) implies the Secure flag
+    // unless the caller explicitly set it; setCookieEx is the opt-out path.
+    // SAFETY: ptr is a live HttpServer cpointer (null-checked above); this
+    // read runs on the Ring VM thread like every ring_func body.
+    let force_secure = unsafe {
+        let server = &*(ptr.cast::<HttpServer>());
+        server.tls.enabled || server.config.force_secure_cookies
+    };
+    let mut options = options;
+    // Parse `;` attribute tokens instead of a
+    // substring search, which matched unrelated values like
+    // "Path=/secure-zone" or a custom attribute containing "secure".
+    let has_secure_attr = options
+        .split(';')
+        .any(|attr| attr.trim().eq_ignore_ascii_case("secure"));
+    if force_secure && !has_secure_attr {
+        options.push_str("; Secure");
+    }
+
+    let cookie_str = format!("{name}={value}; {options}");
+    let cookie = cookie::Cookie::parse(cookie_str)
+        .map_or_else(|_| format!("{name}={value}; {options}"), |c| c.to_string());
+
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
+    unsafe {
+        let server = &*(ptr.cast::<HttpServer>());
+        let mut guard = server.current_response.lock();
+        if let Some(ref mut res) = *guard {
+            res.cookies.push(cookie);
+        } else {
+            *guard = Some(PendingResponse {
+                status: 200,
+                headers: HashMap::new(),
+                cookies: vec![cookie],
+                body: ResponseBody::Bytes(Vec::new()),
+                only_headers: true,
+            });
+        }
+    }
+
+    ring_ret_number!(p, 1.0);
+});
+
+/// bolt_sign_cookie(value, secret) → signed value using cookie crate
+/// Requires a secret of at least 32 bytes.
+ring_func!(bolt_sign_cookie, |p| {
+    ring_check_paracount!(p, 2);
+    ring_check_string!(p, 1);
+    ring_check_string!(p, 2);
+
+    let value = ring_get_string!(p, 1);
+    let secret = ring_get_string!(p, 2);
+
+    // Short secrets are brute-forceable; mirror the JWT minimum.
+    if secret.len() < 32 {
+        ring_error!(p, "cookie secret must be at least 32 bytes");
+        return;
+    }
+
+    let key = derive_cookie_key(secret);
+
+    let mut jar = CookieJar::new();
+    jar.signed_mut(&key).add(Cookie::new("bolt", value));
+    let signed = if let Some(c) = jar.get("bolt") {
+        c.value().to_string()
+    } else {
+        ring_ret_string!(p, "");
+        return;
+    };
+    ring_ret_string!(p, &signed);
+});
+
+/// Derives a cookie signing key. Callers must enforce `secret.len()` >= 32.
+/// The old SHA-256 stretch of short secrets hid weak secrets.
+fn derive_cookie_key(secret: &str) -> cookie::Key {
+    cookie::Key::derive_from(secret.as_bytes())
+}
+
+/// bolt_verify_cookie(signed_value, secret) → original value or ""
+/// Requires a secret of at least 32 bytes.
+ring_func!(bolt_verify_cookie, |p| {
+    ring_check_paracount!(p, 2);
+    ring_check_string!(p, 1);
+    ring_check_string!(p, 2);
+
+    let signed_value = ring_get_string!(p, 1);
+    let secret = ring_get_string!(p, 2);
+
+    if secret.len() < 32 {
+        ring_error!(p, "cookie secret must be at least 32 bytes");
+        return;
+    }
+
+    let key = derive_cookie_key(secret);
+
+    let mut jar = CookieJar::new();
+    jar.add_original(Cookie::new("bolt", signed_value));
+    if let Some(c) = jar.signed(&key).get("bolt") {
+        ring_ret_string!(p, c.value());
+    } else {
+        ring_ret_string!(p, "");
+    }
+});
+
+/// bolt_set_header(server, name, value) → set response header
+ring_func!(bolt_set_header, |p| {
+    ring_check_paracount!(p, 3);
+    ring_check_cpointer!(p, 1);
+    ring_check_string!(p, 2);
+    ring_check_string!(p, 3);
+
+    let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
+        return;
+    }
+
+    let name = ring_get_string!(p, 2);
+    let value = ring_get_string!(p, 3);
+
+    // Reject invalid header names and
+    // values at the boundary so they can never be injected into the
+    // response (actix would otherwise 500 at send time). Names must be
+    // RFC 9110 tchar (the old ASCII-graphic check accepted separators
+    // like ':' and '('); values use the shared header-value check.
+    // Answers 400 directly and returns 0 so callers can branch on the
+    // result. Headers/cookies set earlier survive.
+    if !valid_header_name(name) || !valid_header_value(value) {
+        // SAFETY: ptr is a live HttpServer cpointer (checked above); no lock
+        // guards or &mut aliases are live across this block.
+        unsafe {
+            let server = &*(ptr.cast::<HttpServer>());
+            let (mut headers, cookies) = PendingResponse::take_existing(&server.current_response);
+            headers.insert(
+                "content-type".to_string(),
+                "text/plain; charset=utf-8".to_string(),
+            );
+            *server.current_response.lock() = Some(PendingResponse {
+                status: 400,
+                headers,
+                cookies,
+                body: ResponseBody::Bytes(
+                    b"header: invalid name or value (control characters rejected)".to_vec(),
+                ),
+                only_headers: false,
+            });
+        }
+        ring_ret_number!(p, 0.0);
+        return;
+    }
+
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
+    unsafe {
+        let server = &*(ptr.cast::<HttpServer>());
+        let mut guard = server.current_response.lock();
+        if let Some(ref mut res) = *guard {
+            res.headers.insert(name.to_string(), value.to_string());
+        } else {
+            let mut headers = HashMap::new();
+            headers.insert(name.to_string(), value.to_string());
+            *guard = Some(PendingResponse {
+                status: 200,
+                headers,
+                cookies: Vec::new(),
+                body: ResponseBody::Bytes(Vec::new()),
+                only_headers: true,
+            });
+        }
+    }
+
+    ring_ret_number!(p, 1.0);
+});
+
+// ========================================
+// ETag
+// ========================================
+
+/// bolt_etag(content) → generate ETag hash
+ring_func!(bolt_etag, |p| {
+    ring_check_paracount!(p, 1);
+    ring_check_string!(p, 1);
+
+    let content = ring_get_string!(p, 1);
+
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    let hash = hasher.finalize();
+    let etag = format!("\"{}\"", hex::encode(hash));
+
+    ring_ret_string!(p, &etag);
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,5 +809,137 @@ mod tests {
         assert!(!valid_header_name("Bad:Name"));
         assert!(!valid_header_name("Bad(Name)"));
         assert!(!valid_header_name("Bad Name"));
+    }
+
+    #[test]
+    fn test_pending_response_take_existing_none() {
+        let response = Arc::new(Mutex::new(None));
+        let (headers, cookies) = PendingResponse::take_existing(&response);
+        assert!(headers.is_empty());
+        assert_eq!(cookies, [] as [std::string::String; 0]);
+    }
+
+    #[test]
+    fn test_pending_response_take_existing_some() {
+        let mut headers = HashMap::new();
+        headers.insert("X-Custom".into(), "value".into());
+        let cookies = vec!["session=abc".into(), "token=xyz".into()];
+
+        let pending = PendingResponse {
+            status: 200,
+            headers: headers.clone(),
+            cookies: cookies.clone(),
+            body: ResponseBody::Bytes(b"hello".to_vec()),
+            only_headers: false,
+        };
+
+        let response = Arc::new(Mutex::new(Some(pending)));
+        let (returned_headers, returned_cookies) = PendingResponse::take_existing(&response);
+        assert_eq!(returned_headers, headers);
+        assert_eq!(returned_cookies, cookies);
+    }
+
+    #[test]
+    fn test_pending_response_only_headers_flag() {
+        let pending = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: vec![],
+            body: ResponseBody::Bytes(vec![]),
+            only_headers: true,
+        };
+        assert!(pending.only_headers);
+
+        let pending = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: vec![],
+            body: ResponseBody::Bytes(vec![]),
+            only_headers: false,
+        };
+        assert!(!pending.only_headers);
+    }
+
+    #[test]
+    fn test_response_body_bytes() {
+        let body = ResponseBody::Bytes(b"hello".to_vec());
+        match body {
+            ResponseBody::Bytes(data) => assert_eq!(data, b"hello".to_vec()),
+            ResponseBody::File(_) => panic!("Expected Bytes variant"),
+        }
+    }
+
+    #[test]
+    fn test_response_body_file() {
+        let body = ResponseBody::File("/tmp/test.txt".into());
+        match body {
+            ResponseBody::File(path) => assert_eq!(path, "/tmp/test.txt"),
+            ResponseBody::Bytes(_) => panic!("Expected File variant"),
+        }
+    }
+
+    #[test]
+    fn test_pending_response_take_existing_concurrent() {
+        let response = Arc::new(Mutex::new(Some(PendingResponse {
+            status: 200,
+            headers: {
+                let mut h = HashMap::new();
+                h.insert("X-Test".into(), "value".into());
+                h
+            },
+            cookies: vec!["session=abc".into()],
+            body: ResponseBody::Bytes(b"body".to_vec()),
+            only_headers: false,
+        })));
+
+        let handles: Vec<_> = (0..20)
+            .map(|_| {
+                let response = Arc::clone(&response);
+                std::thread::spawn(move || {
+                    let (headers, cookies) = PendingResponse::take_existing(&response);
+                    assert!(headers.contains_key("X-Test"));
+                    assert_eq!(cookies, vec!["session=abc"]);
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_pending_response_empty() {
+        let pending = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: vec![],
+            body: ResponseBody::Bytes(vec![]),
+            only_headers: false,
+        };
+        assert_eq!(pending.status, 200);
+        assert!(pending.headers.is_empty());
+        assert_eq!(pending.cookies, [] as [std::string::String; 0]);
+        match pending.body {
+            ResponseBody::Bytes(b) => assert_eq!(b, [] as [u8; 0]),
+            ResponseBody::File(_) => panic!("Expected Bytes variant"),
+        }
+    }
+
+    #[test]
+    fn test_pending_response_file_not_found_path() {
+        let pending = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: vec![],
+            body: ResponseBody::File("/tmp/this_file_does_not_exist_99999.txt".into()),
+            only_headers: false,
+        };
+        match pending.body {
+            ResponseBody::File(path) => {
+                assert_eq!(path, "/tmp/this_file_does_not_exist_99999.txt");
+            }
+            ResponseBody::Bytes(_) => panic!("Expected File variant"),
+        }
     }
 }

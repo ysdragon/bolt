@@ -23,6 +23,7 @@ use ring_lang_rs::{
     ring_check_paracount, ring_check_string, ring_error, ring_func, ring_get_number,
     ring_get_string, ring_ret_number,
 };
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -142,6 +143,31 @@ pub(crate) fn check_rate_limit_core(ip_key: &str, now: u64, window: u64, max: u6
     )
 }
 
+/// Normalize a client IP into a rate-limit key.
+///
+/// IPv6 clients are aggregated to their /64: one subscriber allocation can
+/// rotate through 2^64 source addresses, which would make per-address keys
+/// both useless for limiting and unbounded in memory.
+pub(crate) fn rate_limit_key(client_ip: &str) -> Cow<'_, str> {
+    match client_ip.parse::<std::net::IpAddr>() {
+        // IPv4-mapped IPv6 (dual-stack listeners) must keep the IPv4 address,
+        // otherwise ::ffff:1.2.3.4 masks to ::/64 and every IPv4 client
+        // shares one key.
+        Ok(std::net::IpAddr::V6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                Cow::Owned(v4.to_string())
+            } else {
+                let s = ip.segments();
+                Cow::Owned(format!(
+                    "{}/64",
+                    std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0)
+                ))
+            }
+        }
+        _ => Cow::Borrowed(client_ip),
+    }
+}
+
 /// bolt_rate_limit(max_requests, window_seconds) → configure rate limiting
 ring_func!(bolt_rate_limit, |p| {
     ring_check_paracount!(p, 2);
@@ -217,7 +243,7 @@ ring_func!(bolt_check_rate_limit, |p| {
     let ip_key = if client_ip.is_empty() {
         "unknown".to_string()
     } else {
-        super::rate_limit_key(&client_ip).into_owned()
+        rate_limit_key(&client_ip).into_owned()
     };
 
     // Hard cap on map growth: past the cap, requests are DENIED
@@ -426,6 +452,16 @@ mod tests {
         assert!(map_over_cap(200_000));
         assert!(map_over_cap(1_000_000));
         RATE_LIMIT_IP_MAP_CAP.store(saved, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn test_rate_limit_key_keeps_ipv4_and_mapped_addresses() {
+        assert_eq!(rate_limit_key("1.2.3.4"), "1.2.3.4");
+        assert_eq!(rate_limit_key("::ffff:1.2.3.4"), "1.2.3.4");
+        // Real IPv6 is aggregated to its /64.
+        assert_eq!(rate_limit_key("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::/64");
+        assert_eq!(rate_limit_key("2001:db8:1:2:ffff::1"), "2001:db8:1:2::/64");
+        assert_eq!(rate_limit_key("not-an-ip"), "not-an-ip");
     }
 
     #[test]

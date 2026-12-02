@@ -24,6 +24,37 @@ use crate::HTTP_SERVER_TYPE;
 
 use super::HttpServer;
 
+use moka::policy::Expiry;
+use std::time::Duration;
+
+pub(crate) struct BoltCacheExpiry(pub(crate) u64);
+
+impl Expiry<String, (String, u64)> for BoltCacheExpiry {
+    fn expire_after_create(
+        &self,
+        _key: &String,
+        value: &(String, u64),
+        _created_at: std::time::Instant,
+    ) -> Option<Duration> {
+        let ttl = if value.1 > 0 { value.1 } else { self.0 };
+        if ttl > 0 {
+            Some(Duration::from_secs(ttl))
+        } else {
+            None
+        }
+    }
+
+    fn expire_after_update(
+        &self,
+        key: &String,
+        value: &(String, u64),
+        updated_at: std::time::Instant,
+        _duration_until_expiry: Option<Duration>,
+    ) -> Option<Duration> {
+        self.expire_after_create(key, value, updated_at)
+    }
+}
+
 /// bolt_cache_set(server, key, value, ttl_seconds) → cache a value
 ring_func!(bolt_cache_set, |p| {
     ring_check_paracount_range!(p, 3, 4);

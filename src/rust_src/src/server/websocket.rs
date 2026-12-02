@@ -31,7 +31,62 @@ use ring_lang_rs::{
 
 use base64::Engine;
 
-use super::{AppState, HttpServer, VmWork, WsEventContext, WsOutMessage, convert_path_params};
+use super::{AppState, HttpServer, VmWork, convert_path_params};
+
+/// WebSocket route definition
+#[derive(Debug, Clone)]
+pub struct WsRouteDefinition {
+    /// Path.
+    pub path: String,
+    /// On connect.
+    pub on_connect: Option<String>,
+    /// On message.
+    pub on_message: Option<String>,
+    /// On disconnect.
+    pub on_disconnect: Option<String>,
+    /// Before middleware.
+    pub before_middleware: Vec<(String, String)>,
+    /// After middleware.
+    pub after_middleware: Vec<(String, String)>,
+}
+
+/// Outgoing WebSocket message (per-client channel)
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub enum WsOutMessage {
+    /// Text(string),.
+    Text(String),
+    /// Binary(vec<u8>),.
+    Binary(Vec<u8>),
+    /// Pong(bytes.
+    Pong(bytes::Bytes),
+    /// Close.
+    Close {
+        /// Code.
+        code: Option<u16>,
+        /// Reason.
+        reason: Option<String>,
+    },
+}
+
+/// WebSocket event context (accessible from Ring during WS callbacks)
+#[derive(Debug)]
+pub struct WsEventContext {
+    /// Client id.
+    pub client_id: String,
+    /// Event type.
+    pub event_type: String,
+    /// Message.
+    pub message: String,
+    /// Is binary.
+    pub is_binary: bool,
+    /// Binary data.
+    pub binary_data: Vec<u8>,
+    /// Path.
+    pub path: String,
+    /// Params.
+    pub params: HashMap<String, String>,
+}
 
 /// True when the Origin header is allowed for the given Host.
 ///
@@ -1250,7 +1305,7 @@ ring_func!(bolt_ws_dropped_count, |p| {
 
 #[cfg(test)]
 mod tests {
-    use super::origin_allowed;
+    use super::{HashMap, WsEventContext, WsOutMessage, origin_allowed};
 
     #[test]
     fn test_origin_exact_host_allowed() {
@@ -1355,5 +1410,44 @@ mod tests {
         m.entry("room".into()).or_default().insert("c2".into());
         m.remove_if("room", |_, v| v.is_empty());
         assert!(m.get("room").unwrap().contains("c2"));
+    }
+
+    #[test]
+    fn test_ws_out_message_clone() {
+        let msg = WsOutMessage::Text("hello".into());
+        let cloned = msg.clone();
+        // The original must survive the clone (that is what Clone means).
+        assert!(matches!(msg, WsOutMessage::Text(_)));
+        match cloned {
+            WsOutMessage::Text(s) => assert_eq!(s, "hello"),
+            _ => panic!("Expected Text variant"),
+        }
+    }
+
+    #[test]
+    fn test_ws_out_message_binary() {
+        let msg = WsOutMessage::Binary(vec![1, 2, 3]);
+        match msg {
+            WsOutMessage::Binary(data) => assert_eq!(data, vec![1, 2, 3]),
+            _ => panic!("Expected Binary variant"),
+        }
+    }
+
+    #[test]
+    fn test_ws_event_context_empty() {
+        let ctx = WsEventContext {
+            client_id: String::new(),
+            event_type: String::new(),
+            message: String::new(),
+            is_binary: false,
+            binary_data: vec![],
+            path: String::new(),
+            params: HashMap::new(),
+        };
+        assert_eq!(ctx.client_id, "");
+        assert_eq!(ctx.message, "");
+        assert!(!ctx.is_binary);
+        assert_eq!(ctx.binary_data, [] as [u8; 0]);
+        assert!(ctx.params.is_empty());
     }
 }

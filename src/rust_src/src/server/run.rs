@@ -1,0 +1,1438 @@
+// Bolt Framework
+// A blazing-fast HTTP framework for Ring
+// Copyright (c) 2026, Youssef Saeed
+
+//! Server lifecycle, VM thread, and actix wiring
+
+// ring_func! expands to public extern "C" items whose generated span cannot carry
+// per-invocation attributes; the source-side `///` comments above each invocation
+// document the same FFI entry points for readers.
+#![expect(
+    missing_docs,
+    reason = "ring_func! generated FFI wrappers are documented at the macro call site"
+)]
+// The crate has no log/tracing dependency; startup diagnostics and Ring-facing
+// errors go to stderr/stdout from the C ABI boundary.
+#![expect(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "Ring C ABI entry points emit diagnostics directly; no logging facade is a dependency"
+)]
+// Ring's C ABI delivers all numbers as f64. Setters range-validate where the
+// domain requires it (rate limits, JWT TTL, SSE cap, timeouts); the remaining
+// casts are lossless widening or saturating f64→int conversions whose
+// semantics are part of the established C ABI contract.
+#![expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Ring f64 ABI boundary: domain values are range-checked at setters; other casts are widening or documented saturating conversions"
+)]
+
+use actix_cors::Cors;
+use actix_web::{
+    App, HttpServer as ActixHttpServer,
+    http::header,
+    middleware::{Compress, Condition},
+    web,
+};
+use dashmap::DashMap;
+use moka::sync::Cache;
+use parking_lot::Mutex;
+use ring_lang_rs::{
+    ring_api_getcpointer, ring_check_cpointer, ring_check_number, ring_check_paracount, ring_error,
+    ring_func, ring_get_number, ring_ret_cpointer, ring_ret_number, ring_ret_string,
+    ring_vm_runcode_str,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::{
+    AppState, BoltCacheExpiry, CorsConfig, HttpServer, MAX_LIMITER_KEYS, PendingResponse,
+    RequestContext, ResponseBody, RouteDefinition, RouteMeta, SseEvent, SseRouteDefinition,
+    StaticRoute, TlsConfig, VmPtr, WsEventContext, WsOutMessage, WsRouteDefinition,
+    build_route_app, build_route_metas, docs_ip_guard, parse_proxy_networks, valid_port,
+};
+use crate::HTTP_SERVER_TYPE;
+use ipnetwork::IpNetwork;
+
+/// VM thread work item: either an HTTP request or a WebSocket event
+#[expect(
+    clippy::large_enum_variant,
+    reason = "both variants are sent through the same channel; boxing would add an allocation per request"
+)]
+pub(crate) enum VmWork {
+    Http {
+        ctx: RequestContext,
+        /// Precomputed route metadata (middleware names, handler name, …).
+        meta: Arc<RouteMeta>,
+        response_tx: tokio::sync::oneshot::Sender<Option<PendingResponse>>,
+    },
+    WsEvent {
+        handler_name: String,
+        ctx: WsEventContext,
+        done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+    /// Deterministic teardown signal: the VM thread exits its
+    /// loop so `run_server` can join it before returning to the Ring main thread.
+    Shutdown,
+}
+
+// SAFETY: All fields in VmWork (RequestContext, String, oneshot::Sender) are already Send.
+// This impl is technically redundant but ensures the compiler accepts cross-thread dispatch.
+unsafe impl Send for VmWork {}
+
+/// Upper bound for Actix's request-read timeout. The handler timeout is
+/// separately configurable, but letting the read timeout grow to a year
+/// allows slowloris connections to pin workers indefinitely.
+const MAX_CLIENT_REQUEST_TIMEOUT_MS: u64 = 60_000;
+
+fn client_request_timeout_ms(request_timeout_ms: u64) -> u64 {
+    request_timeout_ms.min(MAX_CLIENT_REQUEST_TIMEOUT_MS)
+}
+
+// ========================================
+// Core Server Ring Functions
+// ========================================
+
+/// bolt_new() → HttpServer
+ring_func!(bolt_new, |p| {
+    ring_check_paracount!(p, 0);
+
+    let server = Box::new(HttpServer::new(p));
+    let ptr = Box::into_raw(server);
+
+    ring_ret_cpointer!(p, ptr, HTTP_SERVER_TYPE);
+});
+
+/// Releases the boxed `HttpServer`. Only valid after `bolt_listen`
+/// has returned; the handle is unusable afterwards. Call exactly once.
+fn bolt_free_impl(ptr: *mut HttpServer) {
+    if !ptr.is_null() {
+        // SAFETY: ptr came from Box::into_raw in bolt_new; this is the single
+        // matching reclamation (documented call-once contract).
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
+
+/// bolt_free(server) → number (1) — release the server object after stop.
+ring_func!(bolt_free, |p| {
+    ring_check_paracount!(p, 1);
+    ring_check_cpointer!(p, 1);
+
+    let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    if ptr.is_null() {
+        ring_ret_number!(p, 1.0);
+        return;
+    }
+
+    // Refuse to free a running server: that would be use-after-free.
+    // SAFETY: ptr is a live HttpServer cpointer (null-checked above); this
+    // read runs on the Ring VM thread like every ring_func body.
+    let running = unsafe {
+        let server = &*(ptr.cast::<HttpServer>());
+        *server.running.lock()
+    };
+    if running {
+        ring_error!(p, "bolt_free: server is still running; stop it first");
+        return;
+    }
+
+    bolt_free_impl(ptr.cast::<HttpServer>());
+    ring_ret_number!(p, 1.0);
+});
+
+/// bolt_listen(server, port) → starts server (blocks!)
+ring_func!(bolt_listen, |p| {
+    ring_check_paracount!(p, 2);
+    ring_check_cpointer!(p, 1);
+    ring_check_number!(p, 2);
+
+    let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
+        return;
+    }
+
+    let port_f = ring_get_number!(p, 2);
+    // Reject out-of-range/non-integral ports instead of wrapping
+    // (70000 used to wrap to 4464).
+    if !valid_port(port_f) {
+        ring_error!(p, "port must be an integer between 1 and 65535");
+        return;
+    }
+    let port = port_f as u16;
+
+    // A second bolt_listen while one is active would spawn another VM
+    // thread sharing the same VM. Reject it explicitly.
+    // Read through a shared ref so no &mut alias is live across ring_error!
+    // (Ring may re-enter user bytecode synchronously).
+    // SAFETY: `ptr` is a validated, non-null HttpServer cpointer and the read
+    // happens on the single Ring VM thread with no live mutable alias.
+    let already_running = unsafe { *(*ptr.cast::<HttpServer>()).running.lock() };
+    if already_running {
+        ring_error!(p, "bolt_listen: server is already running");
+        return;
+    }
+
+    // Define the default ringvm_errorhandler BEFORE
+    // taking the &mut alias below. ring_vm_runcode_str executes Ring
+    // code, which must never run while a mutable alias to the server is
+    // live (it could re-enter Bolt with the same pointer).
+    // SAFETY: shared read on the VM thread with no live &mut alias.
+    let has_error_handler = unsafe { (*ptr.cast::<HttpServer>()).error_handler.is_some() };
+    if !has_error_handler {
+        ring_vm_runcode_str(
+            p.cast::<ring_lang_rs::ffi::VM>(),
+            "func ringvm_errorhandler\nringvm_passerror()\n",
+        );
+    }
+
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
+    let start_failed = unsafe {
+        let server = &mut *ptr.cast::<HttpServer>();
+        server.port = port;
+        *server.running.lock() = true;
+
+        let host = server.host.clone();
+        let routes = server.routes.clone();
+        let ws_routes = server.ws_routes.clone();
+        let sse_routes = server.sse_routes.clone();
+        let static_routes = server.static_routes.clone();
+        let mut before_handlers = server.before_handlers.clone();
+        // `@use("name")` registers global middleware; run it after the
+        // anonymous @before handlers, before route-specific middleware.
+        before_handlers.extend(server.middlewares.iter().cloned());
+        let after_handlers = server.after_handlers.clone();
+        let cors = server.cors.clone();
+        let compression = server.compression;
+        let tls = server.tls.clone();
+        let ws_broadcast_tx = server.ws_broadcast_tx.clone();
+        let ws_clients = Arc::clone(&server.ws_clients);
+        let ws_rooms = Arc::clone(&server.ws_rooms);
+        let ws_client_rooms = Arc::clone(&server.ws_client_rooms);
+        let ws_event = Arc::clone(&server.ws_event);
+        let error_handler = server.error_handler.clone();
+        // (The default ringvm_errorhandler is defined before this &mut
+        // scope, see above.)
+        let sse_broadcast_channels = Arc::clone(&server.sse_broadcast_channels);
+        let server_shutdown_rx = server.server_shutdown_tx.subscribe();
+        let vm = Arc::clone(&server.vm);
+        let current_request = Arc::clone(&server.current_request);
+        let current_response = Arc::clone(&server.current_response);
+        let running = Arc::clone(&server.running);
+        let openapi_spec = if server.openapi_enabled {
+            Some(super::openapi::generate_openapi_spec(
+                &routes,
+                &server.openapi_title,
+                &server.openapi_version,
+                &server.openapi_description,
+            ))
+        } else {
+            server.openapi_spec.clone()
+        };
+        let body_size_limit = Arc::clone(&server.body_size_limit);
+
+        let ws_connection_count = Arc::clone(&server.ws_connection_count);
+        let ws_per_ip_count = Arc::clone(&server.ws_per_ip_count);
+        let ws_client_ips = Arc::clone(&server.ws_client_ips);
+        let ws_max_connections = server.ws_max_connections;
+        let ws_max_per_ip = server.ws_max_per_ip;
+        let ws_message_rate_limit = server.ws_message_rate_limit;
+        let ws_event_aborted = Arc::clone(&server.ws_event_aborted);
+        let ws_dropped_count = Arc::clone(&server.ws_dropped_count);
+        let sse_subscriber_counts = Arc::new(DashMap::<String, usize>::new());
+        let sse_max_subscribers = server.sse_max_subscribers;
+
+        let ip_whitelist = server.config.ip_whitelist.clone();
+        let ip_blacklist = server.config.ip_blacklist.clone();
+        let request_timeout_ms = server.config.request_timeout_ms;
+
+        let old_cache = Arc::clone(&server.cache);
+        server.cache = Arc::new(
+            Cache::builder()
+                .max_capacity(server.config.cache_max_capacity)
+                .expire_after(BoltCacheExpiry(server.config.cache_ttl_secs))
+                .build(),
+        );
+        for (k, v) in old_cache.iter() {
+            // moka iter() yields owned values; no clone needed.
+            server.cache.insert((*k).clone(), v);
+        }
+
+        let old_sessions = Arc::clone(&server.sessions);
+        server.sessions = Arc::new(
+            Cache::builder()
+                .max_capacity(server.config.session_max_capacity)
+                .time_to_live(Duration::from_secs(server.config.session_ttl_secs))
+                .build(),
+        );
+        for (k, v) in old_sessions.iter() {
+            server.sessions.insert((*k).clone(), Arc::clone(&v));
+        }
+
+        // Close the env gate BEFORE System::new() spawns
+        // threads (the old store(false) ran after, leaving a window
+        // where set_var could race worker-thread env reads).
+        crate::modules::env::close_env_gate();
+        let system = actix_web::rt::System::new();
+        super::SERVER_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = system.block_on(async {
+            run_server(
+                host,
+                port,
+                routes,
+                ws_routes,
+                sse_routes,
+                static_routes,
+                before_handlers,
+                after_handlers,
+                cors,
+                compression,
+                tls,
+                ws_broadcast_tx,
+                ws_clients,
+                ws_rooms,
+                ws_client_rooms,
+                ws_event,
+                error_handler,
+                sse_broadcast_channels,
+                server_shutdown_rx,
+                vm,
+                current_request,
+                current_response,
+                running,
+                openapi_spec,
+                body_size_limit,
+                ip_whitelist,
+                ip_blacklist,
+                server.config.proxy_whitelist.clone(),
+                request_timeout_ms,
+                server.session_secret.clone(),
+                server.csrf_secret.clone(),
+                server.config.csrf_auto_verify,
+                server.max_multipart_fields,
+                server.max_multipart_field_size,
+                ws_connection_count,
+                ws_per_ip_count,
+                ws_client_ips,
+                ws_max_connections,
+                ws_max_per_ip,
+                ws_message_rate_limit,
+                ws_event_aborted,
+                ws_dropped_count,
+                sse_subscriber_counts,
+                sse_max_subscribers,
+                server.config.request_id_uuid,
+            )
+            .await
+        });
+        // Stopped (or failed to start): allow reconfiguration before the
+        // next listen.
+        super::SERVER_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        result.is_err()
+    };
+
+    if start_failed {
+        // SAFETY: the &mut server alias is dropped before
+        // ring_error! — Ring may re-enter user bytecode synchronously.
+        ring_error!(p, "Failed to start server");
+        return;
+    }
+
+    ring_ret_number!(p, 1.0);
+});
+
+// ========================================
+// Core Server (async)
+// ========================================
+
+/// Handle of the currently running VM thread, if any.
+static VM_THREAD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Take the previous VM thread handle out of `slot` (returns `Some` once, then `None`).
+fn take_previous_vm_thread(
+    slot: &mut Option<std::thread::JoinHandle<()>>,
+) -> Option<std::thread::JoinHandle<()>> {
+    slot.take()
+}
+
+/// Call a Ring function by name without allocating a `CString` per call.
+///
+/// `ring_vm_callfunction` lowercases the name in place, so it needs a mutable,
+/// NUL-terminated buffer. Handler and middleware names are short, so a stack
+/// buffer avoids the heap allocation (plus the `CString` round-trip) that the
+/// `ring_vm_callfunction_str` wrapper performs on every request (once per
+/// middleware plus the handler itself).
+fn call_vm_function(vm_ptr: *mut c_void, name: &str) {
+    const STACK_NAME_MAX: usize = 128;
+
+    let bytes = name.as_bytes();
+    if bytes.contains(&0) {
+        return;
+    }
+    if bytes.len() < STACK_NAME_MAX {
+        let mut buffer = [0u8; STACK_NAME_MAX];
+        buffer[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: `buffer` is NUL-terminated (the rest is zero-initialized),
+        // mutable, and outlives the call. Ring only reads/lowercases it.
+        unsafe {
+            ring_lang_rs::ffi::ring_vm_callfunction(
+                vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                buffer.as_mut_ptr().cast(),
+            );
+        }
+    } else {
+        let mut buffer = Vec::with_capacity(bytes.len() + 1);
+        buffer.extend_from_slice(bytes);
+        buffer.push(0);
+        // SAFETY: as above; `buffer` is NUL-terminated and outlives the call.
+        unsafe {
+            ring_lang_rs::ffi::ring_vm_callfunction(
+                vm_ptr.cast::<ring_lang_rs::ffi::VM>(),
+                buffer.as_mut_ptr().cast(),
+            );
+        }
+    }
+}
+
+/// Only invoke the error handler when the handler produced no response at
+/// all — headers-only responses are legitimate and must not be replaced.
+#[expect(
+    clippy::ref_option,
+    reason = "the response is borrowed to avoid cloning the pending body"
+)]
+fn should_run_error_handler(resp: &Option<PendingResponse>) -> bool {
+    resp.is_none()
+}
+
+/// Lock `VM_THREAD` without failing on poison: the guarded data
+/// (`Option<JoinHandle>`) is always valid, so a poisoned lock is safe to
+/// recover from instead of panicking every future `bolt_listen`.
+fn vm_thread_lock() -> std::sync::MutexGuard<'static, Option<std::thread::JoinHandle<()>>> {
+    VM_THREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
+    reason = "run_server is the single Ring entry point that owns the server lifecycle"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "all state is passed explicitly to the long-lived server task"
+)]
+async fn run_server(
+    host: String,
+    port: u16,
+    routes: Vec<RouteDefinition>,
+    ws_routes: Vec<WsRouteDefinition>,
+    sse_routes: Vec<SseRouteDefinition>,
+    static_routes: Vec<StaticRoute>,
+    before_handlers: Vec<String>,
+    after_handlers: Vec<String>,
+    cors_config: CorsConfig,
+    compression: bool,
+    tls_config: TlsConfig,
+    ws_broadcast_tx: tokio::sync::broadcast::Sender<String>,
+    ws_clients: Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>>,
+    ws_rooms: Arc<DashMap<String, HashSet<String>>>,
+    ws_client_rooms: Arc<DashMap<String, HashSet<String>>>,
+    ws_event: Arc<Mutex<Option<WsEventContext>>>,
+    error_handler: Option<String>,
+    sse_broadcast_channels: Arc<Mutex<HashMap<String, tokio::sync::broadcast::Sender<SseEvent>>>>,
+    mut server_shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+    vm: Arc<Mutex<VmPtr>>,
+    current_request: Arc<Mutex<Option<RequestContext>>>,
+    current_response: Arc<Mutex<Option<PendingResponse>>>,
+    running: Arc<Mutex<bool>>,
+    openapi_spec: Option<String>,
+    body_size_limit: Arc<std::sync::atomic::AtomicUsize>,
+    ip_whitelist: Vec<IpNetwork>,
+    ip_blacklist: Vec<IpNetwork>,
+    proxy_whitelist: Vec<String>,
+    request_timeout_ms: u64,
+    session_secret: String,
+    csrf_secret: Option<String>,
+    csrf_auto_verify: bool,
+    max_multipart_fields: usize,
+    max_multipart_field_size: usize,
+    ws_connection_count: Arc<std::sync::atomic::AtomicUsize>,
+    ws_per_ip_count: Arc<DashMap<String, usize>>,
+    ws_client_ips: Arc<DashMap<String, String>>,
+    ws_max_connections: usize,
+    ws_max_per_ip: usize,
+    ws_message_rate_limit: u64,
+    ws_event_aborted: Arc<Mutex<bool>>,
+    ws_dropped_count: Arc<std::sync::atomic::AtomicU64>,
+    sse_subscriber_counts: Arc<DashMap<String, usize>>,
+    sse_max_subscribers: usize,
+    request_id_uuid: bool,
+) -> Result<(), std::io::Error> {
+    use rustls_pemfile::{certs, ec_private_keys, pkcs8_private_keys, rsa_private_keys};
+    use std::io::BufReader;
+    // Parse trusted proxy CIDRs once instead of on every request/XFF hop.
+    let proxy_networks = parse_proxy_networks(&proxy_whitelist);
+    // Wait for a previous VM thread to finish before spawning a new one on
+    // the same vm_ptr (two threads calling the non-thread-safe VM would race).
+    // Bind first so the mutex guard drops BEFORE the blocking join.
+    let prev_vm_thread = take_previous_vm_thread(&mut vm_thread_lock());
+    if let Some(h) = prev_vm_thread {
+        let _ = h.join();
+    }
+
+    let openapi_spec_clone = openapi_spec.clone();
+
+    let (vm_tx, mut vm_rx) = tokio::sync::mpsc::channel::<VmWork>(256);
+    // Dedicated sender for the teardown signal; outlives AppState.
+    let vm_tx_shutdown = vm_tx.clone();
+    let vm_thread_handle = {
+        let current_request = Arc::clone(&current_request);
+        let current_response = Arc::clone(&current_response);
+        let ws_event_for_vm = Arc::clone(&ws_event);
+        let ws_routes_for_vm = ws_routes.clone();
+        let error_handler_for_vm = error_handler.clone();
+        let ws_event_aborted_for_vm = Arc::clone(&ws_event_aborted);
+
+        let vm_ptr = vm.lock().0 as usize;
+
+        std::thread::Builder::new()
+            .name("bolt-vm".into())
+            .spawn(move || {
+                let vm_ptr = vm_ptr as *mut c_void;
+                let mut ws_backlog: VecDeque<VmWork> = VecDeque::new();
+
+                'vm_loop: loop {
+                    let mut http_batch: Vec<VmWork> = Vec::new();
+
+                    if ws_backlog.is_empty() {
+                        match vm_rx.blocking_recv() {
+                            Some(work) => match work {
+                                VmWork::Shutdown => break 'vm_loop,
+                                http @ VmWork::Http { .. } => http_batch.push(http),
+                                ws @ VmWork::WsEvent { .. } => ws_backlog.push_back(ws),
+                            },
+                            None => break 'vm_loop,
+                        }
+                    }
+
+                    loop {
+                        match vm_rx.try_recv() {
+                            Ok(VmWork::Shutdown) => break 'vm_loop,
+                            Ok(http @ VmWork::Http { .. }) => http_batch.push(http),
+                            Ok(ws @ VmWork::WsEvent { .. }) => ws_backlog.push_back(ws),
+                            Err(_) => break,
+                        }
+                    }
+
+                    for work in http_batch {
+                        if let VmWork::Http {
+                            ctx,
+                            meta,
+                            response_tx,
+                        } = work
+                        {
+                            // The requester already timed out;
+                            // skip the handler so it causes no side effects.
+                            if response_tx.is_closed() {
+                                continue;
+                            }
+                            let handler_name = &meta.handler_name;
+                            // Effective because the release profile uses panic=unwind
+                            // After a caught panic the VM may hold
+                            // mid-call state; the error flag is cleared before the
+                            // next dispatch.
+                            // Boundary: this catch_unwind wraps
+                            // ring_vm_callfunction from OUTSIDE. A panic inside a
+                            // ring_func callback unwinds through Ring C frames
+                            // first (ring-lang-rs does not wrap callbacks), so
+                            // ring_func bodies must not panic; they raise
+                            // ring_error instead. See Cargo.toml profile note.
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    // INVARIANT: every
+                                    // handler dispatch must clear the VM error
+                                    // flag first (bolt_vm_clear_error_flag),
+                                    // so a previous request's passerror state
+                                    // cannot suppress this request's errors.
+                                    // Both dispatch sites (HTTP and WebSocket)
+                                    // follow this; new dispatch paths must too.
+                                    // SAFETY: vm_ptr is the live VM, used only on this
+                                    // thread while run_server is active.
+                                    unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
+                                    *current_request.lock() = Some(ctx);
+                                    *current_response.lock() = None;
+
+                                    // Route metadata arrives with the work item:
+                                    // no scan of all routes on the VM thread.
+                                    let mut aborted = false;
+
+                                    for bh in &before_handlers {
+                                        call_vm_function(vm_ptr, bh);
+                                        {
+                                            let guard = current_response.lock();
+                                            if let Some(ref res) = *guard
+                                                && !res.only_headers
+                                            {
+                                                aborted = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    if !aborted {
+                                        for bh in &meta.before_middleware {
+                                            call_vm_function(vm_ptr, bh);
+                                            {
+                                                let guard = current_response.lock();
+                                                if let Some(ref res) = *guard
+                                                    && !res.only_headers
+                                                {
+                                                    aborted = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if !aborted {
+                                        call_vm_function(vm_ptr, handler_name);
+                                    }
+
+                                    if !aborted {
+                                        for ah in &meta.after_middleware {
+                                            call_vm_function(vm_ptr, ah);
+                                        }
+                                        for ah in &after_handlers {
+                                            call_vm_function(vm_ptr, ah);
+                                        }
+                                    }
+
+                                    let mut response = current_response.lock().take();
+
+                                    if should_run_error_handler(&response)
+                                        && let Some(ref eh) = error_handler_for_vm
+                                    {
+                                        call_vm_function(vm_ptr, eh);
+                                        response = current_response.lock().take();
+                                    }
+
+                                    response
+                                }));
+
+                            if let Ok(response) = result {
+                                let _ = response_tx.send(response);
+                                *current_request.lock() = None;
+                            } else {
+                                eprintln!("[bolt] VM panic in HTTP handler: {handler_name}");
+                                *current_request.lock() = None;
+                                *current_response.lock() = None;
+                                let _ = response_tx.send(Some(PendingResponse {
+                                    status: 500,
+                                    headers: HashMap::new(),
+                                    cookies: Vec::new(),
+                                    body: ResponseBody::Bytes(b"Internal Server Error".to_vec()),
+                                    only_headers: false,
+                                }));
+                            }
+                        }
+                    }
+
+                    // Budget of up to 8 WS events per loop iteration
+                    // so a WS flood cannot starve HTTP work indefinitely.
+                    // (Events dropped at the reader's try_send are counted in
+                    // ws_dropped_count — silent drops are observable there.)
+                    for _ in 0..8 {
+                        let Some(work) = ws_backlog.pop_front() else {
+                            break;
+                        };
+                        if let VmWork::WsEvent {
+                            handler_name,
+                            ctx,
+                            done_tx,
+                        } = work
+                        {
+                            let handler_name_clone = handler_name.clone();
+                            let ws_path = ctx.path.clone();
+                            // Effective because the release profile uses panic=unwind
+                            // Error flag cleared per dispatch.
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    // Fresh error state per event.
+                                    // SAFETY: vm_ptr is the live VM, used only on this
+                                    // thread while run_server is active.
+                                    unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
+                                    // Fresh abort/response state per event:
+                                    // a previous event's abort must not leak forward.
+                                    *ws_event_aborted_for_vm.lock() = false;
+                                    *current_response.lock() = None;
+                                    *ws_event_for_vm.lock() = Some(ctx);
+
+                                    let ws_route_def =
+                                        ws_routes_for_vm.iter().find(|r| r.path == ws_path);
+
+                                    let mut aborted = false;
+
+                                    for bh in &before_handlers {
+                                        call_vm_function(vm_ptr, bh);
+                                        if *ws_event_aborted_for_vm.lock() {
+                                            aborted = true;
+                                            *ws_event_aborted_for_vm.lock() = false;
+                                            break;
+                                        }
+                                        // Middleware that produced a response
+                                        // aborts the event, same as HTTP.
+                                        {
+                                            let guard = current_response.lock();
+                                            if let Some(ref res) = *guard
+                                                && !res.only_headers
+                                            {
+                                                aborted = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    if !aborted && let Some(rd) = ws_route_def {
+                                        for (hn, bh) in &rd.before_middleware {
+                                            if hn == &handler_name_clone {
+                                                call_vm_function(vm_ptr, bh);
+                                                if *ws_event_aborted_for_vm.lock() {
+                                                    aborted = true;
+                                                    *ws_event_aborted_for_vm.lock() = false;
+                                                    break;
+                                                }
+                                                // Response-based abort parity.
+                                                {
+                                                    let guard = current_response.lock();
+                                                    if let Some(ref res) = *guard
+                                                        && !res.only_headers
+                                                    {
+                                                        aborted = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if !aborted {
+                                        call_vm_function(vm_ptr, &handler_name_clone);
+                                        // The handler may abort its own event
+                                        // via wsEventAbort.
+                                        if *ws_event_aborted_for_vm.lock() {
+                                            aborted = true;
+                                            *ws_event_aborted_for_vm.lock() = false;
+                                        }
+                                    }
+
+                                    if !aborted {
+                                        if let Some(rd) = ws_route_def {
+                                            for (hn, ah) in &rd.after_middleware {
+                                                if hn == &handler_name_clone {
+                                                    call_vm_function(vm_ptr, ah);
+                                                }
+                                            }
+                                        }
+                                        for ah in &after_handlers {
+                                            call_vm_function(vm_ptr, ah);
+                                        }
+                                    }
+
+                                    *ws_event_for_vm.lock() = None;
+                                    *current_response.lock() = None;
+                                }));
+                            if result.is_err() {
+                                eprintln!("[bolt] VM panic in WS handler: {handler_name}");
+                                *ws_event_for_vm.lock() = None;
+                            }
+                            if let Some(done_tx) = done_tx {
+                                let _ = done_tx.send(());
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("Failed to spawn VM thread")
+    };
+    *vm_thread_lock() = Some(vm_thread_handle);
+
+    // Precompute per-route metadata once. Each request carries its own `Arc`,
+    // so constraints, rate limits and middleware never require scanning all
+    // routes (previously three linear scans per request).
+    let route_metas = Arc::new(build_route_metas(&routes));
+
+    let state = AppState {
+        sse_broadcast_channels,
+        vm_tx,
+        ws_broadcast_tx,
+        ws_clients,
+        ws_rooms,
+        ws_client_rooms,
+        ip_whitelist,
+        ip_blacklist,
+        proxy_networks,
+        body_size_limit: Arc::clone(&body_size_limit),
+        session_secret,
+        csrf_secret,
+        csrf_auto_verify,
+        max_multipart_fields,
+        max_multipart_field_size,
+        ws_connection_count,
+        ws_per_ip_count,
+        ws_client_ips,
+        ws_max_connections,
+        ws_max_per_ip,
+        ws_message_rate_limit,
+        sse_routes: sse_routes.clone(),
+        ws_dropped_count,
+        sse_subscriber_counts,
+        sse_max_subscribers,
+        request_timeout_ms,
+        request_id_uuid,
+    };
+
+    let limiters_clone = Arc::clone(&route_metas);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        loop {
+            interval.tick().await;
+            for meta in limiters_clone.iter() {
+                if let Some(limiter) = meta.limiter.get() {
+                    limiter.retain_recent();
+                    if limiter.len() > MAX_LIMITER_KEYS {
+                        eprintln!(
+                            "[bolt] Rate limiter for '{}' has {} keys (cap {}), consider tightening window",
+                            meta.handler_name,
+                            limiter.len(),
+                            MAX_LIMITER_KEYS
+                        );
+                    }
+                }
+            }
+            super::rate_limit::rate_limit_cleanup_ip_map();
+        }
+    });
+
+    let state_data = web::Data::new(state.clone());
+
+    let server = ActixHttpServer::new(move || {
+        let app = App::new()
+            .app_data(state_data.clone())
+            .app_data(web::PayloadConfig::new(100 * 1024 * 1024));
+
+        let app = build_route_app(
+            app,
+            &routes,
+            &route_metas,
+            &ws_routes,
+            &sse_routes,
+            &static_routes,
+            &openapi_spec_clone,
+        );
+
+        let cors = if cors_config.enabled {
+            let has_wildcard = cors_config.origins.iter().any(|o| o == "*");
+            if cors_config.origins.is_empty() || has_wildcard {
+                // Wildcard CORS stays restricted to standard
+                // methods/headers (allow_any_method/header let browsers
+                // preflight arbitrary verbs like PURGE with any header).
+                Cors::default()
+                    .allow_any_origin()
+                    .send_wildcard()
+                    .allowed_methods(vec![
+                        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
+                    ])
+                    .allowed_headers(vec![
+                        header::CONTENT_TYPE,
+                        header::AUTHORIZATION,
+                        header::ACCEPT,
+                        header::HeaderName::from_static("x-csrf-token"),
+                        header::HeaderName::from_static("x-requested-with"),
+                    ])
+                    .block_on_origin_mismatch(false)
+            } else {
+                let mut cors = Cors::default();
+                for origin in &cors_config.origins {
+                    cors = cors.allowed_origin(origin);
+                }
+                cors.allowed_methods(vec![
+                    "GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD",
+                ])
+                .allowed_headers(vec![header::CONTENT_TYPE, header::AUTHORIZATION])
+                .block_on_origin_mismatch(false)
+                .max_age(3600)
+            }
+        } else {
+            Cors::default()
+        };
+
+        let cors = if cors_config.credentials {
+            cors.supports_credentials()
+        } else {
+            cors
+        };
+
+        // Build security headers middleware
+        let mut default_headers = actix_web::middleware::DefaultHeaders::new()
+            .add(("X-Content-Type-Options", "nosniff"))
+            .add(("X-Frame-Options", "DENY"))
+            .add(("Referrer-Policy", "strict-origin-when-cross-origin"))
+            .add((
+                "Permissions-Policy",
+                "geolocation=(), microphone=(), camera=()",
+            ));
+
+        if tls_config.enabled {
+            default_headers = default_headers.add((
+                "Strict-Transport-Security",
+                "max-age=31536000; includeSubDomains",
+            ));
+        }
+
+        app.wrap(default_headers)
+            .wrap(Condition::new(compression, Compress::default()))
+            .wrap(Condition::new(cors_config.enabled, cors))
+            .wrap(actix_web::middleware::from_fn(docs_ip_guard))
+    })
+    .keep_alive(Duration::from_secs(75))
+    .client_request_timeout(Duration::from_millis(client_request_timeout_ms(
+        request_timeout_ms,
+    )))
+    .h1_allow_half_closed(false);
+
+    let addr = format!("{host}:{port}");
+
+    let running_for_signal = Arc::clone(&running);
+
+    let shutdown_future = async move {
+        #[cfg(unix)]
+        let terminate = async {
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("Failed to install SIGTERM handler")
+                .recv()
+                .await;
+        };
+
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("\n[bolt] Received Ctrl+C, shutting down...");
+            }
+            () = terminate => {
+                println!("\n[bolt] Received SIGTERM, shutting down...");
+            }
+            () = async {
+                let _ = server_shutdown_rx.recv().await;
+            } => {
+                println!("[bolt] Shutdown requested, stopping...");
+            }
+        }
+        *running_for_signal.lock() = false;
+    };
+
+    if tls_config.enabled && (tls_config.cert_path.is_empty() || tls_config.key_path.is_empty()) {
+        *running.lock() = false;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "TLS enabled but certificate/key path is empty; refusing to serve plaintext",
+        ));
+    }
+
+    if tls_config.enabled && !tls_config.cert_path.is_empty() && !tls_config.key_path.is_empty() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let cert_file = match std::fs::File::open(&tls_config.cert_path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("\n[error] Failed to load TLS certificates");
+                eprintln!("        Cert: {}", tls_config.cert_path);
+                eprintln!("        {e}\n");
+                *running.lock() = false;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Failed to load TLS certificates: {e}"),
+                ));
+            }
+        };
+
+        let cert_chain: Vec<rustls::pki_types::CertificateDer<'_>> =
+            certs(&mut BufReader::new(cert_file))
+                .filter_map(Result::ok)
+                .collect();
+
+        let Ok(key_bytes) = std::fs::read(&tls_config.key_path) else {
+            eprintln!(
+                "\n[error] Failed to read TLS key: {}\n",
+                tls_config.key_path
+            );
+            *running.lock() = false;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Failed to read TLS key file",
+            ));
+        };
+
+        let mut keys: Vec<rustls::pki_types::PrivateKeyDer<'_>> = Vec::new();
+
+        for key in pkcs8_private_keys(&mut std::io::Cursor::new(&key_bytes)).flatten() {
+            keys.push(rustls::pki_types::PrivateKeyDer::Pkcs8(key));
+        }
+
+        if keys.is_empty() {
+            for key in rsa_private_keys(&mut std::io::Cursor::new(&key_bytes)).flatten() {
+                keys.push(rustls::pki_types::PrivateKeyDer::Pkcs1(key));
+            }
+        }
+
+        if keys.is_empty() {
+            for key in ec_private_keys(&mut std::io::Cursor::new(&key_bytes)).flatten() {
+                keys.push(rustls::pki_types::PrivateKeyDer::Sec1(key));
+            }
+        }
+
+        if keys.is_empty() {
+            eprintln!(
+                "\n[error] No valid private keys found in {}\n",
+                tls_config.key_path
+            );
+            *running.lock() = false;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "No valid private keys found",
+            ));
+        }
+
+        let tls_config = match rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, keys.remove(0))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("\n[error] Failed to build TLS config: {e}\n");
+                *running.lock() = false;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Failed to build TLS config: {e}"),
+                ));
+            }
+        };
+
+        println!("[bolt] HTTPS server running on https://{host}:{port}");
+
+        let server_handle: actix_web::dev::Server = match server.bind_rustls_0_23(&addr, tls_config)
+        {
+            Ok(s) => s.run(),
+            Err(e) => {
+                eprintln!("\n[error] Failed to bind HTTPS server on {addr}");
+                eprintln!("        {e}\n");
+                *running.lock() = false;
+                return Err(e);
+            }
+        };
+
+        tokio::select! {
+            result = server_handle => {
+                if let Err(e) = result {
+                    eprintln!("[error] HTTPS server: {e}");
+                }
+            }
+            () = shutdown_future => {
+                println!("[bolt] Shutdown complete");
+            }
+        }
+    } else {
+        println!("[bolt] Server running on http://{host}:{port}");
+
+        let server_handle: actix_web::dev::Server = match server.bind(&addr) {
+            Ok(s) => s.run(),
+            Err(e) => {
+                match e.kind() {
+                    std::io::ErrorKind::AddrInUse => {
+                        eprintln!("\n[error] Port {port} is already in use.");
+                        #[cfg(target_os = "windows")]
+                        {
+                            eprintln!("        Try: netstat -ano | findstr :{}", port);
+                            eprintln!("        Then: taskkill /PID <PID> /F");
+                            eprintln!("        Or use a different port.\n");
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            eprintln!(
+                                "        Try: kill $(lsof -t -i:{port}) or use a different port.\n"
+                            );
+                        }
+                    }
+                    std::io::ErrorKind::PermissionDenied => {
+                        eprintln!("\n[error] Permission denied. Ports below 1024 require root.\n");
+                    }
+                    _ => {
+                        eprintln!("\n[error] Failed to bind server on {addr}");
+                        eprintln!("        {e}\n");
+                    }
+                }
+                *running.lock() = false;
+                return Err(e);
+            }
+        };
+
+        tokio::select! {
+            result = server_handle => {
+                if let Err(e) = result {
+                    eprintln!("[error] Server: {e}");
+                }
+            }
+            () = shutdown_future => {
+                println!("[bolt] Shutdown complete");
+            }
+        }
+    }
+
+    // Deterministic VM teardown: tell the VM thread to stop and
+    // WAIT for it before returning to Ring — the VM is not thread-safe and the
+    // main thread resumes using it as soon as bolt_listen returns.
+    let _ = vm_tx_shutdown.send(VmWork::Shutdown).await;
+    let prev_vm_thread = take_previous_vm_thread(&mut vm_thread_lock());
+    if let Some(h) = prev_vm_thread {
+        let _ = h.join();
+    }
+    *running.lock() = false;
+    Ok(())
+}
+
+// ========================================
+// Shutdown
+// ========================================
+
+/// bolt_stop(server) → trigger graceful shutdown
+ring_func!(bolt_stop, |p| {
+    ring_check_paracount!(p, 1);
+    ring_check_cpointer!(p, 1);
+
+    let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
+        return;
+    }
+
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
+    unsafe {
+        let server = &*(ptr.cast::<HttpServer>());
+        *server.running.lock() = false;
+        let _ = server.server_shutdown_tx.send(());
+    }
+
+    ring_ret_number!(p, 1.0);
+});
+
+// ========================================
+// Health Check
+// ========================================
+
+/// bolt_health_status(server) → JSON health status
+ring_func!(bolt_health_status, |p| {
+    ring_check_paracount!(p, 1);
+    ring_check_cpointer!(p, 1);
+
+    let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    if ptr.is_null() {
+        ring_ret_string!(p, r#"{"status":"error","message":"Invalid server"}"#);
+        return;
+    }
+
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
+    unsafe {
+        let server = &*(ptr.cast::<HttpServer>());
+        let uptime = server.start_time.elapsed().as_secs();
+        let json = format!(
+            r#"{{"status":"healthy","uptime_seconds":{},"cache_size":{}}}"#,
+            uptime,
+            server.cache.entry_count()
+        );
+        ring_ret_string!(p, &json);
+    }
+});
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{build_test_app, build_test_app_state};
+    use super::*;
+    use actix_web::{App, test as aw_test, web};
+
+    #[test]
+    fn test_free_null_is_noop() {
+        // must not crash on null
+        bolt_free_impl(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn test_client_request_timeout_is_capped() {
+        assert_eq!(client_request_timeout_ms(30_000), 30_000);
+        assert_eq!(
+            client_request_timeout_ms(MAX_CLIENT_REQUEST_TIMEOUT_MS),
+            60_000
+        );
+        assert_eq!(client_request_timeout_ms(31_557_600_000), 60_000);
+    }
+
+    #[test]
+    fn test_should_run_error_handler() {
+        assert!(should_run_error_handler(&None));
+        assert!(!should_run_error_handler(&Some(PendingResponse {
+            status: 204,
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            body: ResponseBody::Bytes(Vec::new()),
+            only_headers: true,
+        })));
+    }
+
+    #[test]
+    fn test_take_previous_vm_thread_invariant() {
+        let mut slot: Option<std::thread::JoinHandle<()>> = None;
+        let first = take_previous_vm_thread(&mut slot);
+        assert!(first.is_none());
+        let thread = std::thread::spawn(|| {});
+        slot = Some(thread);
+        let taken = take_previous_vm_thread(&mut slot);
+        assert!(taken.is_some());
+        assert!(take_previous_vm_thread(&mut slot).is_none());
+    }
+
+    #[actix_web::test]
+    async fn test_integration_get_route() {
+        let routes = vec![RouteDefinition {
+            method: "GET".into(),
+            path: "/users/{id}".into(),
+            handler_name: "get_user".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![("id".into(), r"^\d+$".into())],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+        }];
+
+        let app = aw_test::init_service(build_test_app(routes)).await;
+
+        let req = aw_test::TestRequest::get().uri("/users/123").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+
+        assert!(resp.status().is_success());
+        let body: serde_json::Value = aw_test::read_body_json(resp).await;
+        assert_eq!(body["handler"], "test_handler");
+        assert_eq!(body["path_params"]["id"], "123");
+    }
+
+    #[actix_web::test]
+    async fn test_catch_all_registered_after_framework_endpoints() {
+        // Catch-all listed FIRST to prove registration order, not input
+        // order, decides precedence.
+        let routes = vec![
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/{_:.*}".into(),
+                handler_name: "spa_fallback".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+            },
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/files/{path:.*}".into(),
+                handler_name: "serve_file".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+            },
+        ];
+        let spec = r#"{"openapi":"3.1.0","info":{"title":"Bolt API","version":"1.0.0"}}"#;
+
+        let route_metas = build_route_metas(&routes);
+        let state_data = web::Data::new(build_test_app_state());
+        let app = aw_test::init_service(build_route_app(
+            App::new().app_data(state_data),
+            &routes,
+            &route_metas,
+            &[],
+            &[],
+            &[],
+            &Some(spec.to_string()),
+        ))
+        .await;
+
+        // Framework endpoints win over the catch-all.
+        let req = aw_test::TestRequest::get().uri("/docs").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 302);
+
+        let req = aw_test::TestRequest::get()
+            .uri("/openapi.json")
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = aw_test::read_body_json(resp).await;
+        assert_eq!(body["info"]["title"], "Bolt API");
+
+        // The catch-all still handles non-framework paths. It dispatches to
+        // the VM, which is absent in tests (its receiver is dropped), so the
+        // send fails and the handler yields 503 ServiceUnavailable — proving
+        // the catch-all matched rather than a framework endpoint. (Only a
+        // genuine deadline expiry yields 504 Gateway Timeout.)
+        let req = aw_test::TestRequest::get()
+            .uri("/anything/else")
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 503);
+
+        let req = aw_test::TestRequest::get().uri("/files/a/b").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 503);
+    }
+
+    #[actix_web::test]
+    async fn test_integration_post_route_with_query() {
+        let routes = vec![RouteDefinition {
+            method: "POST".into(),
+            path: "/search".into(),
+            handler_name: "do_search".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+        }];
+
+        let app = aw_test::init_service(build_test_app(routes)).await;
+
+        let req = aw_test::TestRequest::post()
+            .uri("/search?q=rust&limit=10")
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+
+        assert!(resp.status().is_success());
+        let body: serde_json::Value = aw_test::read_body_json(resp).await;
+        assert_eq!(body["query"]["q"], "rust");
+        assert_eq!(body["query"]["limit"], "10");
+    }
+
+    #[actix_web::test]
+    async fn test_integration_delete_route() {
+        let routes = vec![RouteDefinition {
+            method: "DELETE".into(),
+            path: "/users/{id}".into(),
+            handler_name: "delete_user".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+        }];
+
+        let app = aw_test::init_service(build_test_app(routes)).await;
+
+        let req = aw_test::TestRequest::delete().uri("/users/42").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+
+        assert!(resp.status().is_success());
+        let body: serde_json::Value = aw_test::read_body_json(resp).await;
+        assert_eq!(body["path_params"]["id"], "42");
+    }
+
+    #[actix_web::test]
+    async fn test_integration_multiple_routes() {
+        let routes = vec![
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/users".into(),
+                handler_name: "list_users".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+            },
+            RouteDefinition {
+                method: "POST".into(),
+                path: "/users".into(),
+                handler_name: "create_user".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+            },
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/users/{id}".into(),
+                handler_name: "get_user".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![("id".into(), r"^\d+$".into())],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+            },
+        ];
+
+        let app = aw_test::init_service(build_test_app(routes)).await;
+
+        let req = aw_test::TestRequest::get().uri("/users").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert!(resp.status().is_success());
+
+        let req = aw_test::TestRequest::post().uri("/users").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert!(resp.status().is_success());
+
+        let req = aw_test::TestRequest::get().uri("/users/123").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert!(resp.status().is_success());
+
+        let req = aw_test::TestRequest::get().uri("/users/abc").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[actix_web::test]
+    async fn test_integration_404_unknown_route() {
+        let routes = vec![RouteDefinition {
+            method: "GET".into(),
+            path: "/known".into(),
+            handler_name: "known".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+        }];
+
+        let app = aw_test::init_service(build_test_app(routes)).await;
+
+        let req = aw_test::TestRequest::get().uri("/unknown").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+
+        assert_eq!(resp.status(), 404);
+    }
+}

@@ -26,6 +26,19 @@ use crate::HTTP_SERVER_TYPE;
 
 use super::HttpServer;
 
+/// Uploaded file from multipart form
+#[derive(Debug, Clone)]
+pub struct UploadedFile {
+    /// Name.
+    pub name: String,
+    /// Filename.
+    pub filename: String,
+    /// Content type.
+    pub content_type: String,
+    /// Data.
+    pub data: Vec<u8>,
+}
+
 macro_rules! add_file_to_list {
     ($list:expr, $f:expr) => {
         let pair = ring_list_newlist($list);
@@ -276,3 +289,22 @@ ring_func!(bolt_req_file_save, |p| {
         }
     }
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_uploaded_file_creation() {
+        let file = UploadedFile {
+            name: "avatar".into(),
+            filename: "photo.png".into(),
+            content_type: "image/png".into(),
+            data: vec![0, 1, 2, 3],
+        };
+        assert_eq!(file.name, "avatar");
+        assert_eq!(file.filename, "photo.png");
+        assert_eq!(file.content_type, "image/png");
+        assert_eq!(file.data, vec![0, 1, 2, 3]);
+    }
+}

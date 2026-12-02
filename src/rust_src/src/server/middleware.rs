@@ -231,6 +231,29 @@ ring_func!(bolt_after, |p| {
     ring_ret_number!(p, 1.0);
 });
 
+/// bolt_use(server, middleware_name) → register global middleware
+ring_func!(bolt_use, |p| {
+    ring_check_paracount!(p, 2);
+    ring_check_cpointer!(p, 1);
+    ring_check_string!(p, 2);
+
+    let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    if ptr.is_null() {
+        ring_error!(p, "Invalid HTTP server");
+        return;
+    }
+
+    let middleware_name = ring_get_string!(p, 2);
+
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
+    unsafe {
+        let server = &mut *ptr.cast::<HttpServer>();
+        server.middlewares.push(middleware_name.to_string());
+    }
+
+    ring_ret_number!(p, 1.0);
+});
+
 #[cfg(test)]
 mod tests {
     use super::valid_handler_identifier;
