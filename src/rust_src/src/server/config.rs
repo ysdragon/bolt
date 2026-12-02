@@ -260,7 +260,8 @@ ring_func!(bolt_tls, |p| {
 // Server Configuration
 // ========================================
 
-/// bolt_set_timeout(server, ms) → set request timeout
+/// bolt_set_timeout(server, ms) → set the handler deadline. Actix's
+/// request-read timeout follows this value, capped at 60s in run.rs.
 ring_func!(bolt_set_timeout, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
@@ -273,8 +274,9 @@ ring_func!(bolt_set_timeout, |p| {
 
     let ms_f = ring_get_number!(p, 2);
     // A zero/negative/non-finite value would become a 0 ms handler deadline,
-    // instantly timing out every VM-served request (and actix's
-    // client_request_timeout). Reject it explicitly instead.
+    // instantly timing out every VM-served request (actix's read timeout
+    // derives from this value too, capped at 60s in run.rs). Reject it
+    // explicitly instead.
     if !ms_f.is_finite() || ms_f <= 0.0 {
         ring_error!(p, "timeout: milliseconds must be a positive number");
         return;

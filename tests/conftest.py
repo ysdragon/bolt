@@ -53,6 +53,7 @@ _MODULE_PORTS = {
     "test_request_id": 8840,
     "test_request_id_uuid": 8841,
     "test_route_limit_shared": 8842,
+    "test_env_deadlock": 8843,
 }
 
 

@@ -1055,8 +1055,11 @@ class Bolt {
     // Server Configuration
     // ========================================
 
-    /// @brief Sets the request timeout in milliseconds.
-    /// @param nMs Timeout in milliseconds.
+    /// @brief Sets the request handler deadline in milliseconds.
+    /// @details Requests exceeding the deadline get a 504. Actix's
+    ///          request-read timeout follows this value but is capped
+    ///          at 60 seconds, so slow clients cannot pin workers.
+    /// @param nMs Timeout in milliseconds (positive, at most 1 year).
     func setTimeout(nMs) {
         bolt_set_timeout(pHandle, nMs)
     }

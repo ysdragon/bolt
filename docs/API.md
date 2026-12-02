@@ -56,7 +56,7 @@ Security-relevant defaults. Change them explicitly where noted.
 | Setting | Default | Notes |
 |---|---|---|
 | Body size limit | 50 MiB | `setBodyLimit(bytes)` |
-| Request timeout | 30 s | `setTimeout(ms)`; 504 on expiry; positive, ≤ 1 year |
+| Request timeout | 30 s | `setTimeout(ms)` handler deadline; 504 on expiry; positive, ≤ 1 year; Actix read timeout follows it, capped at 60 s |
 | Session TTL | 300 s absolute | `sessionTtl(secs)`; reads do NOT extend it |
 | CSRF auto-verify | off | enable with `csrfAutoVerify()` after `enableCsrf(secret)`; covers all non-safe methods incl. custom verbs |
 | Cookies | `HttpOnly; SameSite=Lax` | `Secure` added automatically under TLS or `forceSecureCookies()`; `setCookieEx()` to opt out |
@@ -100,7 +100,7 @@ setHost("127.0.0.1")
 ```
 
 ### setTimeout(nMs)
-Set request timeout in milliseconds. Must be a positive, finite number; zero, negative, NaN, or infinite values are rejected.
+Set the request handler deadline in milliseconds. Must be a positive, finite number; zero, negative, NaN, or infinite values are rejected. Actix's request-read timeout follows this value but is capped at 60 seconds, so a large handler deadline does not let slow clients pin workers.
 
 ```ring
 setTimeout(30000)  # 30 seconds

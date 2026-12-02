@@ -91,15 +91,15 @@ pub struct WsEventContext {
 /// True when the Origin header is allowed for the given Host.
 ///
 /// The origin hostname must EQUAL the request hostname
-/// (ports stripped on both sides, case-insensitive). Subdomains are no
-/// longer accepted, and an empty Host fails CLOSED.
+/// (case-insensitive). Subdomains are not accepted, and an empty Host
+/// fails CLOSED.
 ///
-/// This is a HOST-ONLY policy. Ports are ignored,
-/// so a page served from `https://example.com:8443` may open a
-/// WebSocket to `wss://example.com` on any port. Uppercase schemes and
-/// trailing-dot hosts are denied (fail safe). Applications that need
-/// port-strict origins must check the `Origin` header themselves in
-/// `on_connect`.
+/// Ports are compared by effective authority: an explicit port must
+/// match, and a missing port means the scheme default (80 for http/ws,
+/// 443 for https/wss). So `https://example.com:8443` does NOT match
+/// Host `example.com`, while `https://example.com` matches Host
+/// `example.com:443`. Userinfo in the Origin is rejected, and a
+/// trailing-dot host never equals the bare host (fail safe).
 fn origin_allowed(origin: &str, host: &str) -> bool {
     if host.is_empty() {
         return false;

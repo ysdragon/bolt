@@ -38,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Deterministic shutdown**: the VM thread is joined before `bolt_listen` returns (previously only on the NEXT listen), eliminating the stop-and-restart VM race; the `VmPtr` SAFETY invariant is documented.
 - **Panic isolation is effective**: release profile uses `panic=unwind`, so `catch_unwind` around handler dispatch actually isolates handler panics (previously `panic=abort` made it dead code).
 - **Rate limiter fail-closed**: single-CAS packed window+count state (no lost-increment race) and a configurable fail-closed cap (`setRateLimitCap`).
-- **Input validation**: ports must be integers 1–65535 (no u16 wrap), statuses 100–999, timeouts positive and ≤ 1 year (no Instant overflow).
+- **Input validation**: ports must be integers 1–65535 (no u16 wrap), statuses 200–599 (final responses only; 1xx and 600–999 are rejected), timeouts positive and ≤ 1 year (no Instant overflow).
 - **Reentrancy-safe error raises**: no `ring_error!` fires while a lock guard or `&mut HttpServer` alias is live (Ring re-enters user bytecode synchronously via `ringvm_errorhandler`).
 - **Argon2 KDF cache**: bounded (1024-entry) cache of derived keys avoids repeating Argon2id for legitimate re-decryption; does NOT mitigate random-salt floods - rate-limit endpoints decrypting untrusted input.
 - **Session locks**: parking_lot (no poisoning) + atomic get-or-create (no lost writes under concurrency).

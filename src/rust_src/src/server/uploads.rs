@@ -178,6 +178,41 @@ ring_func!(bolt_req_file_by_field, |p| {
     }
 });
 
+/// Why a confined upload write failed.
+#[derive(Debug)]
+enum UploadWriteError {
+    /// The target path itself is a symlink; following it could write
+    /// outside the working directory.
+    Symlink,
+    /// Plain I/O failure (open/write), reported to Ring as 0.
+    Io,
+}
+
+/// Write `data` to `target`, refusing to follow a symlink at the target.
+///
+/// The parent directory is canonicalized and confined by the caller, but
+/// that does not stop a symlink planted AT the final file name from
+/// redirecting the write outside the working directory. Refuse symlink
+/// targets outright. Residual race: a
+/// component swapped between this check and the open still wins; that
+/// needs write access to the working directory itself.
+fn write_upload(target: &std::path::Path, data: &[u8]) -> Result<(), UploadWriteError> {
+    use std::io::Write;
+    if target
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err(UploadWriteError::Symlink);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(target)
+        .and_then(|mut f| f.write_all(data))
+        .map_err(|_| UploadWriteError::Io)
+}
+
 /// bolt_req_file_save(server, index, path) → 1 on success
 ring_func!(bolt_req_file_save, |p| {
     ring_check_paracount!(p, 3);
@@ -229,10 +264,11 @@ ring_func!(bolt_req_file_save, |p| {
 
     // Component checks alone do not stop a symlink inside
     // the working directory from pointing outside it. Canonicalize the
-    // parent directory and require it to stay under the canonical CWD;
-    // write to the canonical parent + file name so an existing symlink at
-    // the target itself is not followed either. A bare filename has an
-    // empty parent, which means "." (see the templates C9 fix).
+    // parent directory and require it to stay under the canonical CWD,
+    // then write to the canonical parent + file name. A symlink AT the
+    // file name itself is refused by write_upload (canonicalizing the
+    // parent alone would still follow it). A bare filename has an empty
+    // parent, which means "." (see the templates C9 fix).
     let parent = path_obj
         .parent()
         .unwrap_or_else(|| std::path::Path::new(""));
@@ -261,38 +297,80 @@ ring_func!(bolt_req_file_save, |p| {
     let target = canonical_parent.join(file_name);
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
-    unsafe {
+    let data = unsafe {
         let server = &*(ptr as *const HttpServer);
         // Clone the bytes under the lock; do file I/O outside it
         // so a slow disk cannot stall every other request's context access.
-        let data = {
-            let guard = server.current_request.lock();
-            let file = guard.as_ref().and_then(|ctx| ctx.files.get(index));
-            if let Some(file) = file {
-                file.data.clone()
-            } else {
-                ring_ret_number!(p, 0.0);
-                return;
-            }
-        };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&target)
-            .and_then(|mut f| {
-                use std::io::Write;
-                f.write_all(&data)
-            }) {
-            Ok(()) => ring_ret_number!(p, 1.0),
-            Err(_) => ring_ret_number!(p, 0.0),
+        let guard = server.current_request.lock();
+        guard
+            .as_ref()
+            .and_then(|ctx| ctx.files.get(index))
+            .map(|file| file.data.clone())
+    };
+    let Some(data) = data else {
+        ring_ret_number!(p, 0.0);
+        return;
+    };
+    // The server reference and request lock are gone before
+    // ring_error! can re-enter user bytecode.
+    match write_upload(&target, &data) {
+        Ok(()) => ring_ret_number!(p, 1.0),
+        Err(UploadWriteError::Symlink) => {
+            ring_error!(p, "Invalid path: target is a symlink");
         }
+        Err(UploadWriteError::Io) => ring_ret_number!(p, 0.0),
     }
 });
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_write_upload_plain_file() {
+        let dir = std::env::temp_dir().join(format!("bolt-upload-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("plain.txt");
+        assert!(write_upload(&target, b"hello").is_ok());
+        assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+        // Overwrite of a regular file still works.
+        assert!(write_upload(&target, b"again").is_ok());
+        assert_eq!(std::fs::read(&target).unwrap(), b"again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_upload_refuses_symlink_target() {
+        let dir = std::env::temp_dir().join(format!("bolt-upload-symlink-{}", std::process::id()));
+        let outside = dir.join("outside.txt");
+        let link = dir.join("evil.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&outside, b"original").unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(matches!(
+            write_upload(&link, b"pwned"),
+            Err(UploadWriteError::Symlink)
+        ));
+        assert_eq!(std::fs::read(&outside).unwrap(), b"original");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_upload_refuses_dangling_symlink_target() {
+        let dir = std::env::temp_dir().join(format!("bolt-upload-dangling-{}", std::process::id()));
+        let missing = dir.join("missing.txt");
+        let link = dir.join("dangling.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        assert!(matches!(
+            write_upload(&link, b"pwned"),
+            Err(UploadWriteError::Symlink)
+        ));
+        assert!(!missing.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn test_uploaded_file_creation() {
