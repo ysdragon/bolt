@@ -26,7 +26,7 @@ use ring_lang_rs::*;
 use std::sync::LazyLock;
 
 /// bolt_validate_email(str) → 0/1
-ring_func!(bolt_validate_email, |p| {
+bolt_func!(bolt_validate_email, |p| {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9](?:[a-zA-Z0-9\-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9\-]*[a-zA-Z0-9])?)*\.[a-zA-Z]{2,}$")
             .expect("valid regex")
@@ -39,7 +39,7 @@ ring_func!(bolt_validate_email, |p| {
 });
 
 /// bolt_validate_url(str) → 0/1
-ring_func!(bolt_validate_url, |p| {
+bolt_func!(bolt_validate_url, |p| {
     static RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^https?://[^\s/$.?#].[^\s]*$").expect("valid regex"));
     ring_check_paracount!(p, 1);
@@ -55,7 +55,7 @@ ring_func!(bolt_validate_url, |p| {
 });
 
 /// bolt_validate_ip(str) → 0/1
-ring_func!(bolt_validate_ip, |p| {
+bolt_func!(bolt_validate_ip, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let s = ring_get_string!(p, 1);
@@ -64,7 +64,7 @@ ring_func!(bolt_validate_ip, |p| {
 });
 
 /// bolt_validate_ipv4(str) → 0/1
-ring_func!(bolt_validate_ipv4, |p| {
+bolt_func!(bolt_validate_ipv4, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let s = ring_get_string!(p, 1);
@@ -73,7 +73,7 @@ ring_func!(bolt_validate_ipv4, |p| {
 });
 
 /// bolt_validate_ipv6(str) → 0/1
-ring_func!(bolt_validate_ipv6, |p| {
+bolt_func!(bolt_validate_ipv6, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let s = ring_get_string!(p, 1);
@@ -82,7 +82,7 @@ ring_func!(bolt_validate_ipv6, |p| {
 });
 
 /// bolt_validate_uuid(str) → 0/1
-ring_func!(bolt_validate_uuid, |p| {
+bolt_func!(bolt_validate_uuid, |p| {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
             .expect("valid regex")
@@ -94,7 +94,7 @@ ring_func!(bolt_validate_uuid, |p| {
 });
 
 /// bolt_validate_json_string(str) → 0/1
-ring_func!(bolt_validate_json_string, |p| {
+bolt_func!(bolt_validate_json_string, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let s = ring_get_string!(p, 1);
@@ -103,7 +103,7 @@ ring_func!(bolt_validate_json_string, |p| {
 });
 
 /// bolt_validate_length(str, min, max) → 0/1
-ring_func!(bolt_validate_length, |p| {
+bolt_func!(bolt_validate_length, |p| {
     ring_check_paracount!(p, 3);
     ring_check_string!(p, 1);
     ring_check_number!(p, 2);
@@ -143,7 +143,7 @@ ring_func!(bolt_validate_length, |p| {
 });
 
 /// bolt_validate_range(num, min, max) → 0/1
-ring_func!(bolt_validate_range, |p| {
+bolt_func!(bolt_validate_range, |p| {
     ring_check_paracount!(p, 3);
     ring_check_number!(p, 1);
     ring_check_number!(p, 2);
@@ -162,7 +162,7 @@ ring_func!(bolt_validate_range, |p| {
 });
 
 /// bolt_validate_alpha(str) → 0/1
-ring_func!(bolt_validate_alpha, |p| {
+bolt_func!(bolt_validate_alpha, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let s = ring_get_string!(p, 1);
@@ -171,7 +171,7 @@ ring_func!(bolt_validate_alpha, |p| {
 });
 
 /// bolt_validate_alphanumeric(str) → 0/1
-ring_func!(bolt_validate_alphanumeric, |p| {
+bolt_func!(bolt_validate_alphanumeric, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let s = ring_get_string!(p, 1);
@@ -180,7 +180,7 @@ ring_func!(bolt_validate_alphanumeric, |p| {
 });
 
 /// bolt_validate_numeric(str) → 0/1
-ring_func!(bolt_validate_numeric, |p| {
+bolt_func!(bolt_validate_numeric, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let s = ring_get_string!(p, 1);

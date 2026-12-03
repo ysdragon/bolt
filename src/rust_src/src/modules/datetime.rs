@@ -127,21 +127,21 @@ fn parse_timestamp(date_str: &str, fmt: &str) -> Option<i64> {
 }
 
 /// bolt_datetime_now() → string (ISO 8601 local)
-ring_func!(bolt_datetime_now, |p| {
+bolt_func!(bolt_datetime_now, |p| {
     ring_check_paracount!(p, 0);
     let now = Local::now().to_rfc3339();
     ring_ret_string!(p, &now);
 });
 
 /// bolt_datetime_now_utc() → string (ISO 8601 UTC)
-ring_func!(bolt_datetime_now_utc, |p| {
+bolt_func!(bolt_datetime_now_utc, |p| {
     ring_check_paracount!(p, 0);
     let now = Utc::now().to_rfc3339();
     ring_ret_string!(p, &now);
 });
 
 /// bolt_datetime_timestamp() → number (unix seconds)
-ring_func!(bolt_datetime_timestamp, |p| {
+bolt_func!(bolt_datetime_timestamp, |p| {
     ring_check_paracount!(p, 0);
     #[expect(
         clippy::as_conversions,
@@ -153,7 +153,7 @@ ring_func!(bolt_datetime_timestamp, |p| {
 });
 
 /// bolt_datetime_timestamp_ms() → number (unix millis)
-ring_func!(bolt_datetime_timestamp_ms, |p| {
+bolt_func!(bolt_datetime_timestamp_ms, |p| {
     ring_check_paracount!(p, 0);
     #[expect(
         clippy::as_conversions,
@@ -165,7 +165,7 @@ ring_func!(bolt_datetime_timestamp_ms, |p| {
 });
 
 /// bolt_datetime_format(timestamp, format_str) → string (0 on invalid timestamp or format)
-ring_func!(bolt_datetime_format, |p| {
+bolt_func!(bolt_datetime_format, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_string!(p, 2);
@@ -190,7 +190,7 @@ ring_func!(bolt_datetime_format, |p| {
 });
 
 /// bolt_datetime_parse(date_str, format_str) → number (timestamp, 0 on failure)
-ring_func!(bolt_datetime_parse, |p| {
+bolt_func!(bolt_datetime_parse, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -225,7 +225,7 @@ fn diff_ms(ts1: i64, ts2: i64) -> f64 {
 }
 
 /// bolt_datetime_diff(ts1, ts2) → number (seconds between, ts1 - ts2)
-ring_func!(bolt_datetime_diff, |p| {
+bolt_func!(bolt_datetime_diff, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_number!(p, 2);
@@ -241,7 +241,7 @@ ring_func!(bolt_datetime_diff, |p| {
 });
 
 /// bolt_datetime_add_days(timestamp, days) → number (0 on invalid input or overflow)
-ring_func!(bolt_datetime_add_days, |p| {
+bolt_func!(bolt_datetime_add_days, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_number!(p, 2);
@@ -269,7 +269,7 @@ ring_func!(bolt_datetime_add_days, |p| {
 });
 
 /// bolt_datetime_add_hours(timestamp, hours) → number (0 on invalid input or overflow)
-ring_func!(bolt_datetime_add_hours, |p| {
+bolt_func!(bolt_datetime_add_hours, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_number!(p, 2);

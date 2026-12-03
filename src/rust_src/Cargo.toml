@@ -14,6 +14,11 @@ readme = "README.md"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Test-only callbacks (a deliberately panicking Ring function) used by
+# the integration tests to prove the panic boundary end to end.
+test-hooks = []
+
 [build-dependencies]
 cc = "1"
 
@@ -21,13 +26,12 @@ cc = "1"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-# Panic=unwind is REQUIRED. Handler dispatch wraps
-# ring_vm_callfunction in catch_unwind (server/mod.rs), which only
-# works with unwinding panics. Known boundary: a panic raised inside a
-# ring_func callback itself unwinds through Ring's C frames before
-# reaching that catch_unwind; ring-lang-rs does not wrap callbacks, so
-# ring_func bodies must stay panic-free (they return errors instead).
-# Do not switch this to "abort".
+# panic=unwind is REQUIRED. Handler dispatch wraps ring_vm_callfunction
+# in catch_unwind, and every Ring callback runs behind the panic
+# boundary in src/panic_guard.rs, which turns a callback panic into a
+# Ring error before it can unwind through the VM's C frames. Both
+# boundaries only work with unwinding panics. Do not switch this to
+# "abort".
 panic = "unwind"
 strip = true
 overflow-checks = false
@@ -76,6 +80,9 @@ urlencoding = "2.1"
 utoipa = { version = "5.5", features = ["actix_extras"] }
 utoipa-swagger-ui = { version = "9.0", features = ["actix-web"] }
 uuid = { version = "1.24", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # Clippy lint configuration
 #

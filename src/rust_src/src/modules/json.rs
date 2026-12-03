@@ -73,7 +73,7 @@ fn sentinel_suffix(s: &str) -> Option<(usize, &'static str)> {
 
 /// bolt_json_encode(ring_list) → json_string
 /// Converts a Ring list to JSON string
-ring_func!(bolt_json_encode, |p| {
+bolt_func!(bolt_json_encode, |p| {
     ring_check_paracount!(p, 1);
 
     if !ring_api_islist(p, 1) {
@@ -95,7 +95,7 @@ ring_func!(bolt_json_encode, |p| {
 
 /// bolt_json_decode(json_string) → ring_list
 /// Parses JSON string to Ring list
-ring_func!(bolt_json_decode, |p| {
+bolt_func!(bolt_json_decode, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
 
@@ -116,7 +116,7 @@ ring_func!(bolt_json_decode, |p| {
 });
 
 /// bolt_json_pretty(ring_list) → json_string (formatted)
-ring_func!(bolt_json_pretty, |p| {
+bolt_func!(bolt_json_pretty, |p| {
     ring_check_paracount!(p, 1);
 
     if !ring_api_islist(p, 1) {
@@ -138,13 +138,13 @@ ring_func!(bolt_json_pretty, |p| {
 });
 
 /// bolt_json_true() → JSON true sentinel string
-ring_func!(bolt_json_true, |p| {
+bolt_func!(bolt_json_true, |p| {
     ring_check_paracount!(p, 0);
     ring_ret_string!(p, JSON_TRUE.as_str());
 });
 
 /// bolt_json_false() → JSON false sentinel string
-ring_func!(bolt_json_false, |p| {
+bolt_func!(bolt_json_false, |p| {
     ring_check_paracount!(p, 0);
     ring_ret_string!(p, JSON_FALSE.as_str());
 });
@@ -154,7 +154,7 @@ ring_func!(bolt_json_false, |p| {
 /// Only the raw (random per-process) true sentinel counts; a
 /// backslash-escaped literal sentinel, as produced by `bolt_json_decode`
 /// for a JSON string, never passes.
-ring_func!(bolt_json_is_true, |p| {
+bolt_func!(bolt_json_is_true, |p| {
     ring_check_paracount!(p, 1);
     if ring_api_isstring(p, 1) {
         let s = ring_get_string!(p, 1);
@@ -165,7 +165,7 @@ ring_func!(bolt_json_is_true, |p| {
 });
 
 /// bolt_json_is_false(value) → 1.0 if value is JSON false, else 0.0
-ring_func!(bolt_json_is_false, |p| {
+bolt_func!(bolt_json_is_false, |p| {
     ring_check_paracount!(p, 1);
     if ring_api_isstring(p, 1) {
         let s = ring_get_string!(p, 1);
@@ -176,7 +176,7 @@ ring_func!(bolt_json_is_false, |p| {
 });
 
 /// bolt_json_tobool(value) → 1.0 for true, 0.0 for false, error otherwise
-ring_func!(bolt_json_tobool, |p| {
+bolt_func!(bolt_json_tobool, |p| {
     ring_check_paracount!(p, 1);
     if ring_api_isstring(p, 1) {
         let s = ring_get_string!(p, 1);

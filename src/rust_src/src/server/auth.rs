@@ -19,7 +19,7 @@ use crate::ring_list_to_json;
 use ring_lang_rs::{
     ring_api_getcpointer, ring_api_getlist, ring_api_islist, ring_api_isnumber, ring_api_paracount,
     ring_check_cpointer, ring_check_paracount, ring_check_paracount_range, ring_check_string,
-    ring_error, ring_func, ring_get_number, ring_get_string, ring_ret_number, ring_ret_string,
+    ring_error, ring_get_number, ring_get_string, ring_ret_number, ring_ret_string,
 };
 use serde::{Deserialize, Serialize};
 
@@ -111,7 +111,7 @@ pub fn verify_csrf_token(token: &str, session_id: &str, secret: &str) -> bool {
 }
 
 /// bolt_enable_csrf(server, secret) → enable CSRF protection
-ring_func!(bolt_enable_csrf, |p| {
+bolt_func!(bolt_enable_csrf, |p| {
     // Refuse post-start reconfiguration.
     if crate::server::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
         ring_error!(
@@ -149,7 +149,7 @@ ring_func!(bolt_enable_csrf, |p| {
 });
 
 /// bolt_csrf_auto_verify(server) → enable automatic CSRF verification for state-changing methods
-ring_func!(bolt_csrf_auto_verify, |p| {
+bolt_func!(bolt_csrf_auto_verify, |p| {
     // Refuse post-start reconfiguration.
     if crate::server::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
         ring_error!(
@@ -190,7 +190,7 @@ ring_func!(bolt_csrf_auto_verify, |p| {
 });
 
 /// bolt_csrf_token(server) → generate signed CSRF token (session_id.timestamp.hmac)
-ring_func!(bolt_csrf_token, |p| {
+bolt_func!(bolt_csrf_token, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -307,7 +307,7 @@ ring_func!(bolt_csrf_token, |p| {
 });
 
 /// bolt_verify_csrf(server, token) → 1 if valid (checks session_id + HMAC + 1h expiry)
-ring_func!(bolt_verify_csrf, |p| {
+bolt_func!(bolt_verify_csrf, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -414,7 +414,7 @@ fn build_jwt_claims(data_json: &str, expires_in: Option<u64>) -> Result<JwtClaim
 /// seconds is applied. Explicitly passing a TTL is always preferred so
 /// tokens never outlive their intended validity. A supplied TTL must be a
 /// positive, finite number of seconds; anything else raises an error.
-ring_func!(bolt_jwt_encode, |p| {
+bolt_func!(bolt_jwt_encode, |p| {
     ring_check_paracount_range!(p, 2, 3);
     ring_check_string!(p, 2);
 
@@ -484,7 +484,7 @@ fn jwt_validation() -> jsonwebtoken::Validation {
 }
 
 /// bolt_jwt_decode(token, secret) → json data or empty on error
-ring_func!(bolt_jwt_decode, |p| {
+bolt_func!(bolt_jwt_decode, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -514,7 +514,7 @@ ring_func!(bolt_jwt_decode, |p| {
 });
 
 /// bolt_jwt_verify(token, secret) → 1 if valid, 0 if invalid
-ring_func!(bolt_jwt_verify, |p| {
+bolt_func!(bolt_jwt_verify, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -545,7 +545,7 @@ ring_func!(bolt_jwt_verify, |p| {
 // ========================================
 
 /// bolt_basic_auth_decode(auth_header) → json with username and password
-ring_func!(bolt_basic_auth_decode, |p| {
+bolt_func!(bolt_basic_auth_decode, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
 
@@ -578,7 +578,7 @@ ring_func!(bolt_basic_auth_decode, |p| {
 });
 
 /// bolt_basic_auth_encode(username, password) → "Basic xxx" header value
-ring_func!(bolt_basic_auth_encode, |p| {
+bolt_func!(bolt_basic_auth_encode, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);

@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use crate::HTTP_SERVER_TYPE;
 use ring_lang_rs::{
     ring_api_getcpointer, ring_check_cpointer, ring_check_number, ring_check_paracount,
-    ring_check_string, ring_error, ring_func, ring_get_number, ring_get_string, ring_ret_number,
+    ring_check_string, ring_error, ring_get_number, ring_get_string, ring_ret_number,
     ring_ret_string,
 };
 
@@ -552,7 +552,7 @@ pub(crate) async fn handle_websocket(
 // ========================================
 
 /// bolt_ws_route(server, path, on_connect, on_message, on_disconnect) → register WebSocket route
-ring_func!(bolt_ws_route, |p| {
+bolt_func!(bolt_ws_route, |p| {
     ring_check_paracount!(p, 5);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -604,7 +604,7 @@ ring_func!(bolt_ws_route, |p| {
 });
 
 /// bolt_ws_client_id(server) → current WS event's client ID
-ring_func!(bolt_ws_client_id, |p| {
+bolt_func!(bolt_ws_client_id, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -627,7 +627,7 @@ ring_func!(bolt_ws_client_id, |p| {
 });
 
 /// bolt_ws_event_type(server) → "connect", "message", or "disconnect"
-ring_func!(bolt_ws_event_type, |p| {
+bolt_func!(bolt_ws_event_type, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -650,7 +650,7 @@ ring_func!(bolt_ws_event_type, |p| {
 });
 
 /// bolt_ws_event_message(server) → current WS message text
-ring_func!(bolt_ws_event_message, |p| {
+bolt_func!(bolt_ws_event_message, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -673,7 +673,7 @@ ring_func!(bolt_ws_event_message, |p| {
 });
 
 /// bolt_ws_event_is_binary(server) → 1 if binary message, 0 otherwise
-ring_func!(bolt_ws_event_is_binary, |p| {
+bolt_func!(bolt_ws_event_is_binary, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -696,7 +696,7 @@ ring_func!(bolt_ws_event_is_binary, |p| {
 });
 
 /// bolt_ws_event_binary(server) → binary data as base64 string
-ring_func!(bolt_ws_event_binary, |p| {
+bolt_func!(bolt_ws_event_binary, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -720,7 +720,7 @@ ring_func!(bolt_ws_event_binary, |p| {
 });
 
 /// bolt_ws_event_path(server) → WS route path
-ring_func!(bolt_ws_event_path, |p| {
+bolt_func!(bolt_ws_event_path, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -743,7 +743,7 @@ ring_func!(bolt_ws_event_path, |p| {
 });
 
 /// bolt_ws_param(server, name) → get WS route path parameter
-ring_func!(bolt_ws_param, |p| {
+bolt_func!(bolt_ws_param, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -770,7 +770,7 @@ ring_func!(bolt_ws_param, |p| {
 });
 
 /// bolt_ws_send_to(server, client_id, message) → send text to specific client
-ring_func!(bolt_ws_send_to, |p| {
+bolt_func!(bolt_ws_send_to, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -805,7 +805,7 @@ ring_func!(bolt_ws_send_to, |p| {
 });
 
 /// bolt_ws_send_binary_to(server, client_id, base64_data) → send binary to specific client
-ring_func!(bolt_ws_send_binary_to, |p| {
+bolt_func!(bolt_ws_send_binary_to, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -844,7 +844,7 @@ ring_func!(bolt_ws_send_binary_to, |p| {
 });
 
 /// bolt_ws_close_client(server, client_id) → close a specific client connection
-ring_func!(bolt_ws_close_client, |p| {
+bolt_func!(bolt_ws_close_client, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -927,7 +927,7 @@ ring_func!(bolt_ws_close_client, |p| {
 /// bolt_ws_client_list(server) → JSON array of connected client IDs
 /// WARNING: Returns ALL connected client IDs. Ensure your handler has proper
 /// authorization checks before calling this function.
-ring_func!(bolt_ws_client_list, |p| {
+bolt_func!(bolt_ws_client_list, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -951,7 +951,7 @@ ring_func!(bolt_ws_client_list, |p| {
 // ========================================
 
 /// bolt_ws_room_join(server, room, client_id) → join a room
-ring_func!(bolt_ws_room_join, |p| {
+bolt_func!(bolt_ws_room_join, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -1013,7 +1013,7 @@ ring_func!(bolt_ws_room_join, |p| {
 });
 
 /// bolt_ws_room_leave(server, room, client_id) → leave a room
-ring_func!(bolt_ws_room_leave, |p| {
+bolt_func!(bolt_ws_room_leave, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -1047,7 +1047,7 @@ ring_func!(bolt_ws_room_leave, |p| {
 });
 
 /// bolt_ws_room_broadcast(server, room, message) → send text to all clients in a room
-ring_func!(bolt_ws_room_broadcast, |p| {
+bolt_func!(bolt_ws_room_broadcast, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -1088,7 +1088,7 @@ ring_func!(bolt_ws_room_broadcast, |p| {
 });
 
 /// bolt_ws_room_broadcast_binary(server, room, base64_data) → send binary to all clients in a room
-ring_func!(bolt_ws_room_broadcast_binary, |p| {
+bolt_func!(bolt_ws_room_broadcast_binary, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -1133,7 +1133,7 @@ ring_func!(bolt_ws_room_broadcast_binary, |p| {
 });
 
 /// bolt_ws_room_members(server, room) → JSON array of client IDs in a room
-ring_func!(bolt_ws_room_members, |p| {
+bolt_func!(bolt_ws_room_members, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -1160,7 +1160,7 @@ ring_func!(bolt_ws_room_members, |p| {
 });
 
 /// bolt_ws_room_count(server, room) → number of clients in a room
-ring_func!(bolt_ws_room_count, |p| {
+bolt_func!(bolt_ws_room_count, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -1182,7 +1182,7 @@ ring_func!(bolt_ws_room_count, |p| {
 });
 
 /// bolt_ws_broadcast(server, message) → send to all WebSocket connections
-ring_func!(bolt_ws_broadcast, |p| {
+bolt_func!(bolt_ws_broadcast, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -1210,7 +1210,7 @@ ring_func!(bolt_ws_broadcast, |p| {
 });
 
 /// bolt_ws_connection_count(server) → number of active WebSocket connections
-ring_func!(bolt_ws_connection_count, |p| {
+bolt_func!(bolt_ws_connection_count, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -1233,7 +1233,7 @@ ring_func!(bolt_ws_connection_count, |p| {
 });
 
 /// bolt_ws_message_rate_limit(server, rate) → set per-client WS message rate limit (msgs/sec, 0=disable)
-ring_func!(bolt_ws_message_rate_limit, |p| {
+bolt_func!(bolt_ws_message_rate_limit, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -1264,7 +1264,7 @@ ring_func!(bolt_ws_message_rate_limit, |p| {
 });
 
 /// bolt_ws_event_abort(server) → abort current WS event from before middleware
-ring_func!(bolt_ws_event_abort, |p| {
+bolt_func!(bolt_ws_event_abort, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -1284,7 +1284,7 @@ ring_func!(bolt_ws_event_abort, |p| {
 });
 
 /// bolt_ws_dropped_count(server) → number of dropped WS messages
-ring_func!(bolt_ws_dropped_count, |p| {
+bolt_func!(bolt_ws_dropped_count, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 

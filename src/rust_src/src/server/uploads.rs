@@ -17,9 +17,8 @@
 )]
 use ring_lang_rs::{
     ring_api_getcpointer, ring_check_cpointer, ring_check_number, ring_check_paracount,
-    ring_check_string, ring_error, ring_func, ring_get_number, ring_get_string,
-    ring_list_adddouble, ring_list_addstring_str, ring_list_newlist, ring_new_list, ring_ret_list,
-    ring_ret_number,
+    ring_check_string, ring_error, ring_get_number, ring_get_string, ring_list_adddouble,
+    ring_list_addstring_str, ring_list_newlist, ring_new_list, ring_ret_list, ring_ret_number,
 };
 
 use crate::HTTP_SERVER_TYPE;
@@ -57,7 +56,7 @@ macro_rules! add_file_to_list {
 }
 
 /// bolt_req_files_count(server) → number of uploaded files
-ring_func!(bolt_req_files_count, |p| {
+bolt_func!(bolt_req_files_count, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -80,7 +79,7 @@ ring_func!(bolt_req_files_count, |p| {
 });
 
 /// bolt_req_file(server, index) → Ring list [:name, :field, :type, :size]
-ring_func!(bolt_req_file, |p| {
+bolt_func!(bolt_req_file, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -119,7 +118,7 @@ ring_func!(bolt_req_file, |p| {
 });
 
 /// bolt_req_files(server) → Ring list of file lists
-ring_func!(bolt_req_files, |p| {
+bolt_func!(bolt_req_files, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -147,7 +146,7 @@ ring_func!(bolt_req_files, |p| {
 });
 
 /// bolt_req_file_by_field(server, field_name) → Ring list for first matching file
-ring_func!(bolt_req_file_by_field, |p| {
+bolt_func!(bolt_req_file_by_field, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -191,11 +190,13 @@ enum UploadWriteError {
 /// Write `data` to `target`, refusing to follow a symlink at the target.
 ///
 /// The parent directory is canonicalized and confined by the caller, but
-/// that does not stop a symlink planted AT the final file name from
-/// redirecting the write outside the working directory. Refuse symlink
-/// targets outright. Residual race: a
-/// component swapped between this check and the open still wins; that
-/// needs write access to the working directory itself.
+/// that does not stop a symlink planted at the final file name from
+/// redirecting the write outside the working directory. The target is
+/// checked for being a symlink before opening, and on Unix the file is
+/// also opened in a way that makes the kernel refuse a symlink at open
+/// time, so a symlink swapped in after the check is still refused
+/// instead of followed. On Windows the opened file is checked for
+/// being a reparse point before any bytes are written.
 fn write_upload(target: &std::path::Path, data: &[u8]) -> Result<(), UploadWriteError> {
     use std::io::Write;
     if target
@@ -204,17 +205,52 @@ fn write_upload(target: &std::path::Path, data: &[u8]) -> Result<(), UploadWrite
     {
         return Err(UploadWriteError::Symlink);
     }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(target)
-        .and_then(|mut f| f.write_all(data))
-        .map_err(|_| UploadWriteError::Io)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(not(windows))]
+    opts.truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the link itself instead of following it, so the check
+        // below can refuse reparse points before writing.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = match opts.open(target) {
+        Ok(f) => f,
+        Err(e) => {
+            #[cfg(unix)]
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                return Err(UploadWriteError::Symlink);
+            }
+            #[cfg(not(unix))]
+            let _ = e;
+            return Err(UploadWriteError::Io);
+        }
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let is_reparse = file
+            .metadata()
+            .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0);
+        if is_reparse {
+            return Err(UploadWriteError::Symlink);
+        }
+        file.set_len(0).map_err(|_| UploadWriteError::Io)?;
+    }
+    file.write_all(data).map_err(|_| UploadWriteError::Io)
 }
 
 /// bolt_req_file_save(server, index, path) → 1 on success
-ring_func!(bolt_req_file_save, |p| {
+bolt_func!(bolt_req_file_save, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -369,6 +405,64 @@ mod tests {
             Err(UploadWriteError::Symlink)
         ));
         assert!(!missing.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_upload_swap_race_never_follows_symlink() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("bolt-upload-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside.txt");
+        let target = dir.join("target.txt");
+        std::fs::write(&outside, b"original").unwrap();
+        std::fs::write(&target, b"regular").unwrap();
+
+        // Swap the target between a regular file and a symlink to the
+        // outside file as fast as possible while writes run below.
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let stop = Arc::clone(&stop);
+            let target = target.clone();
+            let outside = outside.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::remove_file(&target);
+                    let _ = std::fs::write(&target, b"regular");
+                    let _ = std::fs::remove_file(&target);
+                    let _ = std::os::unix::fs::symlink(&outside, &target);
+                }
+            })
+        };
+
+        let mut successes = 0usize;
+        let mut refusals = 0usize;
+        for _ in 0..2000 {
+            match write_upload(&target, b"pwned") {
+                Ok(()) => successes += 1,
+                Err(UploadWriteError::Symlink) => refusals += 1,
+                Err(UploadWriteError::Io) => {}
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+
+        assert!(
+            successes > 0,
+            "expected some writes to land on the regular file"
+        );
+        assert!(
+            refusals > 0,
+            "expected some writes to be refused as symlinks"
+        );
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"original",
+            "outside file must never be written through the symlink"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

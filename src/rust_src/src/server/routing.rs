@@ -31,7 +31,7 @@ use actix_web::{HttpRequest, HttpResponse, web};
 use governor::{Quota, RateLimiter};
 use ring_lang_rs::{
     ring_api_getcpointer, ring_check_cpointer, ring_check_paracount, ring_check_string, ring_error,
-    ring_func, ring_get_string, ring_ret_number,
+    ring_get_string, ring_ret_number,
 };
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -625,7 +625,7 @@ where
 }
 
 /// bolt_route(server, method, path, handler_name) → register HTTP route
-ring_func!(bolt_route, |p| {
+bolt_func!(bolt_route, |p| {
     ring_check_paracount!(p, 4);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);

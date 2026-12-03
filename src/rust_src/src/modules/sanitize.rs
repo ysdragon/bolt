@@ -24,7 +24,7 @@
 use ring_lang_rs::*;
 
 /// bolt_sanitize_html(input) → string (strips dangerous tags, keeps safe ones)
-ring_func!(bolt_sanitize_html, |p| {
+bolt_func!(bolt_sanitize_html, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let input = ring_get_string!(p, 1);
@@ -33,7 +33,7 @@ ring_func!(bolt_sanitize_html, |p| {
 });
 
 /// bolt_sanitize_strict(input) → string (strips ALL HTML)
-ring_func!(bolt_sanitize_strict, |p| {
+bolt_func!(bolt_sanitize_strict, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let input = ring_get_string!(p, 1);
@@ -84,7 +84,7 @@ pub(crate) fn bolt_escape_js_dq_str(input: &str) -> String {
 }
 
 /// bolt_escape_html(input) → string (escapes for HTML body context)
-ring_func!(bolt_escape_html, |p| {
+bolt_func!(bolt_escape_html, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let input = ring_get_string!(p, 1);
@@ -93,7 +93,7 @@ ring_func!(bolt_escape_html, |p| {
 });
 
 /// bolt_escape_attr(input) → string (safe for HTML attribute values, including unquoted)
-ring_func!(bolt_escape_attr, |p| {
+bolt_func!(bolt_escape_attr, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let input = ring_get_string!(p, 1);
@@ -102,7 +102,7 @@ ring_func!(bolt_escape_attr, |p| {
 });
 
 /// bolt_escape_js(input) → string (safe for single- or double-quoted JavaScript string literals; NOT for backtick template literals)
-ring_func!(bolt_escape_js, |p| {
+bolt_func!(bolt_escape_js, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let input = ring_get_string!(p, 1);
@@ -111,7 +111,7 @@ ring_func!(bolt_escape_js, |p| {
 });
 
 /// bolt_escape_js_dq(input) → string (safe for single- or double-quoted JavaScript string literals; NOT for backtick template literals)
-ring_func!(bolt_escape_js_dq, |p| {
+bolt_func!(bolt_escape_js_dq, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let input = ring_get_string!(p, 1);
@@ -120,7 +120,7 @@ ring_func!(bolt_escape_js_dq, |p| {
 });
 
 /// bolt_escape_url(input) → string (URL-encode for safe embedding in URL query values)
-ring_func!(bolt_escape_url, |p| {
+bolt_func!(bolt_escape_url, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let input = ring_get_string!(p, 1);

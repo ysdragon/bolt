@@ -207,7 +207,7 @@ fn aes_decrypt_bytes(combined: &[u8], key_str: &str) -> Result<Vec<u8>, String> 
 /// Argon2 stretching entirely and is used as the raw AES key. A 32-byte
 /// user password therefore gets no KDF work factor; pass a password of any
 /// other length (or a real random 32-byte key) instead.
-ring_func!(bolt_aes_encrypt, |p| {
+bolt_func!(bolt_aes_encrypt, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -230,7 +230,7 @@ ring_func!(bolt_aes_encrypt, |p| {
 ///
 /// Reads the salt prefix when the key is a string key (see `bolt_aes_encrypt`).
 /// Raises an error on invalid base64, wrong key, or corrupted data.
-ring_func!(bolt_aes_decrypt, |p| {
+bolt_func!(bolt_aes_decrypt, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -257,7 +257,7 @@ ring_func!(bolt_aes_decrypt, |p| {
 });
 
 /// bolt_hmac_sha256(message, key) → string (hex)
-ring_func!(bolt_hmac_sha256, |p| {
+bolt_func!(bolt_hmac_sha256, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -275,7 +275,7 @@ ring_func!(bolt_hmac_sha256, |p| {
 });
 
 /// bolt_hmac_verify(message, key, signature_hex) → 0/1
-ring_func!(bolt_hmac_verify, |p| {
+bolt_func!(bolt_hmac_verify, |p| {
     ring_check_paracount!(p, 3);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);

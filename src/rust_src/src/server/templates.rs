@@ -8,8 +8,7 @@
 #![expect(clippy::as_conversions, reason = "Ring FFI uses raw C pointers")]
 use ring_lang_rs::{
     ring_api_getcpointer, ring_api_getlist, ring_check_cpointer, ring_check_list,
-    ring_check_paracount, ring_check_string, ring_error, ring_func, ring_get_string,
-    ring_ret_string,
+    ring_check_paracount, ring_check_string, ring_error, ring_get_string, ring_ret_string,
 };
 
 use crate::HTTP_SERVER_TYPE;
@@ -19,7 +18,7 @@ use super::HttpServer;
 use crate::modules::json::ring_list_to_json;
 
 /// bolt_render_template(server, template, data) → render template string with MiniJinja
-ring_func!(bolt_render_template, |p| {
+bolt_func!(bolt_render_template, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -66,11 +65,127 @@ ring_func!(bolt_render_template, |p| {
     }
 });
 
+/// Validate an include name and split it into path components.
+///
+/// Returns `None` when the name is empty, contains a NUL byte, is
+/// absolute, or contains a parent-directory component. Only real `..`
+/// components are rejected, so a name like "my..partial.html" is fine.
+fn include_components(name: &str) -> Option<Vec<std::ffi::OsString>> {
+    if name.contains('\0') {
+        return None;
+    }
+    let name_path = std::path::Path::new(name);
+    if name_path.is_absolute() {
+        return None;
+    }
+    let mut components = Vec::new();
+    for component in name_path.components() {
+        match component {
+            std::path::Component::Normal(part) => components.push(part.to_os_string()),
+            // A leading "./" names the base directory itself; skip it.
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if components.is_empty() {
+        None
+    } else {
+        Some(components)
+    }
+}
+
+/// Open the template base directory for include lookups.
+///
+/// An empty base (a bare template filename) means the current
+/// directory. Returns `None` when the directory cannot be opened, in
+/// which case includes are disabled rather than allowed.
+#[cfg(unix)]
+fn open_include_base(dir: &std::path::Path) -> Option<std::fs::File> {
+    if dir.as_os_str().is_empty() {
+        std::fs::File::open(".").ok()
+    } else {
+        std::fs::File::open(dir).ok()
+    }
+}
+
+/// Open one path component relative to an open directory descriptor.
+///
+/// The caller passes flags that include `O_NOFOLLOW`, so a symlink at
+/// this component makes the open fail instead of being followed.
+#[cfg(unix)]
+fn openat_nofollow(
+    dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::OsStr,
+    flags: libc::c_int,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let c_name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: c_name is a valid NUL-terminated string that lives for
+    // the whole call, dir_fd is an open directory descriptor owned by
+    // the caller, and flags contains no creation flags, so openat
+    // ignores the mode argument.
+    let fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is a fresh descriptor just returned by openat and is
+    // not owned by anyone else, so wrapping it in a File is sound.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Read an include file by walking its components from the open base
+/// directory, refusing to follow any symlink along the way.
+///
+/// Each component is opened relative to the previous directory
+/// descriptor with `O_NOFOLLOW`, so a component swapped for a symlink
+/// at any moment is refused by the kernel instead of followed, and
+/// the file that gets read is the file that was opened. Returns
+/// `None` for an invalid name, a missing file, a symlink anywhere in
+/// the path, or a final component that is not a regular file.
+#[cfg(unix)]
+fn read_confined_include(base: &std::fs::File, name: &str) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+
+    let components = include_components(name)?;
+    let mut current: Option<std::fs::File> = None;
+    for (index, component) in components.iter().enumerate() {
+        let is_last = index + 1 == components.len();
+        let parent_fd = match &current {
+            Some(dir) => dir.as_raw_fd(),
+            None => base.as_raw_fd(),
+        };
+        let flags = if is_last {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
+        } else {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY
+        };
+        let file = openat_nofollow(parent_fd, component, flags).ok()?;
+        if is_last {
+            // Only regular files are templates. This also keeps a
+            // FIFO or device from blocking or feeding the render.
+            if !file.metadata().ok()?.is_file() {
+                return None;
+            }
+            let mut file = file;
+            let mut content = String::new();
+            file.read_to_string(&mut content).ok()?;
+            return Some(content);
+        }
+        current = Some(file);
+    }
+    None
+}
+
 /// Canonicalize a template's base directory for include confinement.
 ///
-/// A bare filename ("page.html") has an empty parent
-/// dir, and `Path::new("").canonicalize()` fails, which used to disable
-/// every include silently. Treat the empty parent as ".".
+/// A bare filename ("page.html") has an empty parent dir, and
+/// `Path::new("").canonicalize()` fails, which would disable every
+/// include silently. Treat the empty parent as ".".
+#[cfg(not(unix))]
 fn canonical_base_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     if dir.as_os_str().is_empty() {
         std::path::Path::new(".").canonicalize().ok()
@@ -79,50 +194,51 @@ fn canonical_base_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     }
 }
 
-/// Resolve a template include name inside `canonical_dir`, or `None` when
-/// the name is absolute, traverses upward, contains NUL, does not exist,
-/// or resolves (via symlinks) outside the base directory.
+/// Resolve a template include name inside `canonical_dir`, or `None`
+/// when the name is absolute, traverses upward, contains NUL, does
+/// not exist, or resolves (via symlinks) outside the base directory.
 ///
-/// Residual race: canonicalize-then-open by pathname
-/// leaves a TOCTOU window if a component of the resolved path is swapped
-/// for a symlink between check and read. Exploiting it needs write access
-/// to the template tree, so templates are treated as trusted input; the
-/// confinement guards against template-author mistakes and include-name
-/// injection, not a hostile filesystem.
+/// This is the fallback for platforms without openat. It checks the
+/// canonicalized path and then opens it by name, so a component
+/// swapped for a symlink between the check and the open could still
+/// escape the base directory. Exploiting that needs write access to
+/// the template tree, so templates are treated as trusted input; the
+/// confinement guards against template-author mistakes and
+/// include-name injection, not a hostile filesystem.
+#[cfg(not(unix))]
 fn confined_include_path(
     dir: &std::path::Path,
     canonical_dir: &std::path::Path,
     name: &str,
 ) -> Option<std::path::PathBuf> {
-    // Component check instead of a ".." substring
-    // test (which rejected legitimate names like "my..partial.html").
-    let name_path = std::path::Path::new(name);
-    if name.contains('\0')
-        || name_path.is_absolute()
-        || name_path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-    {
-        return None;
+    let components = include_components(name)?;
+    let mut candidate = dir.to_path_buf();
+    for component in &components {
+        candidate.push(component);
     }
-    let resolved = dir.join(name).canonicalize().ok()?;
+    let resolved = candidate.canonicalize().ok()?;
     resolved.starts_with(canonical_dir).then_some(resolved)
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(unix))]
     use super::{canonical_base_dir, confined_include_path};
+    #[cfg(unix)]
+    use super::{open_include_base, read_confined_include};
     use std::path::Path;
 
+    #[cfg(not(unix))]
     #[test]
     fn test_bare_filename_base_dir_is_cwd() {
-        // Regression: Path::new("").canonicalize() fails;
-        // the empty parent of a bare filename must resolve to ".".
+        // Path::new("").canonicalize() fails; the empty parent of a
+        // bare filename must resolve to ".".
         let base = canonical_base_dir(Path::new("")).expect("empty dir must canonicalize");
         let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
         assert_eq!(base, cwd);
     }
 
+    #[cfg(not(unix))]
     #[test]
     fn test_confined_include_path() {
         let dir = std::env::temp_dir().join(format!("bolt-template-test-{}", std::process::id()));
@@ -145,10 +261,168 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bare_filename_base_dir_opens() {
+        // A bare filename has an empty parent dir; the base must open
+        // as the current directory instead of disabling includes.
+        assert!(open_include_base(Path::new("")).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_confined_include() {
+        let dir = std::env::temp_dir().join(format!("bolt-template-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("partial.html"), "x").unwrap();
+        std::fs::write(dir.join("my..partial.html"), "y").unwrap();
+        let base = open_include_base(&dir).unwrap();
+
+        // Plain include resolves inside the base and reads its content.
+        assert_eq!(
+            read_confined_include(&base, "partial.html").as_deref(),
+            Some("x")
+        );
+        // ".." as a substring is not traversal.
+        assert_eq!(
+            read_confined_include(&base, "my..partial.html").as_deref(),
+            Some("y")
+        );
+        // Traversal, absolute and NUL names are rejected.
+        assert!(read_confined_include(&base, "../secret").is_none());
+        assert!(read_confined_include(&base, "sub/../../secret").is_none());
+        assert!(read_confined_include(&base, "/etc/passwd").is_none());
+        assert!(read_confined_include(&base, "a\0b").is_none());
+        // Missing file resolves to None (not-found), not an escape.
+        assert!(read_confined_include(&base, "missing.html").is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_confined_include_nested() {
+        let dir = std::env::temp_dir().join(format!("bolt-template-nested-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("partial.html"), "nested").unwrap();
+        let base = open_include_base(&dir).unwrap();
+
+        // A plain nested include without symlinks still resolves and
+        // reads the correct content.
+        assert_eq!(
+            read_confined_include(&base, "sub/partial.html").as_deref(),
+            Some("nested")
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_confined_include_symlink_inside_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("bolt-template-symlink-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("real.html"), "real").unwrap();
+        std::os::unix::fs::symlink(dir.join("real.html"), dir.join("link.html")).unwrap();
+        let base = open_include_base(&dir).unwrap();
+
+        // A symlink inside the base pointing at another file inside
+        // the base must be refused: symlinks are never followed for
+        // includes, even when the target stays inside the base.
+        assert!(read_confined_include(&base, "link.html").is_none());
+        // The real file itself still resolves.
+        assert_eq!(
+            read_confined_include(&base, "real.html").as_deref(),
+            Some("real")
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_confined_include_symlinked_dir_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("bolt-template-linkdir-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("partial.html"), "nested").unwrap();
+        std::os::unix::fs::symlink(dir.join("sub"), dir.join("link")).unwrap();
+        let base = open_include_base(&dir).unwrap();
+
+        // A symlinked intermediate directory component must be
+        // refused, even when it points back inside the base.
+        assert!(read_confined_include(&base, "link/partial.html").is_none());
+        // The real directory path still resolves.
+        assert_eq!(
+            read_confined_include(&base, "sub/partial.html").as_deref(),
+            Some("nested")
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_confined_include_swap_race_never_escapes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("bolt-template-race-{}", std::process::id()));
+        let outside = dir.join("outside");
+        let base_dir = dir.join("base");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::write(outside.join("partial.html"), "outside").unwrap();
+        let link = base_dir.join("link");
+        std::fs::create_dir_all(&link).unwrap();
+        std::fs::write(link.join("partial.html"), "inside").unwrap();
+        let base = open_include_base(&base_dir).unwrap();
+
+        // Swap the intermediate component between a real directory
+        // and a symlink to the outside directory as fast as possible
+        // while includes are read below.
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::remove_dir_all(&link);
+                    let _ = std::fs::create_dir_all(&link);
+                    // Write via a rename so readers only ever see the
+                    // complete file or no file, never a half-written one.
+                    let _ = std::fs::write(link.join("partial.tmp"), "inside");
+                    let _ = std::fs::rename(link.join("partial.tmp"), link.join("partial.html"));
+                    let _ = std::fs::remove_dir_all(&link);
+                    let _ = std::os::unix::fs::symlink(&outside, &link);
+                }
+            })
+        };
+
+        let mut inside_reads = 0usize;
+        for _ in 0..2000 {
+            match read_confined_include(&base, "link/partial.html").as_deref() {
+                Some("inside") => inside_reads += 1,
+                Some(other) => {
+                    panic!("include escaped the base directory: read {other:?}")
+                }
+                None => {}
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+
+        assert!(
+            inside_reads > 0,
+            "expected some reads to land on the real directory"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// bolt_render_file(server, filepath, data) → render template file with MiniJinja
-ring_func!(bolt_render_file, |p| {
+bolt_func!(bolt_render_file, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -271,20 +545,34 @@ ring_func!(bolt_render_file, |p| {
     // extension allowlist missed .jinja2 (and any unknown extension),
     // silently serving unescaped user data. Matches bolt_render_template.
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
-    let dir_clone = dir.clone();
-    // Confine includes to the template's own directory
-    // (see confined_include_path). A non-canonicalizable base disables
-    // includes instead of allowing them.
-    let canonical_dir = canonical_base_dir(&dir);
-    env.set_loader(move |name| {
-        let Some(ref cdir) = canonical_dir else {
-            return Ok(None);
-        };
-        match confined_include_path(&dir_clone, cdir, name) {
-            Some(resolved) => Ok(std::fs::read_to_string(resolved).ok()),
-            None => Ok(None),
-        }
-    });
+    // Confine includes to the template's own directory. When the
+    // base directory cannot be opened, includes are disabled instead
+    // of allowed. On Unix each include is opened by walking from the
+    // base directory descriptor without following symlinks; elsewhere
+    // the canonicalized path is checked for containment first.
+    #[cfg(unix)]
+    {
+        let include_base = open_include_base(&dir);
+        env.set_loader(move |name| {
+            Ok(include_base
+                .as_ref()
+                .and_then(|base| read_confined_include(base, name)))
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        let dir_clone = dir.clone();
+        let canonical_dir = canonical_base_dir(&dir);
+        env.set_loader(move |name| {
+            let Some(ref cdir) = canonical_dir else {
+                return Ok(None);
+            };
+            match confined_include_path(&dir_clone, cdir, name) {
+                Some(resolved) => Ok(std::fs::read_to_string(resolved).ok()),
+                None => Ok(None),
+            }
+        });
+    }
 
     if let Err(e) = env.add_template(template_name, &template_str) {
         ring_error!(p, &format!("Template error: {e}"));

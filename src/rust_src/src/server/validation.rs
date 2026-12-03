@@ -12,7 +12,7 @@
 use super::HttpServer;
 use crate::HTTP_SERVER_TYPE;
 use ring_lang_rs::{
-    ring_api_getcpointer, ring_check_cpointer, ring_check_paracount, ring_check_string, ring_func,
+    ring_api_getcpointer, ring_check_cpointer, ring_check_paracount, ring_check_string,
     ring_get_string, ring_ret_number, ring_ret_string,
 };
 use std::collections::HashMap;
@@ -58,7 +58,7 @@ fn compile_cached_regex(pattern: &str) -> Option<regex::Regex> {
 // ========================================
 
 /// bolt_validate_json(json_str, schema_str) → 1 if valid, 0 if not
-ring_func!(bolt_validate_json, |p| {
+bolt_func!(bolt_validate_json, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -89,7 +89,7 @@ ring_func!(bolt_validate_json, |p| {
 });
 
 /// bolt_validate_json_errors(json_str, schema_str) → JSON array of errors
-ring_func!(bolt_validate_json_errors, |p| {
+bolt_func!(bolt_validate_json_errors, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -134,7 +134,7 @@ ring_func!(bolt_validate_json_errors, |p| {
 // ========================================
 
 /// bolt_validate_param(server, param_name, regex_pattern) → validate a route param against regex
-ring_func!(bolt_validate_param, |p| {
+bolt_func!(bolt_validate_param, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -173,7 +173,7 @@ ring_func!(bolt_validate_param, |p| {
 });
 
 /// bolt_validate_regex(value, regex_pattern) → validate any string against regex
-ring_func!(bolt_validate_regex, |p| {
+bolt_func!(bolt_validate_regex, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);

@@ -25,7 +25,7 @@ use cookie::Cookie;
 use futures_util::StreamExt;
 use ipnetwork::IpNetwork;
 use ring_lang_rs::{
-    ring_api_getcpointer, ring_check_cpointer, ring_check_paracount, ring_check_string, ring_func,
+    ring_api_getcpointer, ring_check_cpointer, ring_check_paracount, ring_check_string,
     ring_get_string, ring_list_addstring_str, ring_new_list, ring_ret_list, ring_ret_string,
 };
 use std::borrow::Cow;
@@ -740,7 +740,7 @@ pub(crate) async fn handle_request(
 // ========================================
 
 /// bolt_req_method(server) → string
-ring_func!(bolt_req_method, |p| {
+bolt_func!(bolt_req_method, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -764,7 +764,7 @@ ring_func!(bolt_req_method, |p| {
 /// bolt_req_request_id(server) → string (process-tagged counter hex by
 /// default; UUIDv4 when `requestIdUuid()` was set before listen). Always
 /// matches the `X-Request-Id` response header.
-ring_func!(bolt_req_request_id, |p| {
+bolt_func!(bolt_req_request_id, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -786,7 +786,7 @@ ring_func!(bolt_req_request_id, |p| {
 });
 
 /// bolt_req_path(server) → string
-ring_func!(bolt_req_path, |p| {
+bolt_func!(bolt_req_path, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -808,7 +808,7 @@ ring_func!(bolt_req_path, |p| {
 });
 
 /// bolt_req_uri(server) → string
-ring_func!(bolt_req_uri, |p| {
+bolt_func!(bolt_req_uri, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -830,7 +830,7 @@ ring_func!(bolt_req_uri, |p| {
 });
 
 /// bolt_req_param(server, name) → string
-ring_func!(bolt_req_param, |p| {
+bolt_func!(bolt_req_param, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -856,7 +856,7 @@ ring_func!(bolt_req_param, |p| {
 });
 
 /// bolt_req_query(server, name) → string
-ring_func!(bolt_req_query, |p| {
+bolt_func!(bolt_req_query, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -886,7 +886,7 @@ ring_func!(bolt_req_query, |p| {
 });
 
 /// bolt_req_query_all(server, name) → list of all values for query param
-ring_func!(bolt_req_query_all, |p| {
+bolt_func!(bolt_req_query_all, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -916,7 +916,7 @@ ring_func!(bolt_req_query_all, |p| {
 });
 
 /// bolt_req_header(server, name) → string
-ring_func!(bolt_req_header, |p| {
+bolt_func!(bolt_req_header, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -947,7 +947,7 @@ ring_func!(bolt_req_header, |p| {
 
 /// bolt_req_body(server) → string (lossy UTF-8: binary bytes replaced with U+FFFD)
 /// For binary-safe access, use bolt_req_body_base64 instead.
-ring_func!(bolt_req_body, |p| {
+bolt_func!(bolt_req_body, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -970,7 +970,7 @@ ring_func!(bolt_req_body, |p| {
 });
 
 /// bolt_req_body_base64(server) → string (base64 encoded, binary-safe)
-ring_func!(bolt_req_body_base64, |p| {
+bolt_func!(bolt_req_body_base64, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -994,7 +994,7 @@ ring_func!(bolt_req_body_base64, |p| {
 });
 
 /// bolt_req_form_field(server, name) → value from form body (urlencoded or multipart)
-ring_func!(bolt_req_form_field, |p| {
+bolt_func!(bolt_req_form_field, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -1024,7 +1024,7 @@ ring_func!(bolt_req_form_field, |p| {
 });
 
 /// bolt_req_form_field_all(server, name) → list of all values for form field
-ring_func!(bolt_req_form_field_all, |p| {
+bolt_func!(bolt_req_form_field_all, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -1053,7 +1053,7 @@ ring_func!(bolt_req_form_field_all, |p| {
 });
 
 /// bolt_req_client_ip(server) → client IP string
-ring_func!(bolt_req_client_ip, |p| {
+bolt_func!(bolt_req_client_ip, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -1075,7 +1075,7 @@ ring_func!(bolt_req_client_ip, |p| {
 });
 
 /// bolt_req_cookie(server, name) → cookie value
-ring_func!(bolt_req_cookie, |p| {
+bolt_func!(bolt_req_cookie, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);

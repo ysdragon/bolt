@@ -16,7 +16,7 @@
 )]
 use ring_lang_rs::{
     ring_api_getcpointer, ring_api_paracount, ring_check_cpointer, ring_check_number,
-    ring_check_paracount, ring_check_paracount_range, ring_check_string, ring_error, ring_func,
+    ring_check_paracount, ring_check_paracount_range, ring_check_string, ring_error,
     ring_get_number, ring_get_string, ring_ret_number, ring_ret_string,
 };
 
@@ -56,7 +56,7 @@ impl Expiry<String, (String, u64)> for BoltCacheExpiry {
 }
 
 /// bolt_cache_set(server, key, value, ttl_seconds) → cache a value
-ring_func!(bolt_cache_set, |p| {
+bolt_func!(bolt_cache_set, |p| {
     ring_check_paracount_range!(p, 3, 4);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -103,7 +103,7 @@ ring_func!(bolt_cache_set, |p| {
 });
 
 /// bolt_cache_get(server, key) → cached value or empty string
-ring_func!(bolt_cache_get, |p| {
+bolt_func!(bolt_cache_get, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -131,7 +131,7 @@ ring_func!(bolt_cache_get, |p| {
 });
 
 /// bolt_cache_delete(server, key) → remove from cache
-ring_func!(bolt_cache_delete, |p| {
+bolt_func!(bolt_cache_delete, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -156,7 +156,7 @@ ring_func!(bolt_cache_delete, |p| {
 });
 
 /// bolt_cache_clear(server) → clear all cache
-ring_func!(bolt_cache_clear, |p| {
+bolt_func!(bolt_cache_clear, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 

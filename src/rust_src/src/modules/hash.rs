@@ -36,7 +36,7 @@ use scrypt::password_hash::{PasswordHasher as ScryptHasher, PasswordVerifier as 
 use scrypt::phc::PasswordHash as ScryptPasswordHash;
 
 /// bolt_hash_argon2(password) → string — hash with argon2id, return PHC string
-ring_func!(bolt_hash_argon2, |p| {
+bolt_func!(bolt_hash_argon2, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
 
@@ -53,7 +53,7 @@ ring_func!(bolt_hash_argon2, |p| {
 });
 
 /// bolt_verify_argon2(password, hash) → number (0/1)
-ring_func!(bolt_verify_argon2, |p| {
+bolt_func!(bolt_verify_argon2, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -78,7 +78,7 @@ ring_func!(bolt_verify_argon2, |p| {
 });
 
 /// bolt_hash_bcrypt(password) → string — hash with bcrypt (default cost)
-ring_func!(bolt_hash_bcrypt, |p| {
+bolt_func!(bolt_hash_bcrypt, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
 
@@ -96,7 +96,7 @@ ring_func!(bolt_hash_bcrypt, |p| {
 });
 
 /// bolt_verify_bcrypt(password, hash) → number (0/1)
-ring_func!(bolt_verify_bcrypt, |p| {
+bolt_func!(bolt_verify_bcrypt, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -119,7 +119,7 @@ ring_func!(bolt_verify_bcrypt, |p| {
 });
 
 /// bolt_hash_scrypt(password) → string — hash with scrypt
-ring_func!(bolt_hash_scrypt, |p| {
+bolt_func!(bolt_hash_scrypt, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
 
@@ -135,7 +135,7 @@ ring_func!(bolt_hash_scrypt, |p| {
 });
 
 /// bolt_verify_scrypt(password, hash) → number (0/1)
-ring_func!(bolt_verify_scrypt, |p| {
+bolt_func!(bolt_verify_scrypt, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);

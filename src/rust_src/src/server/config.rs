@@ -19,7 +19,7 @@ use ipnetwork::IpNetwork;
 use ring_lang_rs::{
     ring_api_getcpointer, ring_api_isnumber, ring_api_paracount, ring_check_cpointer,
     ring_check_number, ring_check_paracount, ring_check_paracount_range, ring_check_string,
-    ring_error, ring_func, ring_get_number, ring_get_string, ring_ret_number,
+    ring_error, ring_get_number, ring_get_string, ring_ret_number,
 };
 
 use super::HttpServer;
@@ -119,7 +119,7 @@ pub(crate) fn valid_port(p: f64) -> bool {
 }
 
 /// bolt_set_host(server, host) → set IP address to listen on
-ring_func!(bolt_set_host, |p| {
+bolt_func!(bolt_set_host, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -141,7 +141,7 @@ ring_func!(bolt_set_host, |p| {
 });
 
 /// bolt_cors(server, enabled) → enable/disable CORS
-ring_func!(bolt_cors, |p| {
+bolt_func!(bolt_cors, |p| {
     ring_check_paracount_range!(p, 1, 2);
     ring_check_cpointer!(p, 1);
 
@@ -167,7 +167,7 @@ ring_func!(bolt_cors, |p| {
 });
 
 /// bolt_cors_origin(server, origin) → add allowed origin
-ring_func!(bolt_cors_origin, |p| {
+bolt_func!(bolt_cors_origin, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -197,7 +197,7 @@ ring_func!(bolt_cors_origin, |p| {
 // ========================================
 
 /// bolt_compression(server, enabled) → enable/disable gzip compression
-ring_func!(bolt_compression, |p| {
+bolt_func!(bolt_compression, |p| {
     ring_check_paracount_range!(p, 1, 2);
     ring_check_cpointer!(p, 1);
 
@@ -223,7 +223,7 @@ ring_func!(bolt_compression, |p| {
 });
 
 /// bolt_tls(server, cert_path, key_path) → enable HTTPS
-ring_func!(bolt_tls, |p| {
+bolt_func!(bolt_tls, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -262,7 +262,7 @@ ring_func!(bolt_tls, |p| {
 
 /// bolt_set_timeout(server, ms) → set the handler deadline. Actix's
 /// request-read timeout follows this value, capped at 60s in run.rs.
-ring_func!(bolt_set_timeout, |p| {
+bolt_func!(bolt_set_timeout, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -299,7 +299,7 @@ ring_func!(bolt_set_timeout, |p| {
 });
 
 /// bolt_set_body_limit(server, bytes) → set max body size
-ring_func!(bolt_set_body_limit, |p| {
+bolt_func!(bolt_set_body_limit, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -332,7 +332,7 @@ ring_func!(bolt_set_body_limit, |p| {
 });
 
 /// bolt_set_multipart_field_count_limit(server, max_fields) → set max multipart fields
-ring_func!(bolt_set_multipart_field_count_limit, |p| {
+bolt_func!(bolt_set_multipart_field_count_limit, |p| {
     // Multipart limits are copied into AppState at listen time; changing
     // them while the server runs would silently have no effect.
     if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -373,7 +373,7 @@ ring_func!(bolt_set_multipart_field_count_limit, |p| {
 });
 
 /// bolt_set_multipart_field_size_limit(server, bytes) → set max bytes per multipart field
-ring_func!(bolt_set_multipart_field_size_limit, |p| {
+bolt_func!(bolt_set_multipart_field_size_limit, |p| {
     // Multipart limits are copied into AppState at listen time; changing
     // them while the server runs would silently have no effect.
     if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -414,7 +414,7 @@ ring_func!(bolt_set_multipart_field_size_limit, |p| {
 });
 
 /// bolt_set_session_capacity(server, max_entries) → set session cache max capacity
-ring_func!(bolt_set_session_capacity, |p| {
+bolt_func!(bolt_set_session_capacity, |p| {
     // Refuse post-start reconfiguration.
     if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
         ring_error!(
@@ -453,7 +453,7 @@ ring_func!(bolt_set_session_capacity, |p| {
 });
 
 /// bolt_force_secure_cookies(server, enabled) → force Secure flag on session cookies even without TLS
-ring_func!(bolt_force_secure_cookies, |p| {
+bolt_func!(bolt_force_secure_cookies, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -477,7 +477,7 @@ ring_func!(bolt_force_secure_cookies, |p| {
 /// bolt_request_id_uuid(server, enabled) → use UUIDv4 X-Request-Id values
 /// (globally unique across processes/restarts) instead of the default
 /// cheap hex counter. Pre-listen configuration only.
-ring_func!(bolt_request_id_uuid, |p| {
+bolt_func!(bolt_request_id_uuid, |p| {
     // Refuse post-start reconfiguration.
     if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
         ring_error!(
@@ -507,7 +507,7 @@ ring_func!(bolt_request_id_uuid, |p| {
 });
 
 /// bolt_set_session_ttl(server, seconds) → set session TTL in seconds
-ring_func!(bolt_set_session_ttl, |p| {
+bolt_func!(bolt_set_session_ttl, |p| {
     // Refuse post-start reconfiguration.
     if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
         ring_error!(
@@ -546,7 +546,7 @@ ring_func!(bolt_set_session_ttl, |p| {
 });
 
 /// bolt_set_cache_capacity(server, max_entries) → set cache max capacity
-ring_func!(bolt_set_cache_capacity, |p| {
+bolt_func!(bolt_set_cache_capacity, |p| {
     // Refuse post-start reconfiguration.
     if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
         ring_error!(
@@ -585,7 +585,7 @@ ring_func!(bolt_set_cache_capacity, |p| {
 });
 
 /// bolt_set_cache_ttl(server, seconds) → set cache default TTL in seconds
-ring_func!(bolt_set_cache_ttl, |p| {
+bolt_func!(bolt_set_cache_ttl, |p| {
     // Refuse post-start reconfiguration.
     if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
         ring_error!(
@@ -624,7 +624,7 @@ ring_func!(bolt_set_cache_ttl, |p| {
 });
 
 /// bolt_ip_whitelist(server, ip) → add IP to whitelist
-ring_func!(bolt_ip_whitelist, |p| {
+bolt_func!(bolt_ip_whitelist, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -652,7 +652,7 @@ ring_func!(bolt_ip_whitelist, |p| {
 });
 
 /// bolt_ip_blacklist(server, ip) → add IP to blacklist
-ring_func!(bolt_ip_blacklist, |p| {
+bolt_func!(bolt_ip_blacklist, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -680,7 +680,7 @@ ring_func!(bolt_ip_blacklist, |p| {
 });
 
 /// bolt_proxy_whitelist(server, ip) → add trusted proxy IP
-ring_func!(bolt_proxy_whitelist, |p| {
+bolt_func!(bolt_proxy_whitelist, |p| {
     // Refuse post-start reconfiguration.
     if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
         ring_error!(
@@ -715,7 +715,7 @@ ring_func!(bolt_proxy_whitelist, |p| {
 });
 
 /// bolt_ws_max_connections(server, max) → set max total WebSocket connections
-ring_func!(bolt_ws_max_connections, |p| {
+bolt_func!(bolt_ws_max_connections, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -745,7 +745,7 @@ ring_func!(bolt_ws_max_connections, |p| {
 });
 
 /// bolt_ws_max_per_ip(server, max) → set max WebSocket connections per IP
-ring_func!(bolt_ws_max_per_ip, |p| {
+bolt_func!(bolt_ws_max_per_ip, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);

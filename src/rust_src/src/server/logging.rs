@@ -11,7 +11,7 @@
 )]
 use ring_lang_rs::{
     ring_api_isnumber, ring_api_isstring, ring_api_paracount, ring_check_paracount,
-    ring_check_paracount_range, ring_check_string, ring_func, ring_get_number, ring_get_string,
+    ring_check_paracount_range, ring_check_string, ring_get_number, ring_get_string,
     ring_ret_number,
 };
 
@@ -77,7 +77,7 @@ fn redact_pii(msg: &str) -> String {
 }
 
 /// bolt_logging(enabled) → enable/disable request logging
-ring_func!(bolt_logging, |p| {
+bolt_func!(bolt_logging, |p| {
     ring_check_paracount_range!(p, 0, 1);
 
     let enabled = if ring_api_paracount(p) >= 1 && ring_api_isnumber(p, 1) {
@@ -91,7 +91,7 @@ ring_func!(bolt_logging, |p| {
 });
 
 /// bolt_log(message, level?) → log a message with optional level (debug/info/warn/error)
-ring_func!(bolt_log, |p| {
+bolt_func!(bolt_log, |p| {
     ring_check_paracount_range!(p, 1, 2);
     ring_check_string!(p, 1);
 
@@ -142,7 +142,7 @@ ring_func!(bolt_log, |p| {
 });
 
 /// bolt_set_log_level(level) → set minimum log level (debug/info/warn/error)
-ring_func!(bolt_set_log_level, |p| {
+bolt_func!(bolt_set_log_level, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
 

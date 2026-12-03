@@ -15,7 +15,7 @@
 use actix_web::{HttpRequest, HttpResponse, web};
 use ring_lang_rs::{
     ring_api_getcpointer, ring_check_cpointer, ring_check_paracount, ring_check_string, ring_error,
-    ring_func, ring_get_string, ring_ret_number,
+    ring_get_string, ring_ret_number,
 };
 use std::str::FromStr;
 
@@ -130,7 +130,7 @@ pub fn is_ip_allowed(
 // ========================================
 
 /// bolt_static(server, url_path, dir_path) → serve static files from directory
-ring_func!(bolt_static, |p| {
+bolt_func!(bolt_static, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);

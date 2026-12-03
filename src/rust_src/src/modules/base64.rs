@@ -28,7 +28,7 @@ use ring_lang_rs::*;
 const MAX_BASE64_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// bolt_base64_encode(str) → string
-ring_func!(bolt_base64_encode, |p| {
+bolt_func!(bolt_base64_encode, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let s = ring_get_string!(p, 1);
@@ -41,7 +41,7 @@ ring_func!(bolt_base64_encode, |p| {
 });
 
 /// bolt_base64_decode(str) → string
-ring_func!(bolt_base64_decode, |p| {
+bolt_func!(bolt_base64_decode, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let s = ring_get_string!(p, 1);
@@ -65,7 +65,7 @@ ring_func!(bolt_base64_decode, |p| {
 });
 
 /// bolt_base64_url_encode(str) → string (URL-safe)
-ring_func!(bolt_base64_url_encode, |p| {
+bolt_func!(bolt_base64_url_encode, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let s = ring_get_string!(p, 1);
@@ -78,7 +78,7 @@ ring_func!(bolt_base64_url_encode, |p| {
 });
 
 /// bolt_base64_url_decode(str) → string
-ring_func!(bolt_base64_url_decode, |p| {
+bolt_func!(bolt_base64_url_decode, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
     let s = ring_get_string!(p, 1);

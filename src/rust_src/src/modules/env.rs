@@ -24,7 +24,7 @@
 use ring_lang_rs::*;
 
 /// bolt_env_load() → number (1 on success, 0 if .env not found): load .env from current directory
-ring_func!(bolt_env_load, |p| {
+bolt_func!(bolt_env_load, |p| {
     ring_check_paracount!(p, 0);
 
     // Dotenvy mutates the process environment (set_var),
@@ -50,7 +50,7 @@ ring_func!(bolt_env_load, |p| {
 });
 
 /// bolt_env_load_file(path) → number (1 on success): load specific .env file
-ring_func!(bolt_env_load_file, |p| {
+bolt_func!(bolt_env_load_file, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
 
@@ -78,7 +78,7 @@ ring_func!(bolt_env_load_file, |p| {
 });
 
 /// bolt_env_get(key) → string: get env var (empty string if not found)
-ring_func!(bolt_env_get, |p| {
+bolt_func!(bolt_env_get, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
 
@@ -123,7 +123,7 @@ fn valid_env_pair(key: &str, value: &str) -> bool {
 }
 
 /// bolt_env_set(key, value) → number (1 on success): set env var (only before bolt_listen is called)
-ring_func!(bolt_env_set, |p| {
+bolt_func!(bolt_env_set, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -165,7 +165,7 @@ ring_func!(bolt_env_set, |p| {
 });
 
 /// bolt_env_get_or(key, default) → string: get with fallback
-ring_func!(bolt_env_get_or, |p| {
+bolt_func!(bolt_env_get_or, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);

@@ -20,8 +20,8 @@
 )]
 use ring_lang_rs::{
     ring_api_getcpointer, ring_api_paracount, ring_check_cpointer, ring_check_number,
-    ring_check_paracount, ring_check_string, ring_error, ring_func, ring_get_number,
-    ring_get_string, ring_ret_number,
+    ring_check_paracount, ring_check_string, ring_error, ring_get_number, ring_get_string,
+    ring_ret_number,
 };
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -169,7 +169,7 @@ pub(crate) fn rate_limit_key(client_ip: &str) -> Cow<'_, str> {
 }
 
 /// bolt_rate_limit(max_requests, window_seconds) → configure rate limiting
-ring_func!(bolt_rate_limit, |p| {
+bolt_func!(bolt_rate_limit, |p| {
     ring_check_paracount!(p, 2);
     ring_check_number!(p, 1);
     ring_check_number!(p, 2);
@@ -191,7 +191,7 @@ ring_func!(bolt_rate_limit, |p| {
 });
 
 /// bolt_set_rate_limit_cap(n) → set the tracked-IP cap (1..=10_000_000).
-ring_func!(bolt_set_rate_limit_cap, |p| {
+bolt_func!(bolt_set_rate_limit_cap, |p| {
     ring_check_paracount!(p, 1);
     ring_check_number!(p, 1);
 
@@ -208,7 +208,7 @@ ring_func!(bolt_set_rate_limit_cap, |p| {
 });
 
 /// bolt_check_rate_limit([server]) → 1 if allowed, 0 if rate limited
-ring_func!(bolt_check_rate_limit, |p| {
+bolt_func!(bolt_check_rate_limit, |p| {
     if !RATE_LIMIT_ENABLED.load(Ordering::SeqCst) {
         ring_ret_number!(p, 1.0);
         return;
@@ -282,7 +282,7 @@ pub fn rate_limit_cleanup_ip_map() {
 }
 
 /// bolt_route_rate_limit(server, handler_name, max_requests, window_seconds) → set per-route rate limit
-ring_func!(bolt_route_rate_limit, |p| {
+bolt_func!(bolt_route_rate_limit, |p| {
     ring_check_paracount!(p, 4);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);

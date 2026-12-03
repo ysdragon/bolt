@@ -11,7 +11,7 @@
 )]
 use ring_lang_rs::{
     RingVM, ring_api_getcpointer, ring_check_cpointer, ring_check_paracount, ring_check_string,
-    ring_error, ring_func, ring_get_string, ring_ret_number, ring_vm_runcode_str,
+    ring_error, ring_get_string, ring_ret_number, ring_vm_runcode_str,
 };
 
 use crate::HTTP_SERVER_TYPE;
@@ -28,7 +28,7 @@ fn valid_handler_identifier(name: &str) -> bool {
 }
 
 /// bolt_set_error_handler(server, handler_name) → register a global error handler
-ring_func!(bolt_set_error_handler, |p| {
+bolt_func!(bolt_set_error_handler, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -82,7 +82,7 @@ ring_func!(bolt_set_error_handler, |p| {
 });
 
 /// bolt_route_before(server, handler_name, middleware_name) → add per-route before middleware
-ring_func!(bolt_route_before, |p| {
+bolt_func!(bolt_route_before, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -134,7 +134,7 @@ ring_func!(bolt_route_before, |p| {
 });
 
 /// bolt_route_after(server, handler_name, middleware_name) → add per-route after middleware
-ring_func!(bolt_route_after, |p| {
+bolt_func!(bolt_route_after, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -186,7 +186,7 @@ ring_func!(bolt_route_after, |p| {
 });
 
 /// bolt_before(server, handler) → add before middleware (runs before each request)
-ring_func!(bolt_before, |p| {
+bolt_func!(bolt_before, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -209,7 +209,7 @@ ring_func!(bolt_before, |p| {
 });
 
 /// bolt_after(server, handler) → add after middleware (runs after each request)
-ring_func!(bolt_after, |p| {
+bolt_func!(bolt_after, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -232,7 +232,7 @@ ring_func!(bolt_after, |p| {
 });
 
 /// bolt_use(server, middleware_name) → register global middleware
-ring_func!(bolt_use, |p| {
+bolt_func!(bolt_use, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);

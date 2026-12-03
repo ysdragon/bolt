@@ -12,7 +12,7 @@
 use parking_lot::Mutex;
 use ring_lang_rs::{
     ring_api_getcpointer, ring_check_cpointer, ring_check_paracount, ring_check_string, ring_error,
-    ring_func, ring_get_string, ring_ret_number, ring_ret_string,
+    ring_get_string, ring_ret_number, ring_ret_string,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -65,7 +65,7 @@ pub fn generate_session_id() -> String {
 }
 
 /// bolt_session_set(server, key, value) → set session value
-ring_func!(bolt_session_set, |p| {
+bolt_func!(bolt_session_set, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -151,7 +151,7 @@ ring_func!(bolt_session_set, |p| {
 });
 
 /// bolt_session_get(server, key) → value
-ring_func!(bolt_session_get, |p| {
+bolt_func!(bolt_session_get, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -192,7 +192,7 @@ ring_func!(bolt_session_get, |p| {
 });
 
 /// bolt_session_delete(server, key) → delete session key
-ring_func!(bolt_session_delete, |p| {
+bolt_func!(bolt_session_delete, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -231,7 +231,7 @@ ring_func!(bolt_session_delete, |p| {
 });
 
 /// bolt_session_regenerate(server) → regenerate session ID (prevents fixation)
-ring_func!(bolt_session_regenerate, |p| {
+bolt_func!(bolt_session_regenerate, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -311,7 +311,7 @@ ring_func!(bolt_session_regenerate, |p| {
 });
 
 /// bolt_session_clear(server) → clear all session data
-ring_func!(bolt_session_clear, |p| {
+bolt_func!(bolt_session_clear, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 

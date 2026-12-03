@@ -41,8 +41,7 @@ use moka::sync::Cache;
 use parking_lot::Mutex;
 use ring_lang_rs::{
     ring_api_getcpointer, ring_check_cpointer, ring_check_number, ring_check_paracount, ring_error,
-    ring_func, ring_get_number, ring_ret_cpointer, ring_ret_number, ring_ret_string,
-    ring_vm_runcode_str,
+    ring_get_number, ring_ret_cpointer, ring_ret_number, ring_ret_string, ring_vm_runcode_str,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
@@ -98,7 +97,7 @@ fn client_request_timeout_ms(request_timeout_ms: u64) -> u64 {
 // ========================================
 
 /// bolt_new() → HttpServer
-ring_func!(bolt_new, |p| {
+bolt_func!(bolt_new, |p| {
     ring_check_paracount!(p, 0);
 
     let server = Box::new(HttpServer::new(p));
@@ -120,7 +119,7 @@ fn bolt_free_impl(ptr: *mut HttpServer) {
 }
 
 /// bolt_free(server) → number (1) — release the server object after stop.
-ring_func!(bolt_free, |p| {
+bolt_func!(bolt_free, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -147,7 +146,7 @@ ring_func!(bolt_free, |p| {
 });
 
 /// bolt_listen(server, port) → starts server (blocks!)
-ring_func!(bolt_listen, |p| {
+bolt_func!(bolt_listen, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -550,12 +549,11 @@ async fn run_server(
                             // After a caught panic the VM may hold
                             // mid-call state; the error flag is cleared before the
                             // next dispatch.
-                            // Boundary: this catch_unwind wraps
-                            // ring_vm_callfunction from OUTSIDE. A panic inside a
-                            // ring_func callback unwinds through Ring C frames
-                            // first (ring-lang-rs does not wrap callbacks), so
-                            // ring_func bodies must not panic; they raise
-                            // ring_error instead. See Cargo.toml profile note.
+                            // This catch_unwind is the outer boundary. Each
+                            // Ring callback also runs behind its own panic
+                            // boundary (see src/panic_guard.rs), so a panic
+                            // in callback code becomes a Ring error before
+                            // it can unwind through the VM's C frames.
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     // INVARIANT: every
@@ -1115,7 +1113,7 @@ async fn run_server(
 // ========================================
 
 /// bolt_stop(server) → trigger graceful shutdown
-ring_func!(bolt_stop, |p| {
+bolt_func!(bolt_stop, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 
@@ -1140,7 +1138,7 @@ ring_func!(bolt_stop, |p| {
 // ========================================
 
 /// bolt_health_status(server) → JSON health status
-ring_func!(bolt_health_status, |p| {
+bolt_func!(bolt_health_status, |p| {
     ring_check_paracount!(p, 1);
     ring_check_cpointer!(p, 1);
 

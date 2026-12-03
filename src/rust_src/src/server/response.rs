@@ -28,8 +28,8 @@ use crate::ring_list_to_json;
 use ring_lang_rs::{
     ring_api_getcpointer, ring_api_getlist, ring_api_islist, ring_api_isnumber, ring_api_isstring,
     ring_api_paracount, ring_check_cpointer, ring_check_number, ring_check_paracount,
-    ring_check_paracount_range, ring_check_string, ring_error, ring_func, ring_get_number,
-    ring_get_string, ring_ret_number, ring_ret_string,
+    ring_check_paracount_range, ring_check_string, ring_error, ring_get_number, ring_get_string,
+    ring_ret_number, ring_ret_string,
 };
 
 /// Enum responsebody.
@@ -142,7 +142,7 @@ pub(crate) fn valid_header_name(name: &str) -> bool {
 }
 
 /// bolt_respond(server, status, body) → send HTTP response
-ring_func!(bolt_respond, |p| {
+bolt_func!(bolt_respond, |p| {
     ring_check_paracount_range!(p, 2, 3);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -191,7 +191,7 @@ ring_func!(bolt_respond, |p| {
 });
 
 /// bolt_respond_json(server, status, data) → send JSON response — data can be list or json string
-ring_func!(bolt_respond_json, |p| {
+bolt_func!(bolt_respond_json, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -246,7 +246,7 @@ ring_func!(bolt_respond_json, |p| {
 });
 
 /// bolt_respond_file(server, file_path, content_type?) → send file as response
-ring_func!(bolt_respond_file, |p| {
+bolt_func!(bolt_respond_file, |p| {
     ring_check_paracount_range!(p, 2, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -331,7 +331,7 @@ ring_func!(bolt_respond_file, |p| {
 });
 
 /// bolt_respond_redirect(server, url, permanent?) → send redirect response
-ring_func!(bolt_respond_redirect, |p| {
+bolt_func!(bolt_respond_redirect, |p| {
     ring_check_paracount_range!(p, 2, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -408,7 +408,7 @@ ring_func!(bolt_respond_redirect, |p| {
 });
 
 /// bolt_respond_status(server, status) → send status-only response
-ring_func!(bolt_respond_status, |p| {
+bolt_func!(bolt_respond_status, |p| {
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -459,7 +459,7 @@ ring_func!(bolt_respond_status, |p| {
 });
 
 /// bolt_respond_binary(server, data_base64, content_type?) → send raw binary response
-ring_func!(bolt_respond_binary, |p| {
+bolt_func!(bolt_respond_binary, |p| {
     ring_check_paracount_range!(p, 2, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -514,7 +514,7 @@ ring_func!(bolt_respond_binary, |p| {
 });
 
 /// bolt_urlencode(string) → encoded_string
-ring_func!(bolt_urlencode, |p| {
+bolt_func!(bolt_urlencode, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
 
@@ -524,7 +524,7 @@ ring_func!(bolt_urlencode, |p| {
 });
 
 /// bolt_urldecode(string) → decoded_string
-ring_func!(bolt_urldecode, |p| {
+bolt_func!(bolt_urldecode, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
 
@@ -538,7 +538,7 @@ ring_func!(bolt_urldecode, |p| {
 });
 
 /// bolt_set_cookie(server, name, value, options) → set response cookie
-ring_func!(bolt_set_cookie, |p| {
+bolt_func!(bolt_set_cookie, |p| {
     ring_check_paracount_range!(p, 3, 4);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -619,7 +619,7 @@ ring_func!(bolt_set_cookie, |p| {
 
 /// bolt_sign_cookie(value, secret) → signed value using cookie crate
 /// Requires a secret of at least 32 bytes.
-ring_func!(bolt_sign_cookie, |p| {
+bolt_func!(bolt_sign_cookie, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -654,7 +654,7 @@ fn derive_cookie_key(secret: &str) -> cookie::Key {
 
 /// bolt_verify_cookie(signed_value, secret) → original value or ""
 /// Requires a secret of at least 32 bytes.
-ring_func!(bolt_verify_cookie, |p| {
+bolt_func!(bolt_verify_cookie, |p| {
     ring_check_paracount!(p, 2);
     ring_check_string!(p, 1);
     ring_check_string!(p, 2);
@@ -679,7 +679,7 @@ ring_func!(bolt_verify_cookie, |p| {
 });
 
 /// bolt_set_header(server, name, value) → set response header
-ring_func!(bolt_set_header, |p| {
+bolt_func!(bolt_set_header, |p| {
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -752,7 +752,7 @@ ring_func!(bolt_set_header, |p| {
 // ========================================
 
 /// bolt_etag(content) → generate ETag hash
-ring_func!(bolt_etag, |p| {
+bolt_func!(bolt_etag, |p| {
     ring_check_paracount!(p, 1);
     ring_check_string!(p, 1);
 
