@@ -1,0 +1,40 @@
+{{- /* Previous / next page links following sidebar order:
+       docs index, then each section index followed by its pages. */ -}}
+{{- $docs := .Site.GetPage "/docs" -}}
+{{- $pages := slice $docs -}}
+{{- range $docs.Sections.ByWeight -}}
+  {{- $pages = $pages | append . -}}
+  {{- range .Pages.ByWeight -}}
+    {{- $pages = $pages | append . -}}
+  {{- end -}}
+{{- end -}}
+{{- $idx := -1 -}}
+{{- range $i, $p := $pages -}}
+  {{- if eq $p.RelPermalink $.RelPermalink }}{{ $idx = $i }}{{ end -}}
+{{- end -}}
+{{- if ge $idx 0 -}}
+<nav class="prev-next" aria-label="Page navigation">
+  {{- if gt $idx 0 -}}
+    {{- $prev := index $pages (sub $idx 1) -}}
+    <a class="pn-link pn-prev" href="{{ $prev.RelPermalink }}">
+      {{ partial "icon.html" (dict "name" "arrow-left") }}
+      <span class="pn-text">
+        <span class="pn-label">Previous</span>
+        <span class="pn-title">{{ $prev.Title }}</span>
+      </span>
+    </a>
+  {{- else -}}
+    <span></span>
+  {{- end -}}
+  {{- if lt $idx (sub (len $pages) 1) -}}
+    {{- $next := index $pages (add $idx 1) -}}
+    <a class="pn-link pn-next" href="{{ $next.RelPermalink }}">
+      <span class="pn-text">
+        <span class="pn-label">Next</span>
+        <span class="pn-title">{{ $next.Title }}</span>
+      </span>
+      {{ partial "icon.html" (dict "name" "arrow-right") }}
+    </a>
+  {{- end -}}
+</nav>
+{{- end -}}

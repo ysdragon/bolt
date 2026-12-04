@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="{{ .Site.Language.Lang }}" dir="{{ .Language.Direction | default `ltr` }}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <title>Bolt: Fast by default. Simple by design.</title>
+  <meta name="description" content="Bolt is a fast web framework for the Ring programming language, with an Express.js-like DSL and a Rust-powered HTTP engine." />
+  <link rel="canonical" href="{{ .Permalink }}" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Bolt: Fast by default. Simple by design." />
+  <meta property="og:description" content="Bolt is a fast web framework for the Ring programming language, with an Express.js-like DSL and a Rust-powered HTTP engine." />
+  <meta property="og:url" content="{{ .Permalink }}" />
+  <meta property="og:image" content="{{ "images/logo.png" | absURL }}" />
+  {{ partial "favicons.html" . }}
+  <style>html{background:#0a0f1e;color-scheme:dark}</style>
+  <script>if(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: no-preference)").matches){document.documentElement.classList.add("anim");}</script>
+  <link rel="preload" href="{{ "fonts/outfit-800.woff2" | relURL }}" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="{{ "fonts/work-sans-400.woff2" | relURL }}" as="font" type="font/woff2" crossorigin />
+  {{- $landingCss := resources.Get "css/landing.css" | resources.ExecuteAsTemplate "css/landing.css" . | minify | fingerprint -}}
+  <link rel="stylesheet" href="{{ $landingCss.RelPermalink }}" integrity="{{ $landingCss.Data.Integrity }}" />
+  <noscript><style>[data-reveal]{opacity:1 !important;transform:none !important}.bar-fill{transform:none !important}</style></noscript>
+  {{ partial "analytics.html" . }}
+</head>
+<body class="landing">
+  <a href="#main" class="skip-link">Skip to content</a>
+
+  <header class="landing-header">
+    <nav class="nav-inner" aria-label="Primary">
+      <a class="logo" href="{{ .Site.Home.RelPermalink }}">
+        <span class="mark"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg></span>
+        Bolt
+      </a>
+      <ul class="nav-links">
+        <li><a href="{{ "docs/" | relURL }}">Documentation</a></li>
+        <li><a href="{{ "docs/guides/" | relURL }}">Guides</a></li>
+        <li><a href="{{ "docs/reference/" | relURL }}">Reference</a></li>
+        <li><a href="{{ "docs/guides/benchmarks/" | relURL }}">Benchmarks</a></li>
+      </ul>
+      <span class="nav-spacer"></span>
+      <a class="nav-github" href="https://github.com/ysdragon/bolt">GitHub</a>
+      <a class="btn btn-primary btn-nav" href="{{ "docs/gettingstarted/" | relURL }}">Get Started</a>
+      <button class="menu-btn" type="button" data-menu-btn aria-expanded="false" aria-controls="mobile-menu">
+        <span class="sr-only">Menu</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/></svg>
+      </button>
+    </nav>
+    <nav class="mobile-menu" id="mobile-menu" aria-label="Mobile" hidden>
+      <ul>
+        <li><a href="{{ "docs/" | relURL }}">Documentation</a></li>
+        <li><a href="{{ "docs/guides/" | relURL }}">Guides</a></li>
+        <li><a href="{{ "docs/reference/" | relURL }}">Reference</a></li>
+        <li><a href="{{ "docs/guides/benchmarks/" | relURL }}">Benchmarks</a></li>
+        <li><a href="https://github.com/ysdragon/bolt">GitHub</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="rings" aria-hidden="true">
+        <svg width="880" height="880" viewBox="0 0 880 880" focusable="false"><g fill="none" stroke="#00D2FF"><circle cx="440" cy="440" r="170"/><circle cx="440" cy="440" r="270"/><circle cx="440" cy="440" r="370"/><circle cx="440" cy="440" r="430" stroke-dasharray="3 12"/></g></svg>
+      </div>
+      <div class="wrap hero-inner">
+        <p class="eyebrow" data-reveal>Web framework for Ring</p>
+        <h1 data-reveal style="--d:70ms">Fast by default.<br /><span class="grad">Simple by design.</span></h1>
+        <p class="sub" data-reveal style="--d:140ms">Bolt pairs an Express.js-like DSL with a Rust-powered HTTP engine, so Ring apps get modern ergonomics and serious throughput.</p>
+        <div class="cta" data-reveal style="--d:210ms">
+          <a class="btn btn-primary" href="{{ "docs/gettingstarted/" | relURL }}">Get Started<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+          <a class="btn btn-ghost" href="{{ "docs/" | relURL }}">Documentation</a>
+        </div>
+        <div data-reveal style="--d:280ms">
+          <span class="install mono">
+            <svg class="prompt-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+            <span class="dollar" aria-hidden="true">$</span>
+            <code>ringpm install bolt from ysdragon</code>
+            <span class="copy-feedback" data-copy-feedback aria-live="polite"></span>
+            <button class="copy-btn" type="button" data-copy="ringpm install bolt from ysdragon" aria-label="Copy install command">
+              <svg class="icon-copy" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              <svg class="icon-check" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 6 9 17l-5-5"/></svg>
+            </button>
+          </span>
+        </div>
+
+        <div class="codewrap" data-reveal style="--d:350ms">
+          <span class="livewire" aria-hidden="true"></span>
+          <div class="codebar" aria-hidden="true"><i></i><i></i><i></i><span class="mono">app.ring</span></div>
+          <pre><code><span class="k">load</span> <span class="s">"bolt.ring"</span>
+
+<span class="k">new</span> Bolt() {
+    port = <span class="n">3000</span>
+
+    @get(<span class="s">"/users/:id"</span>, <span class="k">func</span> {
+        $bolt.json([
+            :id   = $bolt.param(<span class="s">"id"</span>),
+            :name = <span class="s">"User "</span> + $bolt.param(<span class="s">"id"</span>)
+        ])
+    })
+    where(<span class="s">"id"</span>, <span class="s">"[0-9]+"</span>)
+}</code></pre>
+          <div class="code-output mono"><span class="dot" aria-hidden="true"></span>[bolt] Server running on http://0.0.0.0:3000</div>
+        </div>
+
+        <div class="stats">
+          <div class="stat" data-reveal><p class="num">584,918</p><p class="lab">Requests / sec</p></div>
+          <div class="stat" data-reveal style="--d:70ms"><p class="num">1.62 ms</p><p class="lab">Average latency</p></div>
+          <div class="stat" data-reveal style="--d:140ms"><p class="num">583</p><p class="lab">Tests passing</p></div>
+          <div class="stat" data-reveal style="--d:210ms"><p class="num">4</p><p class="lab">Platforms</p></div>
+        </div>
+      </div>
+    </section>
+
+    <div class="wrap">
+      <div class="strike" data-reveal aria-hidden="true">
+        <svg viewBox="0 0 984 22" preserveAspectRatio="none" focusable="false"><polyline points="0,11 442,11 460,2 478,20 496,11 984,11" fill="none" stroke="#00D2FF" stroke-width="1.5" opacity=".55"/></svg>
+      </div>
+    </div>
+
+    <section class="section">
+      <div class="wrap">
+        <h2 data-reveal>Why Bolt?</h2>
+        <p class="lead" data-reveal style="--d:70ms">Ring deserves a web framework that feels modern. Bolt brings the ergonomics of Express and Elysia to Ring, with a Rust engine underneath.</p>
+        <div class="pillars">
+          <article class="pillar" data-reveal>
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>
+            <h3>Fast by default</h3>
+            <p>584,918 req/s hello-world. Multi-threaded Actix-web HTTP with Ring handlers on a dedicated VM thread. No tuning needed.</p>
+          </article>
+          <article class="pillar" data-reveal style="--d:70ms">
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+            <h3>Secure by default</h3>
+            <p>JWT with required expiry, CSRF on every non-safe method, signed cookies, rate limiting, IP lists, TLS. Audited, with 583 tests.</p>
+          </article>
+          <article class="pillar" data-reveal style="--d:140ms">
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <h3>Complete by default</h3>
+            <p>WebSockets, SSE, sessions, templates, OpenAPI, hashing, crypto, validation. One install, no plugin hunt.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="wrap">
+        <h2 data-reveal>Everything you need, built in</h2>
+        <p class="lead" data-reveal style="--d:70ms">Routing, real-time, authentication, templates and documentation, included and security-audited.</p>
+        <div class="grid">
+          <article class="cell" data-reveal>
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>
+            <h3>Rust-powered engine</h3>
+            <p>Actix-web multi-threaded HTTP, Ring handlers on a dedicated VM thread. 585K req/s hello-world.</p>
+          </article>
+          <article class="cell" data-reveal style="--d:70ms">
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>
+            <h3>WebSocket &amp; SSE</h3>
+            <p>Rooms, broadcast and per-client send, with exact-host Origin validation.</p>
+          </article>
+          <article class="cell" data-reveal style="--d:140ms">
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+            <h3>Security</h3>
+            <p>JWT with required expiry, CSRF, signed cookies, rate limiting, IP lists and TLS.</p>
+          </article>
+          <article class="cell" data-reveal>
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <h3>OpenAPI</h3>
+            <p>Generated specification and Swagger UI at /docs, guarded like every route.</p>
+          </article>
+          <article class="cell" data-reveal style="--d:70ms">
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>
+            <h3>Sessions &amp; cache</h3>
+            <p>In-memory sessions and TTL cache with hardened cookie defaults.</p>
+          </article>
+          <article class="cell" data-reveal style="--d:140ms">
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+            <h3>Utilities</h3>
+            <p>Hashing, crypto, validation, sanitization, templates and .env loading.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="wrap">
+        <h2 data-reveal>Same app, less ceremony</h2>
+        <p class="lead" data-reveal style="--d:70ms">A JSON API with a validated route parameter, in Express and in Bolt.</p>
+        <div class="vs">
+          <div class="vs-code bolt" data-reveal>
+            <div class="vs-bar"><b>app.ring</b> Bolt<span class="vs-tag b">Ring</span></div>
+            <pre><code><span class="k">load</span> <span class="s">"bolt.ring"</span>
+
+<span class="k">new</span> Bolt() {
+    port = <span class="n">3000</span>
+
+    @get(<span class="s">"/users/:id"</span>, <span class="k">func</span> {
+        $bolt.json([
+            :id   = $bolt.param(<span class="s">"id"</span>),
+            :name = <span class="s">"User "</span> + $bolt.param(<span class="s">"id"</span>)
+        ])
+    })
+    where(<span class="s">"id"</span>, <span class="s">"[0-9]+"</span>)
+}</code></pre>
+          </div>
+          <div class="vs-tabs" data-reveal style="--d:70ms">
+            <div class="vs-tablist" role="tablist" aria-label="Compare Bolt with other frameworks">
+              <button class="vs-tab" type="button" role="tab" id="tab-express" aria-controls="panel-express" aria-selected="true" tabindex="0">Express · JS</button>
+              <button class="vs-tab" type="button" role="tab" id="tab-elysia" aria-controls="panel-elysia" aria-selected="false" tabindex="-1">Elysia · TS</button>
+              <button class="vs-tab" type="button" role="tab" id="tab-fastapi" aria-controls="panel-fastapi" aria-selected="false" tabindex="-1">FastAPI · Python</button>
+              <button class="vs-tab" type="button" role="tab" id="tab-flask" aria-controls="panel-flask" aria-selected="false" tabindex="-1">Flask · Python</button>
+              <button class="vs-tab" type="button" role="tab" id="tab-gin" aria-controls="panel-gin" aria-selected="false" tabindex="-1">Gin · Go</button>
+              <button class="vs-tab" type="button" role="tab" id="tab-laravel" aria-controls="panel-laravel" aria-selected="false" tabindex="-1">Laravel · PHP</button>
+            </div>
+            <div class="vs-code vs-panel" role="tabpanel" id="panel-express" aria-labelledby="tab-express" tabindex="0">
+              <div class="vs-bar"><b>app.js</b> Express<span class="vs-tag">JavaScript</span></div>
+              <pre><code><span class="k">const</span> express = <span class="k">require</span>(<span class="s">'express'</span>)
+<span class="k">const</span> app = express()
+app.use(express.json())
+
+app.get(<span class="s">'/users/:id'</span>, (req, res) =&gt; {
+  <span class="k">const</span> id = req.params.id
+  <span class="k">if</span> (!/^[0-9]+$/.test(id))
+    <span class="k">return</span> res.status(<span class="n">404</span>).end()
+  res.json({ id, name: <span class="s">'User '</span> + id })
+})
+
+app.listen(<span class="n">3000</span>)</code></pre>
+            </div>
+            <div class="vs-code vs-panel" role="tabpanel" id="panel-elysia" aria-labelledby="tab-elysia" tabindex="0" hidden>
+              <div class="vs-bar"><b>app.ts</b> Elysia<span class="vs-tag">TypeScript</span></div>
+              <pre><code><span class="k">import</span> { Elysia, t } <span class="k">from</span> <span class="s">'elysia'</span>
+
+<span class="k">new</span> Elysia()
+  .get(<span class="s">'/users/:id'</span>, ({ params }) =&gt; ({
+    id: params.id,
+    name: <span class="s">`User ${params.id}`</span>
+  }), {
+    params: t.Object({ id: t.Numeric() })
+  })
+  .listen(<span class="n">3000</span>)</code></pre>
+            </div>
+            <div class="vs-code vs-panel" role="tabpanel" id="panel-fastapi" aria-labelledby="tab-fastapi" tabindex="0" hidden>
+              <div class="vs-bar"><b>main.py</b> FastAPI<span class="vs-tag">Python</span></div>
+              <pre><code><span class="k">from</span> fastapi <span class="k">import</span> FastAPI
+
+app = FastAPI()
+
+@app.get(<span class="s">"/users/{id}"</span>)
+<span class="k">def</span> get_user(id: int):
+    <span class="k">return</span> {<span class="s">"id"</span>: id, <span class="s">"name"</span>: <span class="s">f"User {id}"</span>}
+
+<span class="cm"># uvicorn main:app --port 3000</span></code></pre>
+            </div>
+            <div class="vs-code vs-panel" role="tabpanel" id="panel-flask" aria-labelledby="tab-flask" tabindex="0" hidden>
+              <div class="vs-bar"><b>app.py</b> Flask<span class="vs-tag">Python</span></div>
+              <pre><code><span class="k">from</span> flask <span class="k">import</span> Flask, jsonify
+
+app = Flask(__name__)
+
+@app.get(<span class="s">"/users/&lt;int:id&gt;"</span>)
+<span class="k">def</span> get_user(id):
+    <span class="k">return</span> jsonify(id=id, name=<span class="s">f"User {id}"</span>)
+
+app.run(port=<span class="n">3000</span>)</code></pre>
+            </div>
+            <div class="vs-code vs-panel" role="tabpanel" id="panel-gin" aria-labelledby="tab-gin" tabindex="0" hidden>
+              <div class="vs-bar"><b>main.go</b> Gin<span class="vs-tag">Go</span></div>
+              <pre><code><span class="k">package</span> main
+
+<span class="k">import</span> (
+    <span class="s">"net/http"</span>
+    <span class="s">"github.com/gin-gonic/gin"</span>
+)
+
+<span class="k">func</span> main() {
+    r := gin.Default()
+    r.GET(<span class="s">"/users/:id"</span>, <span class="k">func</span>(c *gin.Context) {
+        id := c.Param(<span class="s">"id"</span>)
+        c.JSON(http.StatusOK, gin.H{
+            <span class="s">"id"</span>: id, <span class="s">"name"</span>: <span class="s">"User "</span> + id,
+        })
+    })
+    r.Run(<span class="s">":3000"</span>)
+}</code></pre>
+            </div>
+            <div class="vs-code vs-panel" role="tabpanel" id="panel-laravel" aria-labelledby="tab-laravel" tabindex="0" hidden>
+              <div class="vs-bar"><b>routes/web.php</b> Laravel<span class="vs-tag">PHP</span></div>
+              <pre><code>Route::get(<span class="s">'/users/{id}'</span>, <span class="k">function</span> ($id) {
+    <span class="k">return</span> response()-&gt;json([
+        <span class="s">'id'</span>   =&gt; $id,
+        <span class="s">'name'</span> =&gt; <span class="s">'User '</span> . $id,
+    ]);
+})-&gt;whereNumber(<span class="s">'id'</span>);</code></pre>
+            </div>
+          </div>
+        </div>
+        <p class="vsnote" data-reveal>Routing constraints, JSON, and the server lifecycle are part of the DSL. No middleware stack to assemble.</p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="wrap">
+        <h2 data-reveal>Benchmarks</h2>
+        <p class="lead" data-reveal style="--d:70ms">Hello-world endpoint, wrk -t16 -c1000 -d30s on a Ryzen 9 9950X.</p>
+        <div class="bars mono">
+          <div class="bar-row"><span class="name">Bolt</span><div class="bar-track" aria-hidden="true"><div class="bar-fill bolt" style="--w:100%;--d:0ms"></div></div><span class="val">584,918</span></div>
+          <div class="bar-row"><span class="name">Bun</span><div class="bar-track" aria-hidden="true"><div class="bar-fill" style="--w:73.6%;--d:80ms"></div></div><span class="val">430,449</span></div>
+          <div class="bar-row"><span class="name">Elysia</span><div class="bar-track" aria-hidden="true"><div class="bar-fill" style="--w:67.7%;--d:160ms"></div></div><span class="val">396,082</span></div>
+          <div class="bar-row"><span class="name">Express / Node</span><div class="bar-track" aria-hidden="true"><div class="bar-fill" style="--w:15.6%;--d:240ms"></div></div><span class="val">91,038</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="wrap">
+        <h2 data-reveal>Bolt vs the field</h2>
+        <p class="lead" data-reveal style="--d:70ms">Hello-world throughput and what ships in the box.</p>
+        <div class="cmpwrap" data-reveal>
+          <table class="cmp">
+            <thead>
+              <tr><th scope="col"></th><th scope="col" class="bolt">Bolt</th><th scope="col">Elysia</th><th scope="col">Bun.serve</th><th scope="col">Express</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row" class="feat">Language</th><td>Ring</td><td>TypeScript</td><td>TypeScript / JS</td><td>JavaScript</td></tr>
+              <tr><th scope="row" class="feat">Hello-world req/s</th><td class="yes">584,918</td><td>396,082</td><td>430,449</td><td>91,038</td></tr>
+              <tr><th scope="row" class="feat">WebSockets built in</th><td class="yes">Yes, rooms + broadcast</td><td class="yes">Built in</td><td class="yes">Built in, pub/sub topics</td><td class="part">Plugin (ws, Socket.IO)</td></tr>
+              <tr><th scope="row" class="feat">SSE built in</th><td class="yes">Yes</td><td class="yes">Built in</td><td class="no">Manual</td><td class="no">Manual</td></tr>
+              <tr><th scope="row" class="feat">OpenAPI + docs UI</th><td class="yes">Built in</td><td class="part">Plugin (@elysia/openapi)</td><td class="no">Manual</td><td class="part">Plugin (swagger-jsdoc)</td></tr>
+              <tr><th scope="row" class="feat">JWT auth</th><td class="yes">Built in</td><td class="part">Plugin (@elysia/jwt)</td><td class="no">Manual</td><td class="part">Plugin (jsonwebtoken)</td></tr>
+              <tr><th scope="row" class="feat">Sessions + cache</th><td class="yes">Built in</td><td class="part">Community plugin</td><td class="no">Manual</td><td class="part">Plugin (express-session)</td></tr>
+              <tr><th scope="row" class="feat">Templates</th><td class="yes">MiniJinja built in</td><td class="part">Plugin (@elysia/html)</td><td class="part">JSX built in, rendering manual</td><td class="part">Packages (Pug, EJS)</td></tr>
+              <tr><th scope="row" class="feat">TLS built in</th><td class="yes">rustls</td><td class="yes">Built in (via Bun)</td><td class="yes">Built in</td><td class="part">Via Node https</td></tr>
+              <tr><th scope="row" class="feat">Rate limiting</th><td class="yes">Built in, fail-closed</td><td class="part">Community plugin</td><td class="no">Manual</td><td class="part">Plugin (express-rate-limit)</td></tr>
+              <tr><th scope="row" class="feat">Runtime needed</th><td>Ring 1.27+</td><td>Bun</td><td>Bun</td><td>Node.js</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="cmp-note" data-reveal>Feature data from each framework's official documentation (December 2026). Benchmarks: wrk -t16 -c1000 -d30s, Ryzen 9 9950X.</p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="wrap">
+        <h2 data-reveal>Batteries included</h2>
+        <p class="lead" data-reveal style="--d:70ms">Everything below ships with Bolt. Nothing to install, nothing to wire up.</p>
+        <div class="batt" data-reveal>
+          <div class="batt-cell"><b>Routing</b>All methods, params, regex constraints, prefixes</div>
+          <div class="batt-cell"><b>Middleware</b>Hooks, named and per-route middleware</div>
+          <div class="batt-cell"><b>Real-time</b>WebSocket rooms, broadcast, SSE</div>
+          <div class="batt-cell"><b>Auth</b>JWT, Basic Auth, signed cookies</div>
+          <div class="batt-cell"><b>Security</b>CSRF, CORS, IP lists, TLS, rate limits</div>
+          <div class="batt-cell"><b>Data</b>Sessions, TTL cache, multipart uploads</div>
+          <div class="batt-cell"><b>Templates</b>MiniJinja with autoescape</div>
+          <div class="batt-cell"><b>Docs</b>OpenAPI spec + Swagger UI at /docs</div>
+          <div class="batt-cell"><b>Hashing</b>Argon2id, bcrypt, scrypt</div>
+          <div class="batt-cell"><b>Crypto</b>AES-256-GCM, HMAC-SHA256</div>
+          <div class="batt-cell"><b>Validation</b>Email, URL, UUID, JSON Schema</div>
+          <div class="batt-cell"><b>Utilities</b>Sanitize, .env, DateTime, Base64</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="wrap">
+        <h2 data-reveal>Get started in minutes</h2>
+        <ol class="steps">
+          <li class="step" data-reveal>
+            <div class="ring" aria-hidden="true">1</div>
+            <h3>Install</h3>
+            <code>ringpm install bolt from ysdragon</code>
+          </li>
+          <li class="step" data-reveal style="--d:70ms">
+            <div class="ring" aria-hidden="true">2</div>
+            <h3>Write your app</h3>
+            <code>load "bolt.ring" new Bolt() { ... }</code>
+          </li>
+          <li class="step" data-reveal style="--d:140ms">
+            <div class="ring" aria-hidden="true">3</div>
+            <h3>Run it</h3>
+            <code>ring app.ring</code>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="wrap">
+        <h2 data-reveal>Questions</h2>
+        <div class="faq">
+          <details data-reveal open>
+            <summary>What do I need to run Bolt?</summary>
+            <p>Ring 1.27 or newer. Install with ringpm and run your .ring file. Prebuilt libraries are provided for Windows, Linux, macOS, and FreeBSD.</p>
+          </details>
+          <details data-reveal style="--d:70ms">
+            <summary>How fast is it, really?</summary>
+            <p>Hello-world: 584,918 req/s at 1.62 ms average latency (wrk -t16 -c1000 -d30s, Ryzen 9 9950X). Real apps are bound by your handler logic, not the framework.</p>
+          </details>
+          <details data-reveal style="--d:140ms">
+            <summary>Is Bolt production-ready?</summary>
+            <p>Bolt ships with 583 passing tests (240 Rust, 343 integration), hardened defaults (CSRF, rate limiting, cookie flags, timeouts, backpressure), and built-in TLS. It has been through multiple independent security reviews.</p>
+          </details>
+          <details data-reveal style="--d:210ms">
+            <summary>Can I use Bolt with existing Ring code?</summary>
+            <p>Yes. Bolt is a library you load in a Ring program. Your existing Ring code, classes, and libraries keep working; Bolt adds the HTTP layer around them.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section class="section cta-section">
+      <div class="wrap">
+        <div class="ctabox" data-reveal>
+          <h2>Build your first Bolt app</h2>
+          <p>One install, one file, one command. Your server is running in under a minute.</p>
+          <a class="btn btn-primary" href="{{ "docs/gettingstarted/" | relURL }}">Get Started<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+          <div class="ctabox-install">
+            <span class="install mono">
+              <svg class="prompt-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+              <span class="dollar" aria-hidden="true">$</span>
+              <code>ringpm install bolt from ysdragon</code>
+              <span class="copy-feedback" data-copy-feedback aria-live="polite"></span>
+              <button class="copy-btn" type="button" data-copy="ringpm install bolt from ysdragon" aria-label="Copy install command">
+                <svg class="icon-copy" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                <svg class="icon-check" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 6 9 17l-5-5"/></svg>
+              </button>
+            </span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="landing-footer">
+    <div class="footer-inner">
+      <span>Bolt · MIT licensed · Requires Ring 1.27+</span>
+      <span>Windows · Linux · macOS · FreeBSD</span>
+    </div>
+  </footer>
+
+  {{- $landingJs := resources.Get "js/landing.js" | minify | fingerprint -}}
+  <script src="{{ $landingJs.RelPermalink }}" integrity="{{ $landingJs.Data.Integrity }}" defer></script>
+</body>
+</html>

@@ -1,0 +1,44 @@
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>{{ if .IsHome }}{{ .Site.Title }}{{ else }}{{ .Title }} | {{ .Site.Title }}{{ end }}</title>
+  {{- $desc := .Description | default .Params.summary | default (.Summary | plainify | truncate 160) | default "Bolt documentation" -}}
+  <meta name="description" content="{{ $desc }}" />
+  <link rel="canonical" href="{{ .Permalink }}" />
+  <meta property="og:type" content="{{ if .IsPage }}article{{ else }}website{{ end }}" />
+  <meta property="og:title" content="{{ if .IsHome }}{{ .Site.Title }}{{ else }}{{ .Title }} | {{ .Site.Title }}{{ end }}" />
+  <meta property="og:description" content="{{ $desc }}" />
+  <meta property="og:url" content="{{ .Permalink }}" />
+  <meta property="og:image" content="{{ "images/logo.png" | absURL }}" />
+  <meta name="search-index" content="{{ "search.json" | relURL }}" />
+  {{ partial "favicons.html" . }}
+  {{- /* Theme init: stored choice wins, else system preference. Runs before paint. */ -}}
+  <script>
+    (function () {
+      document.documentElement.classList.add("js");
+      try {
+        var t = localStorage.getItem("bolt-theme");
+        if (t !== "dark" && t !== "light") {
+          t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        }
+        if (t === "dark") document.documentElement.classList.add("dark");
+        document.documentElement.dataset.theme = t;
+      } catch (e) { /* storage unavailable: CSS default applies */ }
+      if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+        document.documentElement.classList.add("anim");
+      }
+    })();
+  </script>
+  <link rel="preload" href="{{ "fonts/outfit-700.woff2" | relURL }}" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="{{ "fonts/work-sans-400.woff2" | relURL }}" as="font" type="font/woff2" crossorigin />
+  {{- $fonts := resources.Get "css/fonts.css" -}}
+  {{- $theme := resources.Get "css/theme.css" -}}
+  {{- if hugo.IsProduction -}}
+    {{- $fonts = $fonts | minify | fingerprint -}}
+    {{- $theme = $theme | minify | fingerprint -}}
+  {{- end -}}
+  <link href="{{ $fonts.RelPermalink }}" rel="stylesheet"{{ with $fonts.Data.Integrity }} integrity="{{ . }}"{{ end }} />
+  <link href="{{ $theme.RelPermalink }}" rel="stylesheet"{{ with $theme.Data.Integrity }} integrity="{{ . }}"{{ end }} />
+  {{ partial "analytics.html" . }}
+</head>

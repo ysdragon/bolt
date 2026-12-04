@@ -1,0 +1,25 @@
+{{- /* Search index: every docs page (sections + regular pages) as JSON.
+       Consumed by the vanilla JS search dialog in theme.js. */ -}}
+{{- $docs := .Site.GetPage "/docs" -}}
+{{- $pages := slice $docs -}}
+{{- range $docs.Sections.ByWeight -}}
+  {{- $pages = $pages | append . -}}
+  {{- range .Pages.ByWeight -}}
+    {{- $pages = $pages | append . -}}
+  {{- end -}}
+{{- end -}}
+{{- $index := slice -}}
+{{- range $pages -}}
+  {{- $section := "" -}}
+  {{- with .CurrentSection -}}
+    {{- if ne .RelPermalink $docs.RelPermalink }}{{ $section = .Title }}{{ end -}}
+  {{- end -}}
+  {{- $index = $index | append (dict
+    "title" .Title
+    "url" .RelPermalink
+    "section" $section
+    "summary" (.Params.summary | default "")
+    "content" (.Plain | truncate 6000)
+  ) -}}
+{{- end -}}
+{{- $index | jsonify -}}

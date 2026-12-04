@@ -1,0 +1,9 @@
+{{- /* Right rail table of contents with scroll-spy (JS adds .active). */ -}}
+{{- if in .TableOfContents "<li>" -}}
+<aside class="toc" aria-label="On this page">
+  <p class="toc-title">On this page</p>
+  <nav class="toc-nav" data-toc>
+    {{ .TableOfContents }}
+  </nav>
+</aside>
+{{- end -}}

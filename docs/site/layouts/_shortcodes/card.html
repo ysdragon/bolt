@@ -1,0 +1,48 @@
+{{- /*
+  Link card used on section index pages.
+  Params: link (relative to current section), title, subtitle, icon.
+  Icon names come from content (Heroicon-style names); they are mapped
+  to Lucide icons here so content files stay untouched.
+*/ -}}
+{{- $link := .Get "link" -}}
+{{- $title := .Get "title" -}}
+{{- $subtitle := .Get "subtitle" -}}
+{{- $iconName := .Get "icon" -}}
+{{- $iconMap := dict
+  "adjustments" "sliders-horizontal"
+  "arrow-right" "arrow-right"
+  "book-open" "book-open"
+  "chart-bar" "chart-column"
+  "check-circle" "circle-check"
+  "code" "code"
+  "cog" "settings"
+  "database" "database"
+  "document-text" "file-text"
+  "filter" "filter"
+  "hashtag" "hash"
+  "inbox-in" "inbox"
+  "key" "key-round"
+  "light-bulb" "lightbulb"
+  "lightning-bolt" "zap"
+  "lock-closed" "lock"
+  "lock-open" "lock-open"
+  "play" "play"
+  "reply" "reply"
+  "server" "server"
+  "shield-check" "shield-check"
+  "terminal" "terminal"
+  "upload" "upload"
+-}}
+{{- $lucide := index $iconMap $iconName | default "arrow-right" -}}
+{{- $href := $link -}}
+{{- if not (hasPrefix $link "http") -}}
+  {{- $href = printf "%s%s/" .Page.RelPermalink (strings.TrimSuffix "/" $link) -}}
+{{- end -}}
+<a class="card" href="{{ $href }}">
+  <span class="card-icon">{{ partial "icon.html" (dict "name" $lucide) }}</span>
+  <span class="card-body">
+    <span class="card-title">{{ $title }}</span>
+    {{- with $subtitle }}<span class="card-subtitle">{{ . }}</span>{{ end -}}
+  </span>
+  <span class="card-arrow">{{ partial "icon.html" (dict "name" "arrow-right") }}</span>
+</a>

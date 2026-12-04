@@ -1,0 +1,6 @@
+{{- /* Heading with permalink anchor. Scroll offset is handled by
+       scroll-margin-top in CSS, no spacer elements needed. */ -}}
+<h{{ .Level }} id="{{ .Anchor }}"{{ with .Attributes.class }} class="{{ . }}"{{ end }}>
+  {{ .Text | safeHTML }}
+  <a class="heading-anchor" href="#{{ .Anchor }}" aria-label="Permalink for this section">{{ partial "icon.html" (dict "name" "hash") }}</a>
+</h{{ .Level }}>

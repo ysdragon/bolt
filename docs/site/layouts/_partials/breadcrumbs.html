@@ -1,0 +1,14 @@
+{{- /* Breadcrumb trail: Home / Docs / Section / Page. */ -}}
+{{- if not .IsHome -}}
+<nav class="breadcrumbs" aria-label="Breadcrumb">
+  <ol>
+    <li><a href="{{ .Site.Home.RelPermalink }}">Home</a></li>
+    {{- range .Ancestors.Reverse -}}
+      {{- if not .IsHome -}}
+        <li>{{ partial "icon.html" (dict "name" "chevron-right" "class" "crumb-sep") }}<a href="{{ .RelPermalink }}">{{ .Title }}</a></li>
+      {{- end -}}
+    {{- end -}}
+    <li>{{ partial "icon.html" (dict "name" "chevron-right" "class" "crumb-sep") }}<span aria-current="page">{{ .Title }}</span></li>
+  </ol>
+</nav>
+{{- end -}}
