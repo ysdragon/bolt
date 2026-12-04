@@ -268,6 +268,65 @@ class Bolt {
         return self
     }
 
+    /// @brief Sets a JSON Schema for the last registered route's request body.
+    /// @details Requests with a body that fails the schema get a 400
+    ///          JSON response with error details and the handler does
+    ///          not run. The schema also appears in the generated
+    ///          OpenAPI document. Raises an error when the schema is
+    ///          not valid JSON or not a valid JSON Schema.
+    /// @param cJson JSON Schema as a JSON string.
+    /// @return Self for chaining.
+    /// @code
+    /// @post("/users", func { ... })
+    /// schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
+    /// @endcode
+    func schema(cJson) {
+        if (!isNull($bolt_last_route)) {
+            bolt_route_body_schema(pHandle, $bolt_last_route, cJson)
+        }
+        return self
+    }
+
+    /// @brief Sets a JSON Schema for the last registered route's path and query params.
+    /// @details Path params and query params are merged into one object
+    ///          with string values and checked against the schema.
+    ///          Requests that fail get a 400 JSON response with error
+    ///          details and the handler does not run. The schema also
+    ///          feeds the generated OpenAPI document. Raises an error
+    ///          when the schema is not valid JSON or not a valid
+    ///          JSON Schema.
+    /// @param cJson JSON Schema (object) as a JSON string.
+    /// @return Self for chaining.
+    /// @code
+    /// @get("/users/:id", func { ... })
+    /// schemaParams('{"type":"object","properties":{"id":{"type":"string","pattern":"^[0-9]+$"},"verbose":{"type":"string","enum":["0","1"]}}}')
+    /// @endcode
+    func schemaParams(cJson) {
+        if (!isNull($bolt_last_route)) {
+            bolt_route_params_schema(pHandle, $bolt_last_route, cJson)
+        }
+        return self
+    }
+
+    /// @brief Declares a response JSON Schema for the last registered route.
+    /// @details Used by the generated OpenAPI document only; responses
+    ///          are not checked against it at runtime. Raises an error
+    ///          when the schema is not valid JSON or not a valid
+    ///          JSON Schema.
+    /// @param nStatus HTTP status code the schema describes.
+    /// @param cJson JSON Schema as a JSON string.
+    /// @return Self for chaining.
+    /// @code
+    /// @post("/users", func { ... })
+    /// schemaResponse(201, '{"type":"object","properties":{"id":{"type":"integer"}}}')
+    /// @endcode
+    func schemaResponse(nStatus, cJson) {
+        if (!isNull($bolt_last_route)) {
+            bolt_route_response_schema(pHandle, $bolt_last_route, nStatus, cJson)
+        }
+        return self
+    }
+
     /// @brief Sets a prefix for all subsequent routes.
     /// @param cPrefix URL prefix string (e.g., "/api/v1").
     /// @return Self for chaining.
@@ -1177,6 +1236,77 @@ class Bolt {
     /// or _csrf form field.
     func csrfAutoVerify() {
         bolt_csrf_auto_verify(pHandle)
+    }
+
+    // ========================================
+    // Scheduled Jobs
+    // ========================================
+
+    /// @brief Runs a handler every N seconds.
+    /// @details The handler runs on the server VM thread, so a long
+    ///          job delays request handling the same way a long
+    ///          request handler does. The first run happens after
+    ///          one full interval. Handler errors are recorded and
+    ///          never stop the server.
+    /// @param nSeconds Interval in seconds (positive integer).
+    /// @param fHandler Function or handler name string.
+    /// @return Job id number.
+    /// @code
+    /// every(60, func { $bolt.log("tick") })
+    /// @endcode
+    func every(nSeconds, fHandler) {
+        if (isString(fHandler)) {
+            cHandlerName = fHandler
+        else
+            $bolt_handler_counter++
+            cHandlerName = "bolt_job_" + $bolt_handler_counter
+        }
+        return bolt_cron_every(pHandle, nSeconds, cHandlerName)
+    }
+
+    /// @brief Runs a named handler every N seconds.
+    /// @details Registering the same name again replaces the old
+    ///          job. The handler runs on the server VM thread, so
+    ///          a long job delays request handling the same way a
+    ///          long request handler does. The first run happens
+    ///          after one full interval. Handler errors are
+    ///          recorded and never stop the server.
+    /// @param cName Job name.
+    /// @param nSeconds Interval in seconds (positive integer).
+    /// @param fHandler Function or handler name string.
+    /// @return Job id number.
+    /// @code
+    /// cron("cleanup", 300, func { $bolt.log("cleaning") })
+    /// @endcode
+    func cron(cName, nSeconds, fHandler) {
+        if (isString(fHandler)) {
+            cHandlerName = fHandler
+        else
+            $bolt_handler_counter++
+            cHandlerName = "bolt_job_" + $bolt_handler_counter
+        }
+        return bolt_cron_named(pHandle, cName, nSeconds, cHandlerName)
+    }
+
+    /// @brief Cancels a scheduled job by id.
+    /// @param nId Job id returned by every() or cron().
+    /// @return 1 if the job was cancelled, else 0.
+    func cancelJob(nId) {
+        return bolt_cron_cancel(pHandle, nId)
+    }
+
+    /// @brief Removes a scheduled job by name.
+    /// @param cName Job name given to cron().
+    /// @return 1 if the job was removed, else 0.
+    func removeJob(cName) {
+        return bolt_cron_remove(pHandle, cName)
+    }
+
+    /// @brief Lists all scheduled jobs.
+    /// @return List of job lists, each with :id, :name, :interval,
+    ///         :runs and :lastError entries.
+    func listJobs() {
+        return bolt_cron_list(pHandle)
     }
 
     // ========================================

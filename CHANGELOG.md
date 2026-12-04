@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed (security audit — continued)
 
+- **Upload symlink refusal at open time**: `file_save` now opens the target with `O_NOFOLLOW` on Unix (reparse-point check on Windows), so a symlink swapped in between the path check and the open is refused by the kernel instead of followed.
+- **Template includes never follow symlinks**: includes are opened through a directory-fd walk (`openat` with `O_NOFOLLOW` per component) on Unix, so a symlink component inside an include path is refused even if swapped in after the confinement check.
+- **Callback panic boundary**: every Ring-facing callback is wrapped in `catch_unwind`; a Rust panic inside a callback becomes a Ring error instead of aborting the process.
+
 - **Follow-up fixes**: `@use()` middleware now actually runs; `routeRateLimit()`/constraints apply to every route sharing a handler name (and raise if none matches); TLS refuses empty cert/key paths instead of serving plaintext; WebSocket Origin checks compare effective ports; IPv4-mapped IPv6 clients keep per-address rate keys and the global limiter aggregates IPv6 /64; cookies are percent-decoded again; invalid route patterns raise before listen (no Actix worker panic); CSRF secrets require 32 bytes; multipart limits refuse post-start changes; proxy CIDRs are validated at the setter; error-handler names are validated identifiers; Actix read timeout is capped at 60s; fractional config counts/TTLs are rejected; `rateLimit(0, …)` denies all; `free()` is idempotent; flat `:key, value` JSON lists encode as objects; `datetime.diff` saturates; WS connect/disconnect handlers time out after 5s; CHANGELOG Origin claim corrected.
 
 - **Error handlers now run during error handling**: the generated `ringvm_errorhandler` wrapper previously referenced the handler as a bare name (a Ring variable reference, R24), so `@error` only ever ran via the post-hoc fallback when a route produced no response. The handler is now called with parentheses, and Ring's stuck `lActiveError` flag is cleared before each dispatch (C shim; upstream Ring issue drafted). Effects: `cCatchError` inside `@error` now carries the ORIGINAL error (previously the wrapper's own R24); handler side effects are visible to code after the failing line; the handler runs even when the errored handler continues and responds.
@@ -58,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Server Core
 
+- **Per-route JSON Schemas**: `schema()` validates the JSON request body at runtime (400 with `{"error":"validation failed","details":[...]}` on failure, handler not called), `schemaParams()` validates merged path and query parameters, and `schemaResponse()` documents a response. All three feed the generated OpenAPI document (requestBody, parameters, responses). Schemas are checked at registration, and a schema that does not compile fails server start. Routes without schemas are unchanged.
+- **Built-in scheduler**: `every(seconds, handler)` and `cron(name, seconds, handler)` register interval jobs that run on the VM thread; `cancelJob()`, `removeJob()`, and `listJobs()` manage them at runtime. Job errors are recorded per job and never crash the server.
 - Initial server framework with routing, middleware, WebSocket, SSE, caching, sessions, CSRF protection, and OpenAPI spec generation.
 - Default homepage route that renders a styled HTML page displaying Bolt name, version, description, and all registered routes. Skipped if `/` is already defined.
 - Support for custom HTTP methods in route registration.

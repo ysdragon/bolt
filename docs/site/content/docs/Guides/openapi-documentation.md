@@ -41,6 +41,21 @@ new Bolt() {
 
 Visit `http://localhost:3000/docs` for interactive Swagger UI.
 
+### Route Schemas in the Spec
+
+Routes can declare JSON Schemas with `schema()`, `schemaParams()`, and `schemaResponse()`. The generated document includes them as the operation `requestBody`, parameter schemas, and declared responses. Body and parameter schemas also validate requests at runtime. See [Route Schemas](../route-schemas/) for details.
+
+```ring
+@post("/users", func {
+    data = $bolt.jsonBody()
+    $bolt.jsonWithStatus(201, [:id = 1])
+})
+describe("Create new user")
+tag("Users")
+schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
+schemaResponse(201, '{"type":"object","properties":{"id":{"type":"integer"}}}')
+```
+
 ### Default Homepage
 
 Add an auto-generated homepage at `/` that displays server info and links to the API docs:

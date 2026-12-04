@@ -55,6 +55,8 @@ _MODULE_PORTS = {
     "test_route_limit_shared": 8842,
     "test_env_deadlock": 8843,
     "test_callback_panic": 8844,
+    "test_route_schemas": 8845,
+    "test_cron": 8846,
 }
 
 

@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use super::{
     AppState, HttpServer, SseRouteDefinition, StaticRoute, WsRouteDefinition, check_openapi_ip,
-    handle_request, is_ip_allowed, resolve_client_ip,
+    compile_json_schema, handle_request, is_ip_allowed, resolve_client_ip,
 };
 use crate::HTTP_SERVER_TYPE;
 
@@ -65,6 +65,13 @@ pub struct RouteDefinition {
     pub before_middleware: Vec<String>,
     /// After middleware.
     pub after_middleware: Vec<String>,
+    /// JSON Schema text for the request body, validated at registration.
+    pub body_schema: Option<String>,
+    /// JSON Schema text for path and query params, validated at registration.
+    pub params_schema: Option<String>,
+    /// Response schemas as `(status, schema text)` pairs, for the
+    /// generated `OpenAPI` document. Not enforced at runtime.
+    pub response_schemas: Vec<(u16, String)>,
 }
 
 /// Per-route metadata computed once at listen time and shared with every
@@ -88,10 +95,18 @@ pub(crate) struct RouteMeta {
     pub after_middleware: Vec<String>,
     /// Keyed limiter, created lazily on the first rate-limited request.
     pub limiter: OnceLock<Arc<governor::DefaultKeyedRateLimiter<String>>>,
+    /// Compiled validator for the request body, when the route declares one.
+    pub body_validator: Option<jsonschema::Validator>,
+    /// Compiled validator for path and query params, when declared.
+    pub params_validator: Option<jsonschema::Validator>,
 }
 
+/// Most validation error details returned to a client in one response.
+/// A schema with many failing rules must not produce an unbounded body.
+pub(crate) const MAX_VALIDATION_DETAILS: usize = 20;
+
 impl RouteMeta {
-    fn from_definition(route: &RouteDefinition) -> Self {
+    fn from_definition(route: &RouteDefinition) -> Result<Self, String> {
         let constraints = route
             .constraints
             .iter()
@@ -110,23 +125,104 @@ impl RouteMeta {
             })
             .collect();
 
-        Self {
+        // Schemas are validated again here even though registration checks
+        // them: a route built without going through the Ring registration
+        // functions must still fail fast at startup, not at first request.
+        let body_validator = route
+            .body_schema
+            .as_deref()
+            .map(|text| {
+                compile_json_schema(text)
+                    .map_err(|e| format!("invalid body schema on route '{}': {e}", route.path))
+            })
+            .transpose()?;
+        let params_validator = route
+            .params_schema
+            .as_deref()
+            .map(|text| {
+                compile_json_schema(text)
+                    .map_err(|e| format!("invalid params schema on route '{}': {e}", route.path))
+            })
+            .transpose()?;
+
+        Ok(Self {
             handler_name: route.handler_name.clone(),
             constraints,
             rate_limit: route.rate_limit,
             before_middleware: route.before_middleware.clone(),
             after_middleware: route.after_middleware.clone(),
             limiter: OnceLock::new(),
-        }
+            body_validator,
+            params_validator,
+        })
     }
 }
 
 /// Precompute metadata for every configured route. Order matches `routes`.
-pub(crate) fn build_route_metas(routes: &[RouteDefinition]) -> Vec<Arc<RouteMeta>> {
+///
+/// # Errors
+///
+/// Returns a message naming the route when a declared schema does not
+/// compile, so the server refuses to start instead of serving a route
+/// whose validation can never run.
+pub(crate) fn build_route_metas(routes: &[RouteDefinition]) -> Result<Vec<Arc<RouteMeta>>, String> {
     routes
         .iter()
-        .map(|route| Arc::new(RouteMeta::from_definition(route)))
+        .map(|route| RouteMeta::from_definition(route).map(Arc::new))
         .collect()
+}
+
+/// Validate a request against the schemas its route declares.
+///
+/// Returns the validation error details, capped at
+/// [`MAX_VALIDATION_DETAILS`]; an empty vector means the request passes.
+/// Routes without schemas always pass. The body must be JSON when a body
+/// schema is declared. Params are checked as one object built from the
+/// path params and the first value of each query key, all as strings;
+/// a path param wins over a query key of the same name.
+pub(crate) fn validate_route_schemas(
+    meta: &RouteMeta,
+    body_bytes: &[u8],
+    path_params: &HashMap<String, String>,
+    query: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut errors: Vec<String> = Vec::new();
+
+    if let Some(validator) = &meta.body_validator {
+        match serde_json::from_slice::<serde_json::Value>(body_bytes) {
+            Ok(value) => {
+                errors.extend(
+                    validator
+                        .iter_errors(&value)
+                        .take(MAX_VALIDATION_DETAILS)
+                        .map(|e| e.to_string()),
+                );
+            }
+            Err(e) => errors.push(format!("invalid JSON body: {e}")),
+        }
+    }
+
+    if let Some(validator) = &meta.params_validator {
+        let mut merged = serde_json::Map::new();
+        for (key, values) in query {
+            if let Some(first) = values.first() {
+                merged.insert(key.clone(), serde_json::Value::String(first.clone()));
+            }
+        }
+        for (key, value) in path_params {
+            merged.insert(key.clone(), serde_json::Value::String(value.clone()));
+        }
+        let value = serde_json::Value::Object(merged);
+        errors.extend(
+            validator
+                .iter_errors(&value)
+                .take(MAX_VALIDATION_DETAILS)
+                .map(|e| e.to_string()),
+        );
+    }
+
+    errors.truncate(MAX_VALIDATION_DETAILS);
+    errors
 }
 
 /// Check a route's path-parameter constraints.
@@ -807,8 +903,11 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
-        let metas = build_route_metas(&routes);
+        let metas = build_route_metas(&routes).expect("test routes have valid schemas");
 
         let mut params = HashMap::new();
         params.insert("id".into(), "42".into());
@@ -827,8 +926,11 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
-        let metas = build_route_metas(&routes);
+        let metas = build_route_metas(&routes).expect("test routes have valid schemas");
 
         let mut params = HashMap::new();
         params.insert("id".into(), "abc".into());
@@ -850,8 +952,11 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
-        let metas = build_route_metas(&routes);
+        let metas = build_route_metas(&routes).expect("test routes have valid schemas");
 
         let params = HashMap::new();
         assert_eq!(check_route_constraints(&metas[0], &params), None);
@@ -869,8 +974,11 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
-        let metas = build_route_metas(&routes);
+        let metas = build_route_metas(&routes).expect("test routes have valid schemas");
 
         let params = HashMap::new();
         assert_eq!(check_route_constraints(&metas[0], &params), None);
@@ -891,8 +999,11 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
-        let metas = build_route_metas(&routes);
+        let metas = build_route_metas(&routes).expect("test routes have valid schemas");
 
         let mut params = HashMap::new();
         params.insert("uid".into(), "123".into());
@@ -918,6 +1029,9 @@ mod tests {
             rate_limit: Some((100, 60)),
             before_middleware: vec!["auth".into()],
             after_middleware: vec!["log".into()],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         };
 
         assert_eq!(route.method, "GET");
@@ -940,6 +1054,9 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         };
         assert_eq!(
             route.constraints,
@@ -961,6 +1078,9 @@ mod tests {
                 rate_limit: None,
                 before_middleware: vec![],
                 after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
             },
             RouteDefinition {
                 method: "POST".into(),
@@ -972,6 +1092,9 @@ mod tests {
                 rate_limit: None,
                 before_middleware: vec![],
                 after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
             },
         ]));
 
@@ -1003,6 +1126,9 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
 
         let app = aw_test::init_service(build_test_app(routes)).await;
@@ -1019,7 +1145,7 @@ mod tests {
     #[test]
     fn test_check_route_constraints_empty_routes() {
         let routes: Vec<RouteDefinition> = vec![];
-        let metas = build_route_metas(&routes);
+        let metas = build_route_metas(&routes).expect("test routes have valid schemas");
         assert!(metas.is_empty());
         let params = HashMap::new();
         assert_eq!(
@@ -1031,11 +1157,179 @@ mod tests {
                     before_middleware: Vec::new(),
                     after_middleware: Vec::new(),
                     limiter: OnceLock::new(),
+                    body_validator: None,
+                    params_validator: None,
                 },
                 &params
             ),
             None
         );
+    }
+
+    #[test]
+    fn test_build_route_metas_compiles_schemas() {
+        let routes = [RouteDefinition {
+            method: "POST".into(),
+            path: "/users".into(),
+            handler_name: "create_user".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: Some(
+                r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}"#
+                    .into(),
+            ),
+            params_schema: None,
+            response_schemas: vec![],
+        }];
+        let metas = build_route_metas(&routes).expect("valid schema compiles");
+        assert!(metas[0].body_validator.is_some());
+        assert!(metas[0].params_validator.is_none());
+
+        let params = HashMap::new();
+        let query = HashMap::new();
+        assert!(
+            validate_route_schemas(&metas[0], br#"{"name":"ada"}"#, &params, &query).is_empty(),
+            "valid body must pass"
+        );
+        let errors = validate_route_schemas(&metas[0], br#"{"name":""}"#, &params, &query);
+        assert!(!errors.is_empty(), "empty name must fail");
+        let errors = validate_route_schemas(&metas[0], b"not json", &params, &query);
+        assert!(
+            errors.iter().any(|e| e.contains("invalid JSON")),
+            "non-JSON body must report a parse error: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_build_route_metas_rejects_invalid_schema() {
+        for bad in ["{not json", r#"{"type":"nonsense"}"#] {
+            let routes = [RouteDefinition {
+                method: "POST".into(),
+                path: "/users".into(),
+                handler_name: "create_user".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: Some(bad.into()),
+                params_schema: None,
+                response_schemas: vec![],
+            }];
+            let err = build_route_metas(&routes)
+                .err()
+                .expect("invalid schema must fail at meta build");
+            assert!(err.contains("/users"), "error names the route: {err}");
+        }
+    }
+
+    #[test]
+    fn test_validate_route_schemas_params() {
+        let routes = [RouteDefinition {
+            method: "GET".into(),
+            path: "/users/{id}".into(),
+            handler_name: "get_user".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: None,
+            params_schema: Some(
+                r#"{"type":"object","properties":{"id":{"type":"string","pattern":"^[0-9]+$"},"verbose":{"type":"string","enum":["0","1"]}}}"#
+                    .into(),
+            ),
+            response_schemas: vec![],
+        }];
+        let metas = build_route_metas(&routes).expect("valid schema compiles");
+        let mut params = HashMap::new();
+        params.insert("id".into(), "42".into());
+        let mut query: HashMap<String, Vec<String>> = HashMap::new();
+        query.insert("verbose".into(), vec!["1".into()]);
+        assert!(
+            validate_route_schemas(&metas[0], b"", &params, &query).is_empty(),
+            "valid params must pass"
+        );
+        params.insert("id".into(), "abc".into());
+        assert!(
+            !validate_route_schemas(&metas[0], b"", &params, &query).is_empty(),
+            "non-numeric id must fail"
+        );
+        params.insert("id".into(), "42".into());
+        query.insert("verbose".into(), vec!["9".into()]);
+        assert!(
+            !validate_route_schemas(&metas[0], b"", &params, &query).is_empty(),
+            "verbose outside the enum must fail"
+        );
+    }
+
+    #[test]
+    fn test_validate_route_schemas_caps_details() {
+        let required: Vec<String> = (0..30).map(|i| format!("\"f{i}\"")).collect();
+        let schema = format!(r#"{{"type":"object","required":[{}]}}"#, required.join(","));
+        let routes = [RouteDefinition {
+            method: "POST".into(),
+            path: "/many".into(),
+            handler_name: "many".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: Some(schema),
+            params_schema: None,
+            response_schemas: vec![],
+        }];
+        let metas = build_route_metas(&routes).expect("valid schema compiles");
+        let errors = validate_route_schemas(&metas[0], b"{}", &HashMap::new(), &HashMap::new());
+        assert_eq!(errors.len(), MAX_VALIDATION_DETAILS);
+    }
+
+    #[actix_web::test]
+    async fn test_integration_schema_body_validation() {
+        let routes = vec![RouteDefinition {
+            method: "POST".into(),
+            path: "/users".into(),
+            handler_name: "create_user".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: Some(
+                r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}"#
+                    .into(),
+            ),
+            params_schema: None,
+            response_schemas: vec![],
+        }];
+        let app = aw_test::init_service(build_test_app(routes)).await;
+
+        let req = aw_test::TestRequest::post()
+            .uri("/users")
+            .set_payload(br#"{"name":"ada"}"#.to_vec())
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200);
+
+        let req = aw_test::TestRequest::post()
+            .uri("/users")
+            .set_payload(br#"{"name":""}"#.to_vec())
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 400);
+        let body: serde_json::Value = aw_test::read_body_json(resp).await;
+        assert_eq!(body["error"], "validation failed");
+        let details = body["details"].as_array().expect("details array");
+        assert_ne!(details.len(), 0, "details must not be empty");
     }
 
     #[test]
@@ -1050,8 +1344,11 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
-        let metas = build_route_metas(&routes);
+        let metas = build_route_metas(&routes).expect("test routes have valid schemas");
         let meta = metas.first().expect("one route yields one meta");
         let params = HashMap::new();
         // Missing param should not trigger constraint failure

@@ -70,6 +70,7 @@ ring app.ring
 **Routing & HTTP**
 - All HTTP methods: `@get`, `@post`, `@put`, `@patch`, `@delete`, `@head`, `@options`
 - URL parameters (`:id`), query strings, and regex constraints (`where()`)
+- Per-route JSON Schemas (`schema()`, `schemaParams()`, `schemaResponse()`) with runtime validation and OpenAPI generation
 - Route prefixes for clean API versioning (`prefix()` / `endPrefix()`)
 - Static file serving with automatic MIME detection
 
@@ -96,6 +97,7 @@ ring app.ring
 
 **Developer Experience**
 - Auto-generated OpenAPI docs at `/docs`
+- Built-in scheduler for interval jobs (`every()`, `cron()`)
 - Built-in brotli/gzip compression
 - Request logging with configurable levels
 - Homepage helper for instant landing pages

@@ -49,10 +49,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    AppState, BoltCacheExpiry, CorsConfig, HttpServer, MAX_LIMITER_KEYS, PendingResponse,
-    RequestContext, ResponseBody, RouteDefinition, RouteMeta, SseEvent, SseRouteDefinition,
-    StaticRoute, TlsConfig, VmPtr, WsEventContext, WsOutMessage, WsRouteDefinition,
-    build_route_app, build_route_metas, docs_ip_guard, parse_proxy_networks, valid_port,
+    AppState, BoltCacheExpiry, CorsConfig, HttpServer, JobRegistry, MAX_LIMITER_KEYS,
+    PendingResponse, RequestContext, ResponseBody, RouteDefinition, RouteMeta, SseEvent,
+    SseRouteDefinition, StaticRoute, TlsConfig, VmPtr, WsEventContext, WsOutMessage,
+    WsRouteDefinition, build_route_app, build_route_metas, docs_ip_guard, parse_proxy_networks,
+    valid_port,
 };
 use crate::HTTP_SERVER_TYPE;
 use ipnetwork::IpNetwork;
@@ -72,6 +73,13 @@ pub(crate) enum VmWork {
     WsEvent {
         handler_name: String,
         ctx: WsEventContext,
+        done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+    /// Scheduled interval job tick: run the named handler on the VM
+    /// thread and record the outcome in the job registry.
+    Job {
+        handler_name: String,
+        job_id: u64,
         done_tx: Option<tokio::sync::oneshot::Sender<()>>,
     },
     /// Deterministic teardown signal: the VM thread exits its
@@ -246,6 +254,7 @@ bolt_func!(bolt_listen, |p| {
         let ws_dropped_count = Arc::clone(&server.ws_dropped_count);
         let sse_subscriber_counts = Arc::new(DashMap::<String, usize>::new());
         let sse_max_subscribers = server.sse_max_subscribers;
+        let job_registry = Arc::clone(&server.job_registry);
 
         let ip_whitelist = server.config.ip_whitelist.clone();
         let ip_blacklist = server.config.ip_blacklist.clone();
@@ -327,9 +336,13 @@ bolt_func!(bolt_listen, |p| {
                 sse_subscriber_counts,
                 sse_max_subscribers,
                 server.config.request_id_uuid,
+                job_registry,
             )
             .await
         });
+        // Stop every job timer once the server is down, whichever way
+        // run_server returned, so no timer outlives the VM thread.
+        server.job_registry.cancel_all();
         // Stopped (or failed to start): allow reconfiguration before the
         // next listen.
         super::SERVER_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -475,6 +488,7 @@ async fn run_server(
     sse_subscriber_counts: Arc<DashMap<String, usize>>,
     sse_max_subscribers: usize,
     request_id_uuid: bool,
+    job_registry: Arc<JobRegistry>,
 ) -> Result<(), std::io::Error> {
     use rustls_pemfile::{certs, ec_private_keys, pkcs8_private_keys, rsa_private_keys};
     use std::io::BufReader;
@@ -490,6 +504,22 @@ async fn run_server(
 
     let openapi_spec_clone = openapi_spec.clone();
 
+    // Precompute per-route metadata once, before any thread starts, so a
+    // route whose schema does not compile fails the whole listen call
+    // instead of serving traffic. Each request carries its own `Arc`, so
+    // constraints, rate limits, middleware and validators never require
+    // scanning all routes (previously three linear scans per request).
+    let route_metas = match build_route_metas(&routes) {
+        Ok(metas) => Arc::new(metas),
+        Err(message) => {
+            eprintln!("[bolt] {message}");
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                message,
+            ));
+        }
+    };
+
     let (vm_tx, mut vm_rx) = tokio::sync::mpsc::channel::<VmWork>(256);
     // Dedicated sender for the teardown signal; outlives AppState.
     let vm_tx_shutdown = vm_tx.clone();
@@ -500,6 +530,7 @@ async fn run_server(
         let ws_routes_for_vm = ws_routes.clone();
         let error_handler_for_vm = error_handler.clone();
         let ws_event_aborted_for_vm = Arc::clone(&ws_event_aborted);
+        let job_registry_for_vm = Arc::clone(&job_registry);
 
         let vm_ptr = vm.lock().0 as usize;
 
@@ -518,6 +549,7 @@ async fn run_server(
                                 VmWork::Shutdown => break 'vm_loop,
                                 http @ VmWork::Http { .. } => http_batch.push(http),
                                 ws @ VmWork::WsEvent { .. } => ws_backlog.push_back(ws),
+                                job @ VmWork::Job { .. } => ws_backlog.push_back(job),
                             },
                             None => break 'vm_loop,
                         }
@@ -528,6 +560,7 @@ async fn run_server(
                             Ok(VmWork::Shutdown) => break 'vm_loop,
                             Ok(http @ VmWork::Http { .. }) => http_batch.push(http),
                             Ok(ws @ VmWork::WsEvent { .. }) => ws_backlog.push_back(ws),
+                            Ok(job @ VmWork::Job { .. }) => ws_backlog.push_back(job),
                             Err(_) => break,
                         }
                     }
@@ -652,12 +685,72 @@ async fn run_server(
                         let Some(work) = ws_backlog.pop_front() else {
                             break;
                         };
-                        if let VmWork::WsEvent {
-                            handler_name,
-                            ctx,
-                            done_tx,
-                        } = work
-                        {
+                        match work {
+                            VmWork::Job {
+                                handler_name,
+                                job_id,
+                                done_tx,
+                            } => {
+                                // A job cancelled or replaced after its
+                                // tick was queued must not run.
+                                if job_registry_for_vm.contains(job_id) {
+                                    let handler_name_clone = handler_name.clone();
+                                    // Effective because the release profile
+                                    // uses panic=unwind; the error flag is
+                                    // cleared per dispatch like every other
+                                    // handler call, so one failing job
+                                    // cannot suppress later errors.
+                                    let result = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| {
+                                            // SAFETY: vm_ptr is the live VM, used only on this
+                                            // thread while run_server is active.
+                                            unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
+                                            *current_response.lock() = None;
+                                            call_vm_function(vm_ptr, &handler_name_clone);
+                                            // SAFETY: same live VM pointer as above.
+                                            let errored =
+                                                unsafe { super::bolt_vm_error_active(vm_ptr) }
+                                                    != 0;
+                                            *current_response.lock() = None;
+                                            errored
+                                        }),
+                                    );
+                                    match result {
+                                        Ok(false) => {
+                                            job_registry_for_vm.record_run(job_id, None);
+                                        }
+                                        Ok(true) => {
+                                            eprintln!(
+                                                "[bolt] job {job_id} handler raised a Ring error: {handler_name}"
+                                            );
+                                            job_registry_for_vm.record_run(
+                                                job_id,
+                                                Some(
+                                                    "job handler raised a Ring error"
+                                                        .to_string(),
+                                                ),
+                                            );
+                                        }
+                                        Err(_) => {
+                                            eprintln!(
+                                                "[bolt] job {job_id} handler panicked: {handler_name}"
+                                            );
+                                            job_registry_for_vm.record_run(
+                                                job_id,
+                                                Some("job handler panicked".to_string()),
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Some(done_tx) = done_tx {
+                                    let _ = done_tx.send(());
+                                }
+                            }
+                            VmWork::WsEvent {
+                                handler_name,
+                                ctx,
+                                done_tx,
+                            } => {
                             let handler_name_clone = handler_name.clone();
                             let ws_path = ctx.path.clone();
                             // Effective because the release profile uses panic=unwind
@@ -755,6 +848,8 @@ async fn run_server(
                             if let Some(done_tx) = done_tx {
                                 let _ = done_tx.send(());
                             }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -763,10 +858,10 @@ async fn run_server(
     };
     *vm_thread_lock() = Some(vm_thread_handle);
 
-    // Precompute per-route metadata once. Each request carries its own `Arc`,
-    // so constraints, rate limits and middleware never require scanning all
-    // routes (previously three linear scans per request).
-    let route_metas = Arc::new(build_route_metas(&routes));
+    // Start timers for jobs registered before listen; jobs added at
+    // runtime spawn through the stored handle and channel.
+    let runtime_handle = tokio::runtime::Handle::current();
+    job_registry.attach(&runtime_handle, &vm_tx);
 
     let state = AppState {
         sse_broadcast_channels,
@@ -1096,6 +1191,10 @@ async fn run_server(
         }
     }
 
+    // Stop job timers before the VM thread goes away so no tick can
+    // queue work for a thread that is about to exit.
+    job_registry.cancel_all();
+
     // Deterministic VM teardown: tell the VM thread to stop and
     // WAIT for it before returning to Ring — the VM is not thread-safe and the
     // main thread resumes using it as soon as bolt_listen returns.
@@ -1219,6 +1318,9 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
 
         let app = aw_test::init_service(build_test_app(routes)).await;
@@ -1247,6 +1349,9 @@ mod tests {
                 rate_limit: None,
                 before_middleware: vec![],
                 after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
             },
             RouteDefinition {
                 method: "GET".into(),
@@ -1258,11 +1363,14 @@ mod tests {
                 rate_limit: None,
                 before_middleware: vec![],
                 after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
             },
         ];
         let spec = r#"{"openapi":"3.1.0","info":{"title":"Bolt API","version":"1.0.0"}}"#;
 
-        let route_metas = build_route_metas(&routes);
+        let route_metas = build_route_metas(&routes).expect("test routes have valid schemas");
         let state_data = web::Data::new(build_test_app_state());
         let app = aw_test::init_service(build_route_app(
             App::new().app_data(state_data),
@@ -1316,6 +1424,9 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
 
         let app = aw_test::init_service(build_test_app(routes)).await;
@@ -1343,6 +1454,9 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
 
         let app = aw_test::init_service(build_test_app(routes)).await;
@@ -1368,6 +1482,9 @@ mod tests {
                 rate_limit: None,
                 before_middleware: vec![],
                 after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
             },
             RouteDefinition {
                 method: "POST".into(),
@@ -1379,6 +1496,9 @@ mod tests {
                 rate_limit: None,
                 before_middleware: vec![],
                 after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
             },
             RouteDefinition {
                 method: "GET".into(),
@@ -1390,6 +1510,9 @@ mod tests {
                 rate_limit: None,
                 before_middleware: vec![],
                 after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
             },
         ];
 
@@ -1424,6 +1547,9 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
 
         let app = aw_test::init_service(build_test_app(routes)).await;

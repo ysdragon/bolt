@@ -1355,6 +1355,71 @@ if $bolt.matchRegex(email, "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$")
 ok
 ```
 
+### Route Schemas
+
+Attach JSON Schemas to the last registered route. Schemas are checked at registration; an invalid schema raises an error, and a schema that does not compile fails server start. Routes without schemas are unchanged.
+
+#### schema(cJson)
+Validate the JSON request body. A body that is not valid JSON, or that fails the schema, returns `400` with `{"error":"validation failed","details":[...]}` (details capped at 20) and the handler is not called. Also becomes the OpenAPI `requestBody`.
+
+```ring
+@post("/users", func { ... })
+schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
+```
+
+#### schemaParams(cJson)
+Validate merged path and query parameters (all values are strings; path values win on name clashes). Failures return `400` with details. Also appears in OpenAPI parameters.
+
+```ring
+@get("/users/:id", func { ... })
+schemaParams('{"type":"object","properties":{"id":{"type":"string","pattern":"^[0-9]+$"}}}')
+```
+
+#### schemaResponse(nStatus, cJson)
+Document a response schema in the OpenAPI document. Documentation only; responses are not validated at runtime. Re-declaring a status replaces it.
+
+```ring
+@post("/users", func { ... })
+schemaResponse(201, '{"type":"object","properties":{"id":{"type":"integer"}}}')
+```
+
+---
+
+## Scheduler
+
+Interval jobs that invoke Ring handlers on a timer. Handlers run on the VM thread, so a long job delays request handling like a long request handler. Job errors are recorded per job and never crash the server. The first run happens after one full interval.
+
+### every(nSeconds, fHandler)
+Register an anonymous interval job. Returns the job id. The interval must be a positive integer number of seconds.
+
+```ring
+every(60, func {
+    # runs every minute
+})
+```
+
+### cron(cName, nSeconds, fHandler)
+Register a named interval job. Returns the job id. Registering the same name again replaces the old job.
+
+```ring
+cron("cleanup", 300, func {
+    # runs every 5 minutes
+})
+```
+
+### cancelJob(nId)
+Cancel a job by id. Returns 1 if cancelled, 0 if not found.
+
+### removeJob(cName)
+Remove a named job. Returns 1 if removed, 0 if not found.
+
+### listJobs()
+List all jobs as a list of `[:id, :name, :interval, :runs, :lastError]` lists. `lastError` holds the most recent run's error (empty after a successful run).
+
+```ring
+jobs = listJobs()
+```
+
 ---
 
 ## Utilities

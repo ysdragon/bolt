@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod cache;
 pub mod config;
+pub mod cron;
 pub mod logging;
 pub mod middleware;
 pub mod openapi;
@@ -35,6 +36,7 @@ unsafe extern "C" {
 pub use auth::*;
 pub use cache::*;
 pub use config::*;
+pub use cron::*;
 pub use logging::*;
 pub use middleware::*;
 pub use openapi::*;
@@ -84,6 +86,7 @@ impl std::fmt::Debug for HttpServer {
             .field("session_secret", &"<redacted>")
             .field("ws_clients", &self.ws_clients.len())
             .field("sse_max_subscribers", &self.sse_max_subscribers)
+            .field("jobs", &self.job_registry.len())
             .finish_non_exhaustive()
     }
 }
@@ -205,6 +208,8 @@ pub struct HttpServer {
     pub ws_dropped_count: Arc<std::sync::atomic::AtomicU64>,
     /// Sse max subscribers.
     pub sse_max_subscribers: usize,
+    /// Scheduled interval jobs.
+    pub job_registry: Arc<JobRegistry>,
 }
 
 impl HttpServer {
@@ -269,6 +274,7 @@ impl HttpServer {
             ws_event_aborted: Arc::new(Mutex::new(false)),
             ws_dropped_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sse_max_subscribers: 1000,
+            job_registry: Arc::new(JobRegistry::new()),
         };
         server.max_multipart_fields = server.config.max_multipart_fields;
         server.max_multipart_field_size = server.config.max_multipart_field_size;
@@ -314,6 +320,9 @@ impl HttpServer {
             rate_limit: None,
             before_middleware: Vec::new(),
             after_middleware: Vec::new(),
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         });
     }
 
@@ -349,6 +358,61 @@ impl HttpServer {
                 route
                     .constraints
                     .push((param_name.to_string(), pattern.to_string()));
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Set the request body schema on every route with this handler name.
+    /// Returns true when at least one route matched.
+    pub fn set_route_body_schema(&mut self, handler_name: &str, schema_text: &str) -> bool {
+        let mut found = false;
+        for route in &mut self.routes {
+            if route.handler_name == handler_name {
+                route.body_schema = Some(schema_text.to_string());
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Set the params schema on every route with this handler name.
+    /// Returns true when at least one route matched.
+    pub fn set_route_params_schema(&mut self, handler_name: &str, schema_text: &str) -> bool {
+        let mut found = false;
+        for route in &mut self.routes {
+            if route.handler_name == handler_name {
+                route.params_schema = Some(schema_text.to_string());
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Add a response schema for one status code on every route with this
+    /// handler name, replacing an earlier schema for the same status.
+    /// Returns true when at least one route matched.
+    pub fn add_route_response_schema(
+        &mut self,
+        handler_name: &str,
+        status: u16,
+        schema_text: &str,
+    ) -> bool {
+        let mut found = false;
+        for route in &mut self.routes {
+            if route.handler_name == handler_name {
+                if let Some(existing) = route
+                    .response_schemas
+                    .iter_mut()
+                    .find(|(code, _)| *code == status)
+                {
+                    existing.1 = schema_text.to_string();
+                } else {
+                    route
+                        .response_schemas
+                        .push((status, schema_text.to_string()));
+                }
                 found = true;
             }
         }
@@ -404,7 +468,7 @@ pub static SERVER_STARTED: std::sync::atomic::AtomicBool =
 pub(crate) mod test_support {
     use super::{
         AppState, Arc, DashMap, HashMap, Mutex, RouteDefinition, RouteMeta, VmWork,
-        build_route_metas, check_route_constraints,
+        build_route_metas, check_route_constraints, validate_route_schemas,
     };
     use actix_web::{App, web};
     use std::str::FromStr;
@@ -424,6 +488,8 @@ pub(crate) mod test_support {
             before_middleware: Vec::new(),
             after_middleware: Vec::new(),
             limiter: OnceLock::new(),
+            body_validator: None,
+            params_validator: None,
         })
     }
 
@@ -436,14 +502,52 @@ pub(crate) mod test_support {
         test_handle_request_core(req, state, payload, direct_route_meta()).await
     }
 
-    #[expect(
-        clippy::unused_async,
-        reason = "actix handler wrappers require a future-returning test helper"
-    )]
+    /// Buffer the payload and run route schema validation, returning the
+    /// 400 response when validation fails. Mirrors the real pipeline in
+    /// `handle_request` so unit tests exercise the same behavior.
+    async fn test_schema_validation_response(
+        req: &actix_web::HttpRequest,
+        payload: &mut web::Payload,
+        meta: &RouteMeta,
+        path_params: &HashMap<String, String>,
+    ) -> Option<actix_web::HttpResponse> {
+        use futures_util::StreamExt;
+        if meta.body_validator.is_none() && meta.params_validator.is_none() {
+            return None;
+        }
+        let mut body_bytes = Vec::new();
+        while let Some(chunk) = payload.next().await {
+            if let Ok(bytes) = chunk {
+                body_bytes.extend_from_slice(&bytes);
+            }
+        }
+        let query_map: HashMap<String, Vec<String>> =
+            form_urlencoded::parse(req.query_string().as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .fold(HashMap::new(), |mut map, (k, v)| {
+                    map.entry(k).or_default().push(v);
+                    map
+                });
+        let errors = validate_route_schemas(meta, &body_bytes, path_params, &query_map);
+        if errors.is_empty() {
+            return None;
+        }
+        let body = serde_json::json!({
+            "error": "validation failed",
+            "details": errors,
+        })
+        .to_string();
+        Some(
+            actix_web::HttpResponse::BadRequest()
+                .content_type("application/json")
+                .body(body),
+        )
+    }
+
     pub(crate) async fn test_handle_request_core(
         req: actix_web::HttpRequest,
         state: web::Data<AppState>,
-        _payload: web::Payload,
+        mut payload: web::Payload,
         meta: Arc<RouteMeta>,
     ) -> actix_web::HttpResponse {
         // Build a minimal response using the same logic as handle_request
@@ -458,6 +562,14 @@ pub(crate) mod test_support {
             return actix_web::HttpResponse::BadRequest()
                 .content_type("text/plain; charset=utf-8")
                 .body(format!("Invalid parameter: {failed_param}"));
+        }
+
+        // Mirror the real pipeline: buffer the body, then run the route
+        // schema validation before the (skipped) VM dispatch.
+        if let Some(resp) =
+            test_schema_validation_response(&req, &mut payload, &meta, &path_params).await
+        {
+            return resp;
         }
 
         let headers: HashMap<String, String> = req
@@ -591,7 +703,7 @@ pub(crate) mod test_support {
     > {
         let state = build_test_app_state();
         let state_data = web::Data::new(state);
-        let route_metas = build_route_metas(&routes);
+        let route_metas = build_route_metas(&routes).expect("test routes have valid schemas");
 
         let mut app = App::new()
             .app_data(state_data)
@@ -681,6 +793,30 @@ mod tests {
             .find(|r| r.handler_name == "other")
             .unwrap();
         assert_eq!(other.constraints, Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn test_route_schemas_set_by_handler_name() {
+        let mut server = HttpServer::new(std::ptr::null_mut());
+        server.add_route("POST", "/users", "create_user");
+        server.add_route("GET", "/users/:id", "get_user");
+
+        assert!(server.set_route_body_schema("create_user", "{\"type\":\"object\"}"));
+        assert!(!server.set_route_body_schema("missing", "{\"type\":\"object\"}"));
+        assert!(server.set_route_params_schema("get_user", "{\"type\":\"object\"}"));
+        assert!(!server.set_route_params_schema("missing", "{\"type\":\"object\"}"));
+        assert!(server.add_route_response_schema("create_user", 201, "{\"type\":\"object\"}"));
+        assert!(!server.add_route_response_schema("missing", 201, "{\"type\":\"object\"}"));
+        // Re-declaring the same status replaces the earlier schema.
+        assert!(server.add_route_response_schema("create_user", 201, "{\"type\":\"array\"}"));
+
+        let create = &server.routes[0];
+        assert_eq!(create.body_schema.as_deref(), Some("{\"type\":\"object\"}"));
+        assert_eq!(create.response_schemas.len(), 1);
+        assert_eq!(create.response_schemas[0].1, "{\"type\":\"array\"}");
+        let get = &server.routes[1];
+        assert_eq!(get.params_schema.as_deref(), Some("{\"type\":\"object\"}"));
+        assert!(get.body_schema.is_none());
     }
 
     #[test]

@@ -37,6 +37,7 @@ use std::time::Duration;
 use super::{
     AppState, HttpServer, MAX_LIMITER_KEYS, PendingResponse, ResponseBody, RouteMeta, UploadedFile,
     VmWork, build_route_limiter, check_route_constraints, is_ip_allowed, rate_limit_key,
+    validate_route_schemas,
 };
 use crate::HTTP_SERVER_TYPE;
 
@@ -555,6 +556,29 @@ pub(crate) async fn handle_request(
                     .insert_header(("X-Request-Id", request_id_str.clone()))
                     .body("CSRF token verification failed");
             }
+        }
+    }
+
+    // Per-route schema validation runs after the body is buffered and
+    // before the request reaches the VM, so a failing request never
+    // runs handler code. Routes without schemas skip this entirely.
+    if meta.body_validator.is_some() || meta.params_validator.is_some() {
+        let query_map = if meta.params_validator.is_some() {
+            parse_query(&req.uri().to_string())
+        } else {
+            HashMap::new()
+        };
+        let errors = validate_route_schemas(&meta, &body_bytes, &path_params, &query_map);
+        if !errors.is_empty() {
+            let body = serde_json::json!({
+                "error": "validation failed",
+                "details": errors,
+            })
+            .to_string();
+            return HttpResponse::BadRequest()
+                .insert_header(("X-Request-Id", request_id_str.clone()))
+                .content_type("application/json")
+                .body(body);
         }
     }
 
@@ -1169,6 +1193,9 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
 
         let app = aw_test::init_service(build_test_app(routes)).await;
@@ -1198,6 +1225,9 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
 
         let app = aw_test::init_service(build_test_app(routes)).await;
@@ -1227,6 +1257,9 @@ mod tests {
             rate_limit: None,
             before_middleware: vec![],
             after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
         }];
 
         let app = aw_test::init_service(build_test_app(routes)).await;

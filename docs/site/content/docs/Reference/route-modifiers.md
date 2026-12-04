@@ -54,6 +54,30 @@ tag("Users")
 tag("Admin")
 ```
 
+### schema(cJson)
+Validate the JSON request body against a JSON Schema. Invalid bodies return `400` with `{"error":"validation failed","details":[...]}` before the handler runs. Also appears as the OpenAPI `requestBody`.
+
+```ring
+@post("/users", func { ... })
+schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
+```
+
+### schemaParams(cJson)
+Validate merged path and query parameters against a JSON Schema (object; all values are strings). Invalid parameters return `400` with details. Also appears in OpenAPI parameters.
+
+```ring
+@get("/users/:id", func { ... })
+schemaParams('{"type":"object","properties":{"id":{"type":"string","pattern":"^[0-9]+$"}}}')
+```
+
+### schemaResponse(nStatus, cJson)
+Document a response schema in the OpenAPI document. Documentation only; responses are not validated at runtime.
+
+```ring
+@post("/users", func { ... })
+schemaResponse(201, '{"type":"object","properties":{"id":{"type":"integer"}}}')
+```
+
 ### prefix(cPrefix) / endPrefix()
 Group routes under a common prefix.
 

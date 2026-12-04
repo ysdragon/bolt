@@ -57,6 +57,29 @@ fn compile_cached_regex(pattern: &str) -> Option<regex::Regex> {
 // JSON Schema Validation
 // ========================================
 
+/// Parse schema text and compile it into a validator.
+///
+/// The error message names which step failed so callers can surface it
+/// directly to the Ring program that supplied the schema.
+pub(crate) fn compile_json_schema(schema_text: &str) -> Result<jsonschema::Validator, String> {
+    let schema_value: serde_json::Value =
+        serde_json::from_str(schema_text).map_err(|e| format!("schema is not valid JSON: {e}"))?;
+    jsonschema::validator_for(&schema_value)
+        .map_err(|e| format!("schema is not a valid JSON Schema: {e}"))
+}
+
+/// Check that schema text is valid JSON and a valid JSON Schema.
+///
+/// Used at registration time so a bad schema fails where it is declared
+/// instead of at server startup or first request.
+///
+/// # Errors
+///
+/// Returns a message naming the parse or schema problem.
+pub(crate) fn check_json_schema(schema_text: &str) -> Result<(), String> {
+    compile_json_schema(schema_text).map(|_| ())
+}
+
 /// bolt_validate_json(json_str, schema_str) → 1 if valid, 0 if not
 bolt_func!(bolt_validate_json, |p| {
     ring_check_paracount!(p, 2);

@@ -219,6 +219,13 @@ fn register_all(state: ring_lang_rs::RingState) {
 
     "bolt_health_status" => bolt_health_status,
 
+    // Scheduled jobs
+    "bolt_cron_every" => bolt_cron_every,
+    "bolt_cron_named" => bolt_cron_named,
+    "bolt_cron_cancel" => bolt_cron_cancel,
+    "bolt_cron_remove" => bolt_cron_remove,
+    "bolt_cron_list" => bolt_cron_list,
+
     // JSON Schema Validation
     "bolt_validate_json" => bolt_validate_json,
     "bolt_validate_json_errors" => bolt_validate_json_errors,
@@ -244,6 +251,9 @@ fn register_all(state: ring_lang_rs::RingState) {
     "bolt_route_describe" => bolt_route_describe,
     "bolt_route_tag" => bolt_route_tag,
     "bolt_add_constraint" => bolt_add_constraint,
+    "bolt_route_body_schema" => bolt_route_body_schema,
+    "bolt_route_params_schema" => bolt_route_params_schema,
+    "bolt_route_response_schema" => bolt_route_response_schema,
 
     // Route Constraints (Regex validation)
     "bolt_validate_param" => bolt_validate_param,
