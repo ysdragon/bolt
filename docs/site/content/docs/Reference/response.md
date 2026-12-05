@@ -11,6 +11,8 @@ Send text response (200 OK).
 $bolt.send("Hello World")
 ```
 
+All response statuses must be integers between 200 and 599 (final responses only). A status outside that range, or a non-integer, raises an error instead of being sent.
+
 ### $bolt.sendStatus(nStatus)
 Send status code only.
 

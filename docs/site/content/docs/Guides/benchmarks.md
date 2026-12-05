@@ -67,7 +67,7 @@ Hello-world endpoint tested with `wrk -t16 -c1000 -d30s` on a dedicated server w
       <td><strong>Ring/Rust</strong></td>
       <td class="num"><strong>584,918</strong></td>
       <td class="num"><strong>1.62ms</strong></td>
-      <td class="num"><span class="badge badge-bolt">—</span></td>
+      <td class="num"><span class="badge badge-bolt">-</span></td>
       <td class="bar-col"><div class="bar bar-bolt" style="width:14%"></div></td>
     </tr>
     <tr class="bm-slower">

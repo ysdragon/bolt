@@ -50,12 +50,12 @@ ring app.ring
 
 ## What's Happening
 
-1. `load "bolt.ring"` — loads the Bolt framework
-2. `new Bolt() { ... }` — creates a new server instance
-3. `port = 3000` — sets the listening port
-4. `@get("/", func { ... })` — defines a GET route
-5. `$bolt.send(...)` — sends a text response
-6. `$bolt.json(...)` — sends a JSON response
-7. `$bolt.param("id")` — reads a URL parameter
-8. `$bolt.jsonBody()` — parses the request body as JSON
-9. `where("id", "[0-9]+")` — constrains the `:id` param to digits
+1. `load "bolt.ring"` - loads the Bolt framework
+2. `new Bolt() { ... }` - creates a new server instance
+3. `port = 3000` - sets the listening port
+4. `@get("/", func { ... })` - defines a GET route
+5. `$bolt.send(...)` - sends a text response
+6. `$bolt.json(...)` - sends a JSON response
+7. `$bolt.param("id")` - reads a URL parameter
+8. `$bolt.jsonBody()` - parses the request body as JSON
+9. `where("id", "[0-9]+")` - constrains the `:id` param to digits

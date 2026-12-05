@@ -71,3 +71,7 @@ new Bolt() {
     $bolt.jsonWithStatus(201, [:id = createUser(data)])
 })
 ```
+
+### Panic Boundary
+
+Every Ring-facing callback runs behind a panic boundary: if Rust code inside a callback panics, the panic is caught, logged to stderr as `[bolt] internal error in Ring callback: ...`, and reported to the VM as a Ring `internal error` instead of unwinding through the VM and aborting the process. A handler that hits this path behaves like any other Ring runtime error: the `@error` handler runs, and a request with no response gets 500.

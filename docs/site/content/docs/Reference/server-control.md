@@ -17,3 +17,11 @@ Stop the server gracefully.
 ```ring
 $bolt.stop()
 ```
+
+### $bolt.free()
+Release the server object. Safe to call more than once: the handle is nulled after the first release. Call only after the server has stopped (`bolt_listen` returned); the handle is unusable afterwards. Typical apps create one server per process, so skipping this leaks a bounded amount only.
+
+```ring
+$bolt.stop()
+$bolt.free()
+```

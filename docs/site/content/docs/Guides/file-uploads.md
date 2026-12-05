@@ -69,6 +69,10 @@ summary: "Handling single and multiple file uploads with multipart forms"
 })
 ```
 
+### Save Path Safety
+
+`fileSave()` refuses unsafe targets: path traversal (`..`) and absolute paths are rejected, the parent directory is canonicalized and confined, and a symlink at the target path is refused at open time (`O_NOFOLLOW` on Unix, reparse-point check on Windows). A symlink swapped in between the path check and the open is still refused instead of followed. One residual remains: a hard link to an outside file is still writable, which requires local write access to the upload directory.
+
 ### HTML Form
 
 ```html

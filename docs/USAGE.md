@@ -24,7 +24,9 @@ A comprehensive guide to building web applications with Bolt.
 18. [Configuration](#configuration)
 19. [Utility Classes](#utility-classes)
 20. [OpenAPI Documentation](#openapi-documentation)
-21. [Testing & Deployment](#testing--deployment)
+21. [Route Schemas](#route-schemas)
+22. [Scheduler](#scheduler)
+23. [Testing & Deployment](#testing--deployment)
 
 ---
 
@@ -169,13 +171,13 @@ A `*` segment matches the rest of the URL path (including `/`), enabling
 catch-all routes such as SPA fallbacks, proxies, or custom 404 handlers.
 
 ```ring
-# Named wildcard — capture the matched tail
+# Named wildcard - capture the matched tail
 @get("/files/*path", func {
     # /files/a/b/c.txt → path = "a/b/c.txt"
     $bolt.json([:path = $bolt.param("path")])
 })
 
-# Anonymous wildcard — match anything, no param captured
+# Anonymous wildcard - match anything, no param captured
 @get("/*", func {
     $bolt.html(renderTemplate("index.html"))
 })
@@ -1252,7 +1254,7 @@ new Bolt() {
     })
     
     @post("/submit", func {
-        # CSRF already verified by auto-verify — just process the request
+        # CSRF already verified by auto-verify - just process the request
         $bolt.send("Success!")
     })
 }
@@ -1316,7 +1318,7 @@ new Bolt() {
     
     # Force HTTPS redirect.
     # Only trust X-Forwarded-Proto behind a configured proxy whitelist
-    # (proxyWhitelist()). Never echo the Host header into a redirect —
+    # (proxyWhitelist()). Never echo the Host header into a redirect -
     # use your own domain (or a validated allowlist). $bolt.uri() returns
     # the real request path+query; $bolt.path() returns the route pattern.
     @before(func {
@@ -1807,6 +1809,93 @@ new Bolt() {
     # Your routes...
 }
 ```
+
+---
+
+## Route Schemas
+
+Attach JSON Schemas to a route to validate requests before your handler runs and to feed the generated OpenAPI document. Schemas are checked when registered; an invalid schema raises an error, and a schema that does not compile fails server start. Routes without schemas behave exactly as before.
+
+### Validating Request Bodies
+
+`schema()` validates the JSON request body. A body that is not valid JSON, or that fails the schema, is rejected with `400` and `{"error":"validation failed","details":[...]}` (details capped at 20) and the handler is not called:
+
+```ring
+@post("/users", func {
+    data = $bolt.jsonBody()
+    $bolt.jsonWithStatus(201, [:id = 1, :name = data[:name]])
+})
+schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1},"age":{"type":"integer","minimum":0}}}')
+```
+
+Body schemas are JSON-only: they apply to requests that carry a JSON body. Multipart requests skip body-schema validation (their form fields and files are not JSON), while parameter schemas still apply to them.
+
+### Validating Parameters
+
+`schemaParams()` validates path and query parameters together. All parameter values are strings, so use `type: "string"` with `pattern` or `enum`. Path values win on name clashes:
+
+```ring
+@get("/users/:id", func {
+    $bolt.json([:id = $bolt.param("id")])
+})
+schemaParams('{"type":"object","properties":{"id":{"type":"string","pattern":"^[0-9]+$"},"verbose":{"type":"string","enum":["0","1"]}}}')
+```
+
+When a query key repeats (`?verbose=0&verbose=1`), every value is checked, not just the first. Repeated values are validated in every combination: each combination of one value per repeated key is checked as a whole, up to 256 combinations per request. A request whose repeated values combine into more than 256 possibilities is rejected with `400` and the detail `too many combinations of repeated query parameter values to validate (limit 256)` instead of being partially checked.
+
+### Documenting Responses
+
+`schemaResponse()` declares the schema of a response for the OpenAPI document. It does not validate responses at runtime. The status must be an integer between 200 and 599. Re-declaring a status replaces it:
+
+```ring
+@post("/users", func {
+    $bolt.jsonWithStatus(201, [:id = 1])
+})
+schemaResponse(201, '{"type":"object","properties":{"id":{"type":"integer"}}}')
+```
+
+When docs are enabled with `enableDocs()`, route schemas appear in the generated OpenAPI document automatically: the body schema becomes the operation `requestBody`, parameter schemas are attached to path parameters and added as query parameters, and declared responses are listed with their schemas. Local `$ref` pointers (into `$defs` or `definitions`) are inlined during generation, with percent-decoded fragments, so the document never depends on definitions that only exist inside one route schema.
+
+---
+
+## Scheduler
+
+Interval jobs that invoke Ring handlers on a timer. Handlers run on the VM thread, so a long job delays request handling like a long request handler. Job errors are recorded per job and never crash the server. The first run happens after one full interval.
+
+### Registering Jobs
+
+`every()` runs a handler every N seconds. `cron()` does the same with a name, so the job can be replaced or removed later. Both return a numeric job id:
+
+```ring
+new Bolt() {
+    port = 3000
+
+    every(60, func {
+        # runs every minute
+    })
+
+    cron("cleanup", 300, func {
+        # runs every 5 minutes
+    })
+
+    @get("/", func {
+        $bolt.send("Hello from Bolt!")
+    })
+}
+```
+
+Registering a named job with a name that already exists replaces the old job (the old timer is cancelled before the replacement starts, so the old handler never ticks after replacement).
+
+### Managing Jobs at Runtime
+
+```ring
+jobId = every(10, func { ... })
+cancelJob(jobId)        # stop by id, returns 1 if cancelled
+removeJob("cleanup")    # stop by name, returns 1 if removed
+jobs = listJobs()       # [[:id=1, :name="cleanup", :interval=300, :runs=4, :lastError=""]]
+```
+
+Handler names are validated as Ring identifiers at registration; an invalid name raises immediately instead of failing when the timer fires.
 
 ---
 

@@ -21,4 +21,11 @@ if !$bolt.checkRateLimit()
 ok
 ```
 
-The per-IP rate limiter and per-route governor limiters both run periodic cleanup (every 5 minutes) to remove expired entries, preventing unbounded memory growth from unique IP addresses. The per-IP map is hard-capped at 200,000 entries with fail-open behavior under distributed flood (requests are allowed through when the cap is reached). A warning is logged when a per-route limiter exceeds 10,000 tracked keys.
+### $bolt.setRateLimitCap(nCap)
+Set the tracked-IP cap for the global per-IP limiter. `nCap` must be an integer between 1 and 10,000,000. Default: 200,000. At the cap, requests from new IPs are denied (fail-closed).
+
+```ring
+$bolt.setRateLimitCap(50000)
+```
+
+The per-IP rate limiter and per-route governor limiters both run periodic cleanup (every 5 minutes) to remove expired entries, preventing unbounded memory growth from unique IP addresses. The per-IP map is hard-capped at 200,000 entries (configurable with `setRateLimitCap()`) with fail-closed behavior under distributed flood: requests from new IPs past the cap are denied. Per-route limiters are hard-capped at 100,000 keys with the same fail-closed behavior, and a warning is logged when a per-route limiter exceeds the cap. IPv6 clients are aggregated by /64 for per-route keys.

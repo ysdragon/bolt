@@ -71,3 +71,7 @@ new Bolt() {
     # Your routes...
 }
 ```
+
+### Schema References in the Generated Document
+
+Local `$ref` pointers in route schemas (into `$defs` or `definitions`) are inlined when the OpenAPI document is generated, for body, parameter, and response schemas alike, so strict root-relative resolvers never meet a dangling `#/$defs/...` reference. Fragments are percent-decoded before lookup, so `#/$defs/a%20b` resolves to the `a b` definition. Sibling keywords next to a `$ref` intersect with the referenced schema (emitted as `allOf` on collision) instead of overwriting it. References that cannot be resolved locally (external files, cycles) are left as written; generation never fails over them.

@@ -166,3 +166,10 @@ Force the `Secure` flag on session cookies even when TLS is not enabled. Useful 
 ```ring
 forceSecureCookies()
 ```
+
+### requestIdUuid()
+Use UUIDv4 `X-Request-Id` values (globally unique across processes and restarts) instead of the default process-tagged monotonic counter. The default (12-hex process tag + counter hex) is already unique across restarts and instances and monotonic, which is all log correlation needs; UUID mode costs more per request. Call before listen; pre-listen configuration only. `$bolt.requestId()` always matches the response header.
+
+```ring
+requestIdUuid()
+```

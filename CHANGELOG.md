@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### ⚠️ Breaking Changes
+### Breaking Changes
 
 - **JWT verification now requires `exp`**: `jwt_verify()`/`jwt_decode()` reject correctly-signed tokens that lack an `exp` claim (previously accepted as never-expiring), validate `nbf`, and use an explicit 30s clock-skew leeway. Tokens produced by `jwt_encode()`/`jwt_encode_exp()` always include `exp` and are unaffected.
 - **CSRF auto-verification covers all non-safe methods**: custom verbs (e.g. `PURGE`, `PROPFIND`) now require a valid CSRF token; only `GET`/`HEAD`/`OPTIONS`/`TRACE` are exempt. CSRF tokens dated more than 60s in the future are rejected.
@@ -20,12 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Post-start configuration raises**: CSRF, proxy-whitelist, session and cache setters refuse changes while the server is listening.
 - **JWT default TTL**: `jwt_encode()` now applies a default 3600-second TTL when `expires_in` is omitted. Previously, omitting `expires_in` produced a token with no `exp` claim (never expires). Explicitly pass `expires_in` to control token lifetime. Explicit TTLs that are zero, negative, NaN, or infinite are now rejected with an error instead of saturating to 0 (immediate expiry).
 - **CSRF query-string removed**: `_csrf` is no longer accepted via the GET query string. Tokens must be sent via the `X-CSRF-Token` header or the `_csrf` form field. Query-string CSRF tokens leak via server logs, browser history, and referrer headers.
-- **AES ciphertext format change**: String keys (anything that is not a raw 32-byte key) are now stretched with Argon2id (m=19MiB, t=2, p=1) using a random 16-byte salt prepended to the output. Ciphertexts produced with string keys by older versions will not decrypt. Raw 32-byte keys continue to use the legacy `nonce || ciphertext` format. A 32-character password is treated as a raw key (no stretching) — use a longer or shorter password to ensure Argon2id key derivation applies.
+- **AES ciphertext format change**: String keys (anything that is not a raw 32-byte key) are now stretched with Argon2id (m=19MiB, t=2, p=1) using a random 16-byte salt prepended to the output. Ciphertexts produced with string keys by older versions will not decrypt. Raw 32-byte keys continue to use the legacy `nonce || ciphertext` format. A 32-character password is treated as a raw key (no stretching) - use a longer or shorter password to ensure Argon2id key derivation applies.
 - **WebSocket origin validation**: Origin check requires the exact host and effective port, not substring or hostname-only containment. `example.com` no longer matches `example.com.attacker.tld`, and `example.com:8443` no longer matches `example.com:443` (different origin).
-- **`X-Request-Id` is now a process-tagged counter by default**: the global monotonic request counter prefixed with a 48-bit per-process tag (~50ns/req) replaces the per-request UUIDv4 (~262ns/req). Measured ~7–9% higher throughput than UUID mode in `wrk` testing on a contended 2-core box (the ~2% microbenchmark estimate was a lower bound); the gain is contention-dependent. IDs are monotonic, unique across process restarts/instances — all log correlation needs. Call `requestIdUuid()` before listen to restore globally-unique UUIDv4 IDs. `$bolt.requestId()` always matches the header.
-- **Numeric config upper bounds (u32::MAX)**: `rateLimit()`/`routeRateLimit()` now reject `max_requests` or `window_seconds` above 4294967295 — `2^32` previously truncated through the u32 quota cast and silently became a **1-request burst**; `sseMaxSubscribers()` rejects values above 4294967295 (previously saturated to `usize::MAX`, disabling the cap); `jwtEncodeExp()` rejects TTLs above 4294967295 seconds (~136 years), which previously overflowed the `exp` claim.
+- **`X-Request-Id` is now a process-tagged counter by default**: the global monotonic request counter prefixed with a 48-bit per-process tag (~50ns/req) replaces the per-request UUIDv4 (~262ns/req). Measured ~7–9% higher throughput than UUID mode in `wrk` testing on a contended 2-core box (the ~2% microbenchmark estimate was a lower bound); the gain is contention-dependent. IDs are monotonic, unique across process restarts/instances - all log correlation needs. Call `requestIdUuid()` before listen to restore globally-unique UUIDv4 IDs. `$bolt.requestId()` always matches the header.
+- **Numeric config upper bounds (u32::MAX)**: `rateLimit()`/`routeRateLimit()` now reject `max_requests` or `window_seconds` above 4294967295 - `2^32` previously truncated through the u32 quota cast and silently became a **1-request burst**; `sseMaxSubscribers()` rejects values above 4294967295 (previously saturated to `usize::MAX`, disabling the cap); `jwtEncodeExp()` rejects TTLs above 4294967295 seconds (~136 years), which previously overflowed the `exp` claim.
 
-### Fixed (security audit — continued)
+### Fixed (security - continued)
 
 - **Upload symlink refusal at open time**: `file_save` now opens the target with `O_NOFOLLOW` on Unix (reparse-point check on Windows), so a symlink swapped in between the path check and the open is refused by the kernel instead of followed.
 - **Template includes never follow symlinks**: includes are opened through a directory-fd walk (`openat` with `O_NOFOLLOW` per component) on Unix, so a symlink component inside an include path is refused even if swapped in after the confinement check.
@@ -48,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Session locks**: parking_lot (no poisoning) + atomic get-or-create (no lost writes under concurrency).
 - **WebSocket/SSE lifecycle**: abort flag reset per event, abort-aware sends, atomic room/count removal, guaranteed Close frames, timed-out work skipped, SSE subscriber slots released on 404.
 - **Handler-supplied response headers validated**: invalid header names/values in `ResponseBody::Bytes` responses and invalid `Set-Cookie` values are now dropped instead of turning into a 500 at send time; case-insensitive header comparison.
+- **OpenAPI `$ref` inlining**: local `$ref` pointers in route schemas are inlined when generating the OpenAPI document (parameters, request bodies, and responses), so strict root-relative resolvers never meet a dangling `#/$defs/...` reference. Sibling keywords next to a `$ref` intersect with the referenced schema (emitted as `allOf` on collision) instead of overwriting it. References that cannot be resolved locally (external files, cycles) are left as written; generation never fails over them.
 - **OpenAPI `$ref` percent-decoding**: local `$ref` fragments in route schemas are percent-decoded before lookup when generating the OpenAPI document, so a reference like `#/$defs/a%20b` resolves to the `a b` definition and inlines instead of dangling. Runtime validation already handled these references correctly; only the generated document was wrong.
 
 ### Performance
@@ -75,11 +76,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Template fuel limits via minijinja fuel feature (100k instruction cap on template rendering).
 - Raw request URI exposed via `bolt_req_uri` and `uri` field on `RequestContext`, distinct from the matched route pattern.
 - WebSocket close frame with optional code and reason fields forwarded to actix-ws close frames.
-- Support for multiple TLS private key formats — tries PKCS#8, RSA (PKCS#1), and EC (SEC1) in sequence.
+- Support for multiple TLS private key formats - tries PKCS#8, RSA (PKCS#1), and EC (SEC1) in sequence.
 - `bolt_escape_js_dq` for escaping JavaScript in double-quoted string contexts (complements `bolt_escape_js` for single-quoted contexts).
 - Default `ringvm_errorhandler` registered when no `@error()` handler is set, preventing Ring runtime errors from killing the server process. Unhandled errors return 500 Internal Server Error instead of crashing.
 - VM thread handle stored in `VM_THREAD` and joined on next `bolt_listen` to prevent two threads racing on the same non-thread-safe Ring VM.
-- `Done(None)` (handler error, VM alive) now returns 500 Internal Server Error; `ChannelDown` (VM thread gone) returns 503 Service Unavailable — previously both returned 503.
+- `Done(None)` (handler error, VM alive) now returns 500 Internal Server Error; `ChannelDown` (VM thread gone) returns 503 Service Unavailable - previously both returned 503.
 - Request timeout via `tokio::time::timeout` around VM send+response_wait, returning 504 Gateway Timeout on deadline expiry.
 
 #### Security
@@ -253,7 +254,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Duplicated SSE params parsing extracted into `extract_sse_params` helper; duplicated file-to-list conversion extracted into `add_file_to_list!` macro.
 - `MAX_TEMPLATE_CACHE` hoisted to module level; `expire_after_update` delegates to `expire_after_create` in cache expiry.
 - Redundant JSON encoding removed in response and JWT helpers on the Ring side.
-- Intermediate `bolt_json_encode` call eliminated in `render`, `renderFile`, and `renderTemplate` — native Rust layer now accepts ring lists directly.
+- Intermediate `bolt_json_encode` call eliminated in `render`, `renderFile`, and `renderTemplate` - native Rust layer now accepts ring lists directly.
 - Form body parsing and header normalization restructured: `form_urlencoded` crate added for `application/x-www-form-urlencoded` decoding; header keys lowercased at collection time for O(1) lookup; session cookie construction delegates to the `cookie` crate parser.
 - Unused `request_id` variable removed from test setup.
 - `process::exit` replaced with error propagation in `bolt_listen`; `run_server` returns `Result`.
@@ -282,7 +283,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Datetime overflow on extreme `add_days`/`add_hours` inputs (silent wraparound to wrong timestamps).
 - Email validation regex now allows dots in local part but rejects consecutive dots (`..`).
 - JSON sentinel strings (`__JSON_TRUE__`/`__JSON_FALSE__`) now round-trip correctly through decode→encode instead of being coerced to booleans.
-- Race conditions in WebSocket connection counting — global and per-IP counters now increment before handshake and roll back on failure.
+- Race conditions in WebSocket connection counting - global and per-IP counters now increment before handshake and roll back on failure.
 - Per-client rate limiting now correctly uses the request handle instead of a global check.
 - IO protocol errors handled silently in the WebSocket message loop.
 - Rate limit interval integer division fixed (caused panic at rates >1000/sec); now uses microseconds with `.max(1)`.
@@ -305,5 +306,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - Axum and Ring HTTPLib entries from benchmark comparisons.
-- `forceSecureCookies` setter — replaced by automatic TLS-aware Secure cookie handling.
+- `forceSecureCookies` setter - replaced by automatic TLS-aware Secure cookie handling.
 - Allowlist restrictions on `bolt_env_get`.

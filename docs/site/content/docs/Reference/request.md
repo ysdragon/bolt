@@ -59,7 +59,7 @@ contentType = $bolt.header("Content-Type")
 ```
 
 ### $bolt.body()
-Get raw request body as string (lossy UTF-8 — binary bytes replaced with U+FFFD).
+Get raw request body as string (lossy UTF-8 - binary bytes replaced with U+FFFD).
 
 ```ring
 raw = $bolt.body()

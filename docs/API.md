@@ -35,6 +35,7 @@ typical pattern, so omitting `free()` leaks only a bounded allocation.
 - [CORS](#cors)
 - [Rate Limiting](#rate-limiting)
 - [Validation](#validation)
+- [Scheduler](#scheduler)
 - [Utilities](#utilities)
 - [Health](#health)
 - [OpenAPI Documentation](#openapi-documentation)
@@ -46,6 +47,8 @@ typical pattern, so omitting `free()` leaks only a bounded allocation.
 - [Crypto Class](#crypto-class)
 - [DateTime Class](#datetime-class)
 - [Sanitize Class](#sanitize-class)
+- [Complete Example](#complete-example)
+- [Low-Level Function Index](#low-level-function-index)
 
 ---
 
@@ -57,7 +60,7 @@ Security-relevant defaults. Change them explicitly where noted.
 |---|---|---|
 | Body size limit | 50 MiB | `setBodyLimit(bytes)` |
 | Request timeout | 30 s | `setTimeout(ms)` handler deadline; 504 on expiry; positive, ≤ 1 year; Actix read timeout follows it, capped at 60 s |
-| Session TTL | 300 s absolute | `sessionTtl(secs)`; reads do NOT extend it |
+| Session TTL | 300 s absolute | `setSessionTTL(secs)`; reads do NOT extend it |
 | CSRF auto-verify | off | enable with `csrfAutoVerify()` after `enableCsrf(secret)`; covers all non-safe methods incl. custom verbs |
 | Cookies | `HttpOnly; SameSite=Lax` | `Secure` added automatically under TLS or `forceSecureCookies()`; `setCookieEx()` to opt out |
 | JWT | `exp` required on verify | `jwtEncode()` defaults to 3600 s TTL; registered claims (`exp/iat/nbf/aud/iss`) rejected in caller data |
@@ -161,6 +164,24 @@ setCacheTTL(600)  # 10 minutes
 ```
 
 **Default:** 300 seconds (5 minutes)
+
+### setMultipartFieldCountLimit(nMaxFields)
+Set the maximum number of multipart form fields per request. `nMaxFields` must be 0–4294967295; out-of-range values raise.
+
+```ring
+setMultipartFieldCountLimit(500)
+```
+
+**Default:** 1,000 fields
+
+### setMultipartFieldSizeLimit(nBytes)
+Set the maximum size of a single multipart form field in bytes. `nBytes` must be 0–4294967295; out-of-range values raise.
+
+```ring
+setMultipartFieldSizeLimit(5 * 1024 * 1024)  # 5MB per field
+```
+
+**Default:** 10,485,760 bytes (10MB)
 
 ### enableTls(cCertPath, cKeyPath)
 Enable HTTPS with TLS certificates.
@@ -267,13 +288,13 @@ A `*` segment matches the rest of the URL path (including `/`), enabling
 catch-all routes such as SPA fallbacks, proxies, or custom 404 handlers.
 
 ```ring
-# Named wildcard — capture the matched tail
+# Named wildcard - capture the matched tail
 @get("/files/*path", func {
     # /files/a/b/c.txt → path = "a/b/c.txt"
     $bolt.json([:path = $bolt.param("path")])
 })
 
-# Anonymous wildcard — match anything, no param captured
+# Anonymous wildcard - match anything, no param captured
 @get("/*", func {
     $bolt.html(renderTemplate("index.html"))
 })
@@ -302,6 +323,8 @@ Register a global error handler.
     $bolt.serverError("Something went wrong")
 })
 ```
+
+Every Ring-facing callback also runs behind a panic boundary: if Rust code inside a callback panics, the panic is caught, logged to stderr as `[bolt] internal error in Ring callback: ...`, and reported to the VM as a Ring `internal error` instead of unwinding through the VM and aborting the process. A handler that hits this path behaves like any other Ring runtime error (the `@error` handler runs, and a request with no response gets 500).
 
 ---
 
@@ -465,7 +488,7 @@ contentType = $bolt.header("Content-Type")
 ```
 
 ### $bolt.body()
-Get raw request body as string (lossy UTF-8 — binary bytes replaced with U+FFFD).
+Get raw request body as string (lossy UTF-8 - binary bytes replaced with U+FFFD).
 
 ```ring
 raw = $bolt.body()
@@ -541,6 +564,8 @@ Send text response (200 OK).
 ```ring
 $bolt.send("Hello World")
 ```
+
+All response statuses must be integers between 200 and 599 (final responses only). A status outside that range, or a non-integer, raises an error instead of being sent.
 
 ### $bolt.sendStatus(nStatus)
 Send status code only.
@@ -837,12 +862,14 @@ f = $bolt.fileByField("avatar")
 ```
 
 ### $bolt.fileSave(nIndex, cPath)
-Save uploaded file to disk.
+Save uploaded file to disk. Returns 1 on success.
 
 ```ring
 f = $bolt.file(1)
 $bolt.fileSave(1, "./uploads/" + f[:name])
 ```
+
+**Security contract:** path traversal (`..`) and absolute paths are rejected. The parent directory is canonicalized and confined, and a symlink at the target path is refused at open time (`O_NOFOLLOW` on Unix, reparse-point check on Windows), so a symlink swapped in between the path check and the open is still refused instead of followed. Residual: a hard link to an outside file is still writable; that requires local write access to the upload directory.
 
 **Example: Handle file upload**
 ```ring
@@ -971,7 +998,7 @@ Render template from file and send as response.
   absolute names, `..`, NUL bytes, and symlinks escaping the directory are
   rejected.
 - `..` components and NUL bytes in `cFilepath` are rejected. Absolute paths
-  are allowed by design — **never pass user input as the template path**.
+  are allowed by design - **never pass user input as the template path**.
 
 **Template Syntax (MiniJinja):**
 ```html
@@ -1063,7 +1090,10 @@ $bolt.wsEventIsBinary()   # 1 if binary message, 0 otherwise
 $bolt.wsEventBinary()     # Binary data as base64 string
 $bolt.wsEventPath()       # WebSocket route path
 $bolt.wsParam(cName)      # Route parameter from WebSocket event
+$bolt.wsEventAbort()      # Abort the current event (before middleware only)
 ```
+
+`wsEventAbort()` stops the current WebSocket event from a before middleware: the event handler and after middleware do not run for that event. The abort flag resets on the next event.
 
 ### Per-Client Send
 
@@ -1092,6 +1122,16 @@ $bolt.wsBroadcast(cMessage)     # Send to ALL connected clients
 $bolt.wsConnectionCount()       # Total active connections
 $bolt.wsDroppedCount()          # Messages dropped due to VM channel overflow
 ```
+
+### Connection Limits
+
+```ring
+setWsMaxConnections(500)        # Max total WebSocket connections (default: 1000)
+setWsMaxPerIp(5)                # Max connections per IP (default: 10; IPv6 aggregated by /64)
+setWsMessageRateLimit(50)       # Max messages per second per client (default: 100; 0 disables)
+```
+
+All three values must be 0–4294967295; out-of-range values raise. Connections past a limit are refused at upgrade time. The message rate limit paces delivery to the handler (idle time does not bank burst credit). `wsDroppedCount()` counts messages dropped because the VM work channel was full, not rate-limited ones.
 
 ---
 
@@ -1131,6 +1171,20 @@ Send named event to all subscribers.
 
 ```ring
 $bolt.sseBroadcastEvent("/events", "update", '{"count": 42}')
+```
+
+### $bolt.sseBroadcastParams(cPath, cData, aParams)
+Send a data event only to subscribers whose route params match `aParams` (requires `sseFilterParams()` on the route). Returns the number of clients notified, or -1 on error.
+
+```ring
+$bolt.sseBroadcastParams("/channel/:name", "Goal!", [:name = "sports"])
+```
+
+### $bolt.sseBroadcastEventParams(cPath, cEventName, cData, aParams)
+Send a named event only to subscribers whose route params match `aParams` (requires `sseFilterParams()` on the route). Returns the number of clients notified, or -1 on error.
+
+```ring
+$bolt.sseBroadcastEventParams("/channel/:name", "score", '{"home": 2}', [:name = "sports"])
 ```
 
 **Client-side:**
@@ -1301,6 +1355,13 @@ if !$bolt.checkRateLimit()
 ok
 ```
 
+### $bolt.setRateLimitCap(nCap)
+Set the tracked-IP cap for the global per-IP limiter. `nCap` must be an integer between 1 and 10,000,000. Default: 200,000. At the cap, requests from new IPs are denied (fail-closed).
+
+```ring
+$bolt.setRateLimitCap(50000)
+```
+
 Rate limiting now runs before the request body is read: rejected clients never force the server to buffer their payload.
 
 Each route keeps its own keyed limiter. IPv6 clients are aggregated by /64 so rotating source addresses within an allocation can neither evade the limit nor grow the limiter map without bound. A route limiter is hard-capped at 100,000 keys: under a distributed flood the map is trimmed and further requests on new keys are rejected (fail-closed). A warning is logged when the cap is reached. Limiters are trimmed in the background every 5 minutes.
@@ -1362,6 +1423,8 @@ Attach JSON Schemas to the last registered route. Schemas are checked at registr
 #### schema(cJson)
 Validate the JSON request body. A body that is not valid JSON, or that fails the schema, returns `400` with `{"error":"validation failed","details":[...]}` (details capped at 20) and the handler is not called. Also becomes the OpenAPI `requestBody`.
 
+Body schemas are JSON-only: they apply to requests that carry a JSON body. Multipart requests skip body-schema validation (their form fields and files are not JSON), while parameter schemas still apply to them.
+
 ```ring
 @post("/users", func { ... })
 schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
@@ -1370,13 +1433,15 @@ schema('{"type":"object","required":["name"],"properties":{"name":{"type":"strin
 #### schemaParams(cJson)
 Validate merged path and query parameters (all values are strings; path values win on name clashes). Failures return `400` with details. Also appears in OpenAPI parameters.
 
+When a query key repeats (`?verbose=0&verbose=1`), every value is checked, not just the first. Repeated values are validated in every combination: each combination of one value per repeated key is checked as a whole, up to 256 combinations per request. A request whose repeated values combine into more than 256 possibilities is rejected with `400` and the detail `too many combinations of repeated query parameter values to validate (limit 256)` instead of being partially checked.
+
 ```ring
 @get("/users/:id", func { ... })
 schemaParams('{"type":"object","properties":{"id":{"type":"string","pattern":"^[0-9]+$"}}}')
 ```
 
 #### schemaResponse(nStatus, cJson)
-Document a response schema in the OpenAPI document. Documentation only; responses are not validated at runtime. Re-declaring a status replaces it.
+Document a response schema in the OpenAPI document. Documentation only; responses are not validated at runtime. Re-declaring a status replaces it. `nStatus` must be an integer between 200 and 599 (the same range runtime responses are restricted to); out-of-range values raise.
 
 ```ring
 @post("/users", func { ... })
@@ -2023,3 +2088,371 @@ new Bolt() {
     })
 }
 ```
+
+---
+
+## Low-Level Function Index
+
+Every function registered with the Ring VM by the native library, with the DSL entry point that wraps it. Application code should use the DSL; the low-level names are listed so the full surface is auditable and so stack traces and error messages can be mapped back to documented behavior. Signatures use Ring types: `server` is the server handle held by the `Bolt` object.
+
+### Server functions
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_new()` | `init` | HttpServer |
+| `bolt_listen(server, port)` | `startServer` | starts server (blocks!) |
+| `bolt_set_host(server, host)` | `setHost`, `startServer` | set IP address to listen on |
+| `bolt_stop(server)` | `stop` | trigger graceful shutdown |
+| `bolt_free(server)` | `free` | number (1) - release the server object after stop. |
+| `bolt_route(server, method, path, handler_name)` | `addRoute` | register HTTP route |
+| `bolt_static(server, url_path, dir_path)` | `@static` | serve static files from directory |
+| `bolt_use(server, middleware_name)` | `@use` | register global middleware |
+| `bolt_cors(server, enabled)` | `enableCors`, `disableCors` | enable/disable CORS |
+| `bolt_cors_origin(server, origin)` | `corsOrigin` | add allowed origin |
+### Response functions
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_respond(server, status, body)` | `send`, `html`, `htmlWithStatus`, `sendWithStatus`, `notFound`, `badRequest`, `serverError`, `unauthorized`, `forbidden` | send HTTP response |
+| `bolt_respond_json(server, status, data)` | `json`, `jsonWithStatus` | send JSON response - data can be list or json string |
+| `bolt_respond_file(server, file_path, content_type?)` | `sendFile`, `sendFileAs` | send file as response |
+| `bolt_respond_redirect(server, url, permanent?)` | `redirect`, `redirectPermanent` | send redirect response |
+| `bolt_respond_status(server, status)` | `sendStatus` | send status-only response |
+| `bolt_respond_binary(server, data_base64, content_type?)` | `sendBinary`, `sendBinaryAs` | send raw binary response |
+### Request info functions
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_req_request_id(server)` | `requestId` | string (process-tagged counter hex by default; UUIDv4 when `requestIdUuid()` was set before listen). |
+| `bolt_req_method(server)` | `method` | string |
+| `bolt_req_path(server)` | `path` | string |
+| `bolt_req_uri(server)` | `uri` | string |
+| `bolt_req_param(server, name)` | `param` | string |
+| `bolt_req_query(server, name)` | `query` | string |
+| `bolt_req_query_all(server, name)` | `queryAll` | list of all values for query param |
+| `bolt_req_header(server, name)` | `header` | string |
+| `bolt_req_body(server)` | `body`, `jsonBody` | string (lossy UTF-8: binary bytes replaced with U+FFFD) For binary-safe access, use bolt_req_body_base64 instead. |
+| `bolt_req_body_base64(server)` | `bodyBase64` | string (base64 encoded, binary-safe) |
+| `bolt_req_form_field(server, name)` | `formField` | value from form body (urlencoded or multipart) |
+| `bolt_req_form_field_all(server, name)` | `formFieldAll` | list of all values for form field |
+| `bolt_req_client_ip(server)` | `clientIp` | client IP string |
+| `bolt_req_cookie(server, name)` | `cookie` | cookie value |
+### Cookie functions
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_set_cookie(server, name, value, options)` | `setCookie`, `setCookieEx`, `deleteCookie` | set response cookie |
+| `bolt_sign_cookie(value, secret)` | `setSignedCookie` | signed value using cookie crate Requires a secret of at least 32 bytes. |
+| `bolt_verify_cookie(signed_value, secret)` | `getSignedCookie` | original value or "" Requires a secret of at least 32 bytes. |
+### File upload functions
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_req_files_count(server)` | `filesCount` | number of uploaded files |
+| `bolt_req_file(server, index)` | `file` | Ring list [:name, :field, :type, :size] |
+| `bolt_req_files(server)` | `files` | Ring list of file lists |
+| `bolt_req_file_by_field(server, field_name)` | `fileByField` | Ring list for first matching file |
+| `bolt_req_file_save(server, index, path)` | `fileSave` | 1 on success |
+### Session functions
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_session_set(server, key, value)` | `setSession` | set session value |
+| `bolt_session_get(server, key)` | `getSession` | value |
+| `bolt_session_delete(server, key)` | `deleteSession` | delete session key |
+| `bolt_session_clear(server)` | `clearSession` | clear all session data |
+| `bolt_session_regenerate(server)` | `regenerateSession` | regenerate session ID (prevents fixation) |
+### Compression
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_compression(server, enabled)` | `enableCompression`, `disableCompression` | enable/disable gzip compression |
+### Custom headers
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_set_header(server, name, value)` | `setHeader` | set response header |
+### Template engine
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_render_template(server, template, data)` | `render`, `renderTemplate` | render template string with MiniJinja |
+| `bolt_render_file(server, filepath, data)` | `renderFile` | render template file with MiniJinja |
+### JWT Authentication
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_jwt_encode(data, secret, expires_in_seconds)` | `jwtEncode`, `jwtEncodeExp` | token  (data can be list or json string)  WARNING: when `expires_in_seconds` is omitted, a default TTL of 3600 seconds is applied. |
+| `bolt_jwt_decode(token, secret)` | `jwtDecode` | json data or empty on error |
+| `bolt_jwt_verify(token, secret)` | `jwtVerify` | 1 if valid, 0 if invalid |
+### Logging
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_logging(enabled)` | `enableLogging`, `disableLogging` | enable/disable request logging |
+| `bolt_log(message, level?)` | `log`, `logWithLevel` | log a message with optional level (debug/info/warn/error) |
+| `bolt_set_log_level(level)` | `setLogLevel` | set minimum log level (debug/info/warn/error) |
+### Rate Limiting
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_rate_limit(max_requests, window_seconds)` | `rateLimit` | configure rate limiting |
+| `bolt_set_rate_limit_cap(n)` | `setRateLimitCap` | set the tracked-IP cap (1..=10_000_000). |
+| `bolt_check_rate_limit([server])` | `checkRateLimit` | 1 if allowed, 0 if rate limited |
+| `bolt_route_rate_limit(server, handler_name, max_requests, window_seconds)` | `routeRateLimit` | set per-route rate limit |
+### Error Handler
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_set_error_handler(server, handler_name)` | `@error` | register a global error handler |
+### Per-Route Middleware
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_route_before(server, handler_name, middleware_name)` | `before` | add per-route before middleware |
+| `bolt_route_after(server, handler_name, middleware_name)` | `after` | add per-route after middleware |
+### Basic Auth
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_basic_auth_decode(auth_header)` | `basicAuthDecode` | json with username and password |
+| `bolt_basic_auth_encode(username, password)` | `basicAuthEncode` | "Basic xxx" header value |
+### Hashing & UUID
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_hash_sha256(data)` | `sha256` | hex hash |
+| `bolt_uuid()` | `uuid` | generate UUID v4 |
+### TLS/HTTPS
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_tls(server, cert_path, key_path)` | `enableTls` | enable HTTPS |
+### WebSocket
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_ws_route(server, path, on_connect, on_message, on_disconnect)` | `@ws` | register WebSocket route |
+| `bolt_ws_broadcast(server, message)` | `wsBroadcast` | send to all WebSocket connections |
+| `bolt_ws_connection_count(server)` | `wsConnectionCount` | number of active WebSocket connections |
+### WebSocket Client IDs & Per-Client Send
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_ws_client_id(server)` | `wsClientId` | current WS event's client ID |
+| `bolt_ws_event_type(server)` | `wsEventType` | "connect", "message", or "disconnect" |
+| `bolt_ws_event_message(server)` | `wsEventMessage` | current WS message text |
+| `bolt_ws_event_is_binary(server)` | `wsEventIsBinary` | 1 if binary message, 0 otherwise |
+| `bolt_ws_event_binary(server)` | `wsEventBinary` | binary data as base64 string |
+| `bolt_ws_event_path(server)` | `wsEventPath` | WS route path |
+| `bolt_ws_param(server, name)` | `wsParam` | get WS route path parameter |
+| `bolt_ws_send_to(server, client_id, message)` | `wsSendTo` | send text to specific client |
+| `bolt_ws_send_binary_to(server, client_id, base64_data)` | `wsSendBinaryTo` | send binary to specific client |
+| `bolt_ws_close_client(server, client_id)` | `wsCloseClient` | close a specific client connection |
+| `bolt_ws_client_list(server)` | `wsClientList` | JSON array of connected client IDs WARNING: Returns ALL connected client IDs. |
+### WebSocket Rooms
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_ws_room_join(server, room, client_id)` | `wsRoomJoin` | join a room |
+| `bolt_ws_room_leave(server, room, client_id)` | `wsRoomLeave` | leave a room |
+| `bolt_ws_room_broadcast(server, room, message)` | `wsRoomBroadcast` | send text to all clients in a room |
+| `bolt_ws_room_broadcast_binary(server, room, base64_data)` | `wsRoomBroadcastBinary` | send binary to all clients in a room |
+| `bolt_ws_room_members(server, room)` | `wsRoomMembers` | JSON array of client IDs in a room |
+| `bolt_ws_room_count(server, room)` | `wsRoomCount` | number of clients in a room |
+### WS Connection Limits
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_ws_max_connections(server, max)` | `setWsMaxConnections` | set max total WebSocket connections |
+| `bolt_ws_max_per_ip(server, max)` | `setWsMaxPerIp` | set max WebSocket connections per IP |
+### WS Rate Limit & Event Abort
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_ws_message_rate_limit(server, rate)` | `setWsMessageRateLimit` | set per-client WS message rate limit (msgs/sec, 0=disable) |
+| `bolt_ws_event_abort(server)` | `wsEventAbort` | abort current WS event from before middleware |
+| `bolt_ws_dropped_count(server)` | `wsDroppedCount` | number of dropped WS messages |
+### Caching
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_cache_set(server, key, value, ttl_seconds)` | `cacheSet`, `cacheSetTTL` | cache a value |
+| `bolt_cache_get(server, key)` | `cacheGet` | cached value or empty string |
+| `bolt_cache_delete(server, key)` | `cacheDelete` | remove from cache |
+| `bolt_cache_clear(server)` | `cacheClear` | clear all cache |
+### Server Configuration
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_set_timeout(server, ms)` | `setTimeout` | set the handler deadline. |
+| `bolt_set_body_limit(server, bytes)` | `setBodyLimit` | set max body size |
+| `bolt_force_secure_cookies(server, enabled)` | `forceSecureCookies` | force Secure flag on session cookies even without TLS |
+| `bolt_request_id_uuid(server, enabled)` | `requestIdUuid` | use UUIDv4 X-Request-Id values (globally unique across processes/restarts) instead of the default cheap hex counter. |
+| `bolt_set_multipart_field_count_limit(server, max_fields)` | `setMultipartFieldCountLimit` | set max multipart fields |
+| `bolt_set_multipart_field_size_limit(server, bytes)` | `setMultipartFieldSizeLimit` | set max bytes per multipart field |
+| `bolt_set_session_capacity(server, max_entries)` | `setSessionCapacity` | set session cache max capacity |
+| `bolt_set_session_ttl(server, seconds)` | `setSessionTTL` | set session TTL in seconds |
+| `bolt_set_cache_capacity(server, max_entries)` | `setCacheCapacity` | set cache max capacity |
+| `bolt_set_cache_ttl(server, seconds)` | `setCacheTTL` | set cache default TTL in seconds |
+| `bolt_ip_whitelist(server, ip)` | `ipWhitelist` | add IP to whitelist |
+| `bolt_ip_blacklist(server, ip)` | `ipBlacklist` | add IP to blacklist |
+| `bolt_proxy_whitelist(server, ip)` | `proxyWhitelist` | add trusted proxy IP |
+### CSRF Protection
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_enable_csrf(server, secret)` | `enableCsrf` | enable CSRF protection |
+| `bolt_csrf_auto_verify(server)` | `csrfAutoVerify` | enable automatic CSRF verification for state-changing methods |
+| `bolt_csrf_token(server)` | `csrfToken` | generate signed CSRF token (session_id.timestamp.hmac) |
+| `bolt_verify_csrf(server, token)` | `verifyCsrf` | 1 if valid (checks session_id + HMAC + 1h expiry) |
+| `bolt_health_status(server)` | `healthCheck` | JSON health status |
+### Scheduled jobs
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_cron_every(server, seconds, handler_name)` | `every` | job id |
+| `bolt_cron_named(server, name, seconds, handler_name)` | `cron` | job id |
+| `bolt_cron_cancel(server, id)` | `cancelJob` | 1 when a job was cancelled, else 0 |
+| `bolt_cron_remove(server, name)` | `removeJob` | 1 when a job was removed, else 0 |
+| `bolt_cron_list(server)` | `listJobs` | list of job lists with :id, :name, :interval, :runs and :lastError entries |
+### JSON Schema Validation
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_validate_json(json_str, schema_str)` | `validateJson` | 1 if valid, 0 if not |
+| `bolt_validate_json_errors(json_str, schema_str)` | `validateJsonErrors` | JSON array of errors |
+### ETag
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_etag(content)` | `etag` | generate ETag hash |
+### SSE (broadcast pattern)
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_sse_route(server, path, handler)` | `@sse` | add SSE route |
+| `bolt_sse_broadcast(server, path, data[, params])` | `sseBroadcast`, `sseBroadcastParams` | number of clients notified (-1 on error) |
+| `bolt_sse_broadcast_event(server, path, event_name, data[, params])` | `sseBroadcastEvent`, `sseBroadcastEventParams` | number of clients notified (-1 on error) |
+| `bolt_sse_filter_params(server, path)` | `sseFilterParams` | enable param-based event filtering for an SSE route |
+| `bolt_sse_max_subscribers(server, max)` | `sseMaxSubscribers` | set max concurrent SSE subscribers per route |
+### Global Middleware
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_before(server, handler)` | `@before` | add before middleware (runs before each request) |
+| `bolt_after(server, handler)` | `@after` | add after middleware (runs after each request) |
+### OpenAPI
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_openapi_spec(server, spec_json)` | `setOpenApiSpec` | set OpenAPI spec JSON |
+| `bolt_openapi_route(server)` | `enableDocs` | enable OpenAPI docs (spec generated at server start) |
+| `bolt_openapi_info(server, title, version, description)` | `setDocsInfo` | set OpenAPI metadata |
+| `bolt_route_describe(server, method, path, description)` | `describe` | set route description |
+| `bolt_route_tag(server, method, path, tag)` | `tag` | add tag to route |
+| `bolt_add_constraint(server, handler_name, param_name, pattern)` | `where` | add route param constraint |
+| `bolt_route_body_schema(server, handler_name, schema_json)` | `schema` | set the request body JSON Schema on the route with that handler name. |
+| `bolt_route_params_schema(server, handler_name, schema_json)` | `schemaParams` | set the path and query params JSON Schema on the route with that handler name. |
+| `bolt_route_response_schema(server, handler_name, status, schema_json)` | `schemaResponse` | declare a response JSON Schema for one status code, used by the generated OpenAPI document. |
+### Route Constraints (Regex validation)
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_validate_param(server, param_name, regex_pattern)` | `validateParam` | validate a route param against regex |
+| `bolt_validate_regex(value, regex_pattern)` | `matchRegex` | validate any string against regex |
+### URL Encoding & Time
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_urlencode(string)` | `urlEncode` | encoded_string |
+| `bolt_urldecode(string)` | `urlDecode` | decoded_string |
+| `bolt_unixtime()` | `unixtime` | current Unix timestamp in seconds |
+| `bolt_unixtime_ms()` | `unixtimeMs` | current Unix timestamp in milliseconds |
+### Base64
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_base64_encode(str)` | `base64Encode` | string |
+| `bolt_base64_decode(str)` | `base64Decode` | string |
+| `bolt_base64_url_encode(str)` | `base64UrlEncode` | string (URL-safe) |
+| `bolt_base64_url_decode(str)` | `base64UrlDecode` | string |
+### JSON functions
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_json_encode(ring_list)` | `jsonEncode` | json_string Converts a Ring list to JSON string |
+| `bolt_json_decode(json_string)` | `wsClientList`, `wsRoomMembers`, `jsonBody`, `jsonDecode`, `validateJsonErrors`, `jwtDecode`, `basicAuthDecode` | ring_list Parses JSON string to Ring list |
+| `bolt_json_pretty(ring_list)` | `jsonPretty` | json_string (formatted) |
+| `bolt_json_true()` | `jsonTrue` | JSON true sentinel string |
+| `bolt_json_false()` | `jsonFalse` | JSON false sentinel string |
+| `bolt_json_is_true(value)` | `jsonIsTrue` | 1.0 if value is JSON true, else 0.0 Only the raw (random per-process) true sentinel counts; a backslash-escaped literal sentinel, as produced by `bolt_json_decode` for a JSON string, never passes. |
+| `bolt_json_is_false(value)` | `jsonIsFalse` | 1.0 if value is JSON false, else 0.0 |
+| `bolt_json_tobool(value)` | `jsonToBool` | 1.0 for true, 0.0 for false, error otherwise |
+### Environment (.env)
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_env_load()` | `Env.init`, `Env.loadEnv` | number (1 on success, 0 if .env not found): load .env from current directory |
+| `bolt_env_load_file(path)` | `Env.loadFile` | number (1 on success): load specific .env file |
+| `bolt_env_get(key)` | `Env.getVar` | string: get env var (empty string if not found) |
+| `bolt_env_set(key, value)` | `Env.setVar` | number (1 on success): set env var (only before bolt_listen is called) |
+| `bolt_env_get_or(key, default)` | `Env.getOr` | string: get with fallback |
+### Password hashing
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_hash_argon2(password)` | `Hash.argon2` | string - hash with argon2id, return PHC string |
+| `bolt_verify_argon2(password, hash)` | `Hash.verifyArgon2` | number (0/1) |
+| `bolt_hash_bcrypt(password)` | `Hash.bcrypt` | string - hash with bcrypt (default cost) |
+| `bolt_verify_bcrypt(password, hash)` | `Hash.verifyBcrypt` | number (0/1) |
+| `bolt_hash_scrypt(password)` | `Hash.scrypt` | string - hash with scrypt |
+| `bolt_verify_scrypt(password, hash)` | `Hash.verifyScrypt` | number (0/1) |
+### Validation
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_validate_email(str)` | `Validate.email` | 0/1 |
+| `bolt_validate_url(str)` | `Validate.url` | 0/1 |
+| `bolt_validate_ip(str)` | `Validate.ip` | 0/1 |
+| `bolt_validate_ipv4(str)` | `Validate.ipv4` | 0/1 |
+| `bolt_validate_ipv6(str)` | `Validate.ipv6` | 0/1 |
+| `bolt_validate_uuid(str)` | `Validate.uuid` | 0/1 |
+| `bolt_validate_json_string(str)` | `Validate.jsonString` | 0/1 |
+| `bolt_validate_length(str, min, max)` | `Validate.length` | 0/1 |
+| `bolt_validate_range(num, min, max)` | `Validate.range` | 0/1 |
+| `bolt_validate_alpha(str)` | `Validate.alpha` | 0/1 |
+| `bolt_validate_alphanumeric(str)` | `Validate.alphanumeric` | 0/1 |
+| `bolt_validate_numeric(str)` | `Validate.numeric` | 0/1 |
+### Crypto (AES-GCM + HMAC)
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_aes_encrypt(plaintext, key)` | `Crypto.aesEncrypt` | string (base64 encoded [salt] nonce+ciphertext)  String keys (anything but a raw 32-byte key) are stretched with Argon2id using a random 16-byte salt prepended to the output: `salt(16) \|\| nonce(12) \|\| ciphertext`. |
+| `bolt_aes_decrypt(ciphertext_b64, key)` | `Crypto.aesDecrypt` | string (base64 encoded plaintext)  Reads the salt prefix when the key is a string key (see `bolt_aes_encrypt`). |
+| `bolt_hmac_sha256(message, key)` | `Crypto.hmacSha256` | string (hex) |
+| `bolt_hmac_verify(message, key, signature_hex)` | `Crypto.hmacVerify` | 0/1 |
+### DateTime
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_datetime_now()` | `DateTime.now` | string (ISO 8601 local) |
+| `bolt_datetime_now_utc()` | `DateTime.nowUtc` | string (ISO 8601 UTC) |
+| `bolt_datetime_timestamp()` | `DateTime.timestamp` | number (unix seconds) |
+| `bolt_datetime_timestamp_ms()` | `DateTime.timestampMs` | number (unix millis) |
+| `bolt_datetime_format(timestamp, format_str)` | `DateTime.formatDate` | string (0 on invalid timestamp or format) |
+| `bolt_datetime_parse(date_str, format_str)` | `DateTime.parseDate` | number (timestamp, 0 on failure) |
+| `bolt_datetime_diff(ts1, ts2)` | `DateTime.diff` | number (seconds between, ts1 - ts2) |
+| `bolt_datetime_add_days(timestamp, days)` | `DateTime.addDays` | number (0 on invalid input or overflow) |
+| `bolt_datetime_add_hours(timestamp, hours)` | `DateTime.addHours` | number (0 on invalid input or overflow) |
+### Sanitize
+
+| Function | DSL entry point | Behavior |
+|---|---|---|
+| `bolt_sanitize_html(input)` | `Sanitize.html` | string (strips dangerous tags, keeps safe ones) |
+| `bolt_sanitize_strict(input)` | `Sanitize.strict` | string (strips ALL HTML) |
+| `bolt_escape_html(input)` | `Sanitize.escapeHtml` | string (escapes for HTML body context) |
+| `bolt_escape_attr(input)` | `Sanitize.escapeAttr` | string (safe for HTML attribute values, including unquoted) |
+| `bolt_escape_js(input)` | `Sanitize.escapeJs` | string (safe for single- or double-quoted JavaScript string literals; NOT for backtick template literals) |
+| `bolt_escape_js_dq(input)` | `Sanitize.escapeJsDq` | string (safe for single- or double-quoted JavaScript string literals; NOT for backtick template literals) |
+| `bolt_escape_url(input)` | `Sanitize.escapeUrl` | string (URL-encode for safe embedding in URL query values) |
