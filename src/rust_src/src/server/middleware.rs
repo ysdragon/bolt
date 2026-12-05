@@ -19,7 +19,7 @@ use crate::HTTP_SERVER_TYPE;
 use super::HttpServer;
 
 /// Validate a Ring function identifier used in generated error-handler code.
-fn valid_handler_identifier(name: &str) -> bool {
+pub(crate) fn valid_handler_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()

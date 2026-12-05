@@ -114,3 +114,16 @@ def test_invalid_interval_raises(client):
     r = client.get("/bad-interval")
     assert r.status_code == 200
     assert unwrap(r.json())["raised"] == 1
+
+
+def test_invalid_handler_names_raise(client):
+    for name in ("bad name", "9lives", "my-handler", ""):
+        r = client.get("/bad-handler-name", params={"name": name})
+        assert r.status_code == 200
+        assert unwrap(r.json())["raised"] == 1, name
+
+
+def test_valid_handler_name_registers_and_fires(client):
+    r = client.get("/good-handler-name")
+    assert unwrap(r.json())["id"] > 0
+    assert _wait_until(lambda: _counts(client)["runtime"] >= 1, timeout=6.0), _counts(client)

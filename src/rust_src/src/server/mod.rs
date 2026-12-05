@@ -528,7 +528,7 @@ pub(crate) mod test_support {
                     map.entry(k).or_default().push(v);
                     map
                 });
-        let errors = validate_route_schemas(meta, &body_bytes, path_params, &query_map);
+        let errors = validate_route_schemas(meta, Some(&body_bytes), path_params, &query_map);
         if errors.is_empty() {
             return None;
         }

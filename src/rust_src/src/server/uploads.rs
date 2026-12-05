@@ -421,6 +421,20 @@ mod tests {
         std::fs::write(&outside, b"original").unwrap();
         std::fs::write(&target, b"regular").unwrap();
 
+        // Deterministic checks before the race starts: a regular
+        // file accepts the write, a symlink target is refused.
+        // (Asserting these during the race would depend on thread
+        // scheduling; the race below only asserts no escape.)
+        assert!(write_upload(&target, b"pwned").is_ok());
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        assert!(matches!(
+            write_upload(&target, b"pwned"),
+            Err(UploadWriteError::Symlink)
+        ));
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, b"regular").unwrap();
+
         // Swap the target between a regular file and a symlink to the
         // outside file as fast as possible while writes run below.
         let stop = Arc::new(AtomicBool::new(false));
@@ -438,26 +452,15 @@ mod tests {
             })
         };
 
-        let mut successes = 0usize;
-        let mut refusals = 0usize;
+        // During the race only the security property is asserted:
+        // a write may land on the regular file or be refused, but
+        // the outside file must never change (checked below).
         for _ in 0..2000 {
-            match write_upload(&target, b"pwned") {
-                Ok(()) => successes += 1,
-                Err(UploadWriteError::Symlink) => refusals += 1,
-                Err(UploadWriteError::Io) => {}
-            }
+            let _ = write_upload(&target, b"pwned");
         }
         stop.store(true, Ordering::Relaxed);
         swapper.join().unwrap();
 
-        assert!(
-            successes > 0,
-            "expected some writes to land on the regular file"
-        );
-        assert!(
-            refusals > 0,
-            "expected some writes to be refused as symlinks"
-        );
         assert_eq!(
             std::fs::read(&outside).unwrap(),
             b"original",

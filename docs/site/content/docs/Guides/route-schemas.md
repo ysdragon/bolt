@@ -59,4 +59,6 @@ When docs are enabled with `enableDocs()`, route schemas appear in the generated
 - Schemas are checked when registered; invalid JSON or an invalid schema raises an error immediately.
 - A schema that does not compile fails server start with a clear message.
 - Routes without schemas behave exactly as before.
-- A body schema implies a JSON body; a multipart request to such a route fails JSON parsing and returns `400`.
+- Body schemas are JSON-only: they apply to requests that carry a JSON body. Multipart requests skip body-schema validation (their form fields and files are not JSON), while parameter schemas still apply to them.
+- When a query key repeats (`?verbose=0&verbose=1`), every value is checked against the parameter schema, not just the first.
+- Repeated values are validated in every combination: each combination of one value per repeated key is checked as a whole, up to 256 combinations per request. A request whose repeated values combine into more than 256 possibilities is rejected with `400` and the detail `too many combinations of repeated query parameter values to validate (limit 256)` instead of being partially checked.

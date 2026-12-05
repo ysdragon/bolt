@@ -380,6 +380,21 @@ mod tests {
         std::fs::write(link.join("partial.html"), "inside").unwrap();
         let base = open_include_base(&base_dir).unwrap();
 
+        // Deterministic checks before the race starts: the real
+        // directory resolves, and a symlinked component is refused.
+        // (Asserting these during the race would depend on thread
+        // scheduling; the race below only asserts no escape.)
+        assert_eq!(
+            read_confined_include(&base, "link/partial.html").as_deref(),
+            Some("inside")
+        );
+        std::fs::remove_dir_all(&link).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(read_confined_include(&base, "link/partial.html").is_none());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir_all(&link).unwrap();
+        std::fs::write(link.join("partial.html"), "inside").unwrap();
+
         // Swap the intermediate component between a real directory
         // and a symlink to the outside directory as fast as possible
         // while includes are read below.
@@ -400,23 +415,20 @@ mod tests {
             })
         };
 
-        let mut inside_reads = 0usize;
+        // During the race only the security property is asserted:
+        // a read may land on the real directory or be refused, but
+        // it must never return the outside file.
         for _ in 0..2000 {
             match read_confined_include(&base, "link/partial.html").as_deref() {
-                Some("inside") => inside_reads += 1,
+                Some("inside") | None => {}
                 Some(other) => {
                     panic!("include escaped the base directory: read {other:?}")
                 }
-                None => {}
             }
         }
         stop.store(true, Ordering::Relaxed);
         swapper.join().unwrap();
 
-        assert!(
-            inside_reads > 0,
-            "expected some reads to land on the real directory"
-        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

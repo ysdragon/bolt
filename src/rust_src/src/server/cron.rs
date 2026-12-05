@@ -34,6 +34,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 use super::HttpServer;
+use super::middleware::valid_handler_identifier;
 use super::run::VmWork;
 use crate::HTTP_SERVER_TYPE;
 
@@ -124,15 +125,14 @@ impl JobRegistry {
             started: false,
         };
 
-        // Spawn the timer now when the server is already listening;
-        // otherwise attach() spawns it when the server starts.
         let runtime = self.runtime.lock().clone();
         let vm_tx = self.vm_tx.lock().clone();
-        if let (Some(handle), Some(vm_tx)) = (runtime, vm_tx) {
-            spawn_job_task(self, &mut job, &handle, &vm_tx);
-        }
 
         let mut jobs = self.jobs.lock();
+        // Remove any older job with the same name before the new
+        // timer starts, so a replaced handler can never tick after
+        // replacement. Removal, spawn, and insert share one lock
+        // hold so attach() cannot spawn a second timer for this job.
         if let Some(job_name) = &job.name {
             let replaced: Vec<u64> = jobs
                 .values()
@@ -146,6 +146,11 @@ impl JobRegistry {
                     let _ = cancel.send(());
                 }
             }
+        }
+        // Spawn the timer now when the server is already listening;
+        // otherwise attach() spawns it when the server starts.
+        if let (Some(handle), Some(vm_tx)) = (&runtime, &vm_tx) {
+            spawn_job_task(self, &mut job, handle, vm_tx);
         }
         jobs.insert(id, job);
         id
@@ -325,6 +330,15 @@ pub(crate) fn valid_job_interval(value: f64) -> bool {
     value.is_finite() && value >= 1.0 && value <= f64::from(u32::MAX) && value.fract() == 0.0
 }
 
+/// Validates a Ring `f64` job id: a positive integer. Job ids are
+/// `u64`, so unlike the interval check this accepts values above
+/// `u32::MAX`. The upper bound is the largest integer an `f64` can
+/// hold exactly (2^53 - 1); ids round-trip through Ring as `f64`,
+/// so a larger value cannot name a real job.
+pub(crate) fn valid_job_id(value: f64) -> bool {
+    value.is_finite() && value >= 1.0 && value <= 9_007_199_254_740_991.0 && value.fract() == 0.0
+}
+
 // ========================================
 // Cron Ring Functions
 // ========================================
@@ -351,8 +365,11 @@ bolt_func!(bolt_cron_every, |p| {
         return;
     }
     let handler_name = ring_get_string!(p, 3).to_string();
-    if handler_name.is_empty() {
-        ring_error!(p, "cron: handler name must not be empty");
+    if !valid_handler_identifier(&handler_name) {
+        ring_error!(
+            p,
+            "cron: handler name must be a non-empty identifier (letter/underscore first, then alphanumerics/underscores)"
+        );
         return;
     }
 
@@ -390,8 +407,11 @@ bolt_func!(bolt_cron_named, |p| {
         return;
     }
     let handler_name = ring_get_string!(p, 4).to_string();
-    if handler_name.is_empty() {
-        ring_error!(p, "cron: handler name must not be empty");
+    if !valid_handler_identifier(&handler_name) {
+        ring_error!(
+            p,
+            "cron: handler name must be a non-empty identifier (letter/underscore first, then alphanumerics/underscores)"
+        );
         return;
     }
 
@@ -414,7 +434,7 @@ bolt_func!(bolt_cron_cancel, |p| {
     }
 
     let id_value = ring_get_number!(p, 2);
-    let cancelled = if valid_job_interval(id_value) {
+    let cancelled = if valid_job_id(id_value) {
         // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
         let registry = unsafe { Arc::clone(&(*ptr.cast::<HttpServer>()).job_registry) };
         registry.cancel(id_value as u64)
@@ -615,5 +635,59 @@ mod tests {
         assert!(!valid_job_interval(f64::NAN));
         assert!(!valid_job_interval(f64::INFINITY));
         assert!(!valid_job_interval(f64::from(u32::MAX) + 1.0));
+    }
+
+    #[test]
+    fn valid_job_id_accepts_positive_integers_beyond_u32() {
+        assert!(valid_job_id(1.0));
+        assert!(valid_job_id(42.0));
+        // Job ids are u64, so the check must not stop at u32::MAX the
+        // way the interval check does.
+        assert!(valid_job_id(f64::from(u32::MAX) + 1.0));
+        assert!(valid_job_id(9_007_199_254_740_991.0)); // 2^53 - 1
+        assert!(!valid_job_id(0.0));
+        assert!(!valid_job_id(-1.0));
+        assert!(!valid_job_id(2.5));
+        assert!(!valid_job_id(f64::NAN));
+        assert!(!valid_job_id(f64::INFINITY));
+        assert!(!valid_job_id(1.0e30));
+    }
+
+    #[test]
+    fn replaced_job_never_ticks_after_replacement() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let registry = Arc::new(JobRegistry::new());
+        let (vm_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
+        registry.attach(runtime.handle(), &vm_tx);
+
+        let old_id = registry.register(Some("tick".to_string()), 1, "old_handler".to_string());
+        // Replace just before the old job's first tick would fire.
+        std::thread::sleep(Duration::from_millis(900));
+        let new_id = registry.register(Some("tick".to_string()), 1, "new_handler".to_string());
+        assert_ne!(old_id, new_id);
+        assert!(!registry.contains(old_id));
+
+        // Collect ticks for a little over two intervals: every tick
+        // must belong to the replacement job, never the replaced one.
+        let deadline = std::time::Instant::now() + Duration::from_millis(2300);
+        let mut new_ticks = 0usize;
+        while std::time::Instant::now() < deadline {
+            match vm_rx.try_recv() {
+                Ok(VmWork::Job { job_id, .. }) => {
+                    assert_eq!(
+                        job_id, new_id,
+                        "replaced job {old_id} ticked after replacement"
+                    );
+                    new_ticks += 1;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        assert!(new_ticks >= 1, "replacement job never ticked");
+        registry.cancel_all();
     }
 }

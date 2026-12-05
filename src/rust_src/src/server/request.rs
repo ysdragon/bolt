@@ -568,7 +568,15 @@ pub(crate) async fn handle_request(
         } else {
             HashMap::new()
         };
-        let errors = validate_route_schemas(&meta, &body_bytes, &path_params, &query_map);
+        // Body schemas describe JSON bodies; a multipart request
+        // carries form fields and files instead, so it skips the
+        // body check (params schemas still apply).
+        let json_body = if is_multipart {
+            None
+        } else {
+            Some(body_bytes.as_slice())
+        };
+        let errors = validate_route_schemas(&meta, json_body, &path_params, &query_map);
         if !errors.is_empty() {
             let body = serde_json::json!({
                 "error": "validation failed",

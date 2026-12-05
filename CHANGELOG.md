@@ -48,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Session locks**: parking_lot (no poisoning) + atomic get-or-create (no lost writes under concurrency).
 - **WebSocket/SSE lifecycle**: abort flag reset per event, abort-aware sends, atomic room/count removal, guaranteed Close frames, timed-out work skipped, SSE subscriber slots released on 404.
 - **Handler-supplied response headers validated**: invalid header names/values in `ResponseBody::Bytes` responses and invalid `Set-Cookie` values are now dropped instead of turning into a 500 at send time; case-insensitive header comparison.
+- **OpenAPI `$ref` percent-decoding**: local `$ref` fragments in route schemas are percent-decoded before lookup when generating the OpenAPI document, so a reference like `#/$defs/a%20b` resolves to the `a b` definition and inlines instead of dangling. Runtime validation already handled these references correctly; only the generated document was wrong.
 
 ### Performance
 
@@ -62,7 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Server Core
 
-- **Per-route JSON Schemas**: `schema()` validates the JSON request body at runtime (400 with `{"error":"validation failed","details":[...]}` on failure, handler not called), `schemaParams()` validates merged path and query parameters, and `schemaResponse()` documents a response. All three feed the generated OpenAPI document (requestBody, parameters, responses). Schemas are checked at registration, and a schema that does not compile fails server start. Routes without schemas are unchanged.
+- **Per-route JSON Schemas**: `schema()` validates the JSON request body at runtime (400 with `{"error":"validation failed","details":[...]}` on failure, handler not called), `schemaParams()` validates merged path and query parameters, and `schemaResponse()` documents a response. All three feed the generated OpenAPI document (requestBody, parameters, responses). Schemas are checked at registration, and a schema that does not compile fails server start. Routes without schemas are unchanged. Repeated query values are validated in every combination of one value per repeated key, up to 256 combinations per request; a request past that cap fails closed with 400 (`too many combinations of repeated query parameter values to validate (limit 256)`) instead of being partially checked.
 - **Built-in scheduler**: `every(seconds, handler)` and `cron(name, seconds, handler)` register interval jobs that run on the VM thread; `cancelJob()`, `removeJob()`, and `listJobs()` manage them at runtime. Job errors are recorded per job and never crash the server.
 - Initial server framework with routing, middleware, WebSocket, SSE, caching, sessions, CSRF protection, and OpenAPI spec generation.
 - Default homepage route that renders a styled HTML page displaying Bolt name, version, description, and all registered routes. Skipped if `/` is already defined.

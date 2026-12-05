@@ -66,4 +66,23 @@ new Bolt() {
             $bolt.json([:raised = 1])
         done
     })
+
+    @get("/bad-handler-name", func {
+        cName = $bolt.query("name")
+        try
+            $bolt.every(1, cName)
+            $bolt.json([:raised = 0])
+        catch
+            $bolt.json([:raised = 1])
+        done
+    })
+
+    @get("/good-handler-name", func {
+        nId = $bolt.every(1, "cron_test_tick")
+        $bolt.json([:id = nId])
+    })
+}
+
+func cron_test_tick {
+    $nRuntime = $nRuntime + 1
 }

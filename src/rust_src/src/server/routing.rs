@@ -105,6 +105,17 @@ pub(crate) struct RouteMeta {
 /// A schema with many failing rules must not produce an unbounded body.
 pub(crate) const MAX_VALIDATION_DETAILS: usize = 20;
 
+/// Most combinations of repeated query values validated per request.
+///
+/// A handler can observe any combination of one value per repeated
+/// key, so each combination is checked as a full params object. The
+/// count grows as the product of the per-key value counts, which an
+/// attacker controls, so it is capped: 256 covers generous real
+/// requests (eight keys with two values each, or one key with 256
+/// values) while bounding the schema evaluations per request. Past
+/// the cap the request fails closed instead of skipping checks.
+pub(crate) const MAX_PARAM_COMBINATIONS: usize = 256;
+
 impl RouteMeta {
     fn from_definition(route: &RouteDefinition) -> Result<Self, String> {
         let constraints = route
@@ -177,18 +188,34 @@ pub(crate) fn build_route_metas(routes: &[RouteDefinition]) -> Result<Vec<Arc<Ro
 /// Returns the validation error details, capped at
 /// [`MAX_VALIDATION_DETAILS`]; an empty vector means the request passes.
 /// Routes without schemas always pass. The body must be JSON when a body
-/// schema is declared. Params are checked as one object built from the
-/// path params and the first value of each query key, all as strings;
-/// a path param wins over a query key of the same name.
+/// schema is declared; `body_bytes` is `None` for multipart requests,
+/// whose body is form fields and files rather than JSON, so body
+/// schemas do not apply to them. Params are checked as one object built
+/// from the path params and the first value of each query key, all as
+/// strings; a path param wins over a query key of the same name. Then
+/// every combination of one value per repeated query key is checked
+/// as a full object too, so a valid first value cannot smuggle an
+/// invalid later one, or an invalid combination of later values from
+/// different keys, past the schema to a handler that reads all
+/// values. Checking full objects (rather than values on their own)
+/// means cross-field rules such as `if`/`then`, `dependentSchemas`,
+/// and a root-level `not` judge every value in the same context the
+/// handler will see, and `$ref` into `$defs` or `definitions`,
+/// `patternProperties`, and `additionalProperties` keep working for
+/// repeated keys too. The combination count is capped at
+/// [`MAX_PARAM_COMBINATIONS`]; past the cap the request fails closed
+/// instead of skipping checks. A failure already reported for one
+/// combination is not repeated when another combination trips the
+/// same rule.
 pub(crate) fn validate_route_schemas(
     meta: &RouteMeta,
-    body_bytes: &[u8],
+    body_bytes: Option<&[u8]>,
     path_params: &HashMap<String, String>,
     query: &HashMap<String, Vec<String>>,
 ) -> Vec<String> {
     let mut errors: Vec<String> = Vec::new();
 
-    if let Some(validator) = &meta.body_validator {
+    if let (Some(validator), Some(body_bytes)) = (&meta.body_validator, body_bytes) {
         match serde_json::from_slice::<serde_json::Value>(body_bytes) {
             Ok(value) => {
                 errors.extend(
@@ -212,17 +239,98 @@ pub(crate) fn validate_route_schemas(
         for (key, value) in path_params {
             merged.insert(key.clone(), serde_json::Value::String(value.clone()));
         }
-        let value = serde_json::Value::Object(merged);
-        errors.extend(
-            validator
-                .iter_errors(&value)
-                .take(MAX_VALIDATION_DETAILS)
-                .map(|e| e.to_string()),
-        );
+        // Candidate values per query key: every distinct value a
+        // handler can observe for that key. A key shadowed by a path
+        // param also carries the path value, because the merged
+        // object (and the handler's path view) uses it. Identical
+        // repeats collapse: they would validate the same instance.
+        let mut varying: Vec<(&String, Vec<&String>)> = Vec::new();
+        let mut combinations: usize = 1;
+        for (key, values) in query {
+            let mut candidates: Vec<&String> = Vec::new();
+            if let Some(path_value) = path_params.get(key) {
+                candidates.push(path_value);
+            }
+            for value in values {
+                if !candidates.contains(&value) {
+                    candidates.push(value);
+                }
+            }
+            if candidates.len() > 1 {
+                combinations = combinations.saturating_mul(candidates.len());
+                varying.push((key, candidates));
+            }
+        }
+
+        // Raw messages already reported, so a later pass does not
+        // repeat a failure an earlier pass already showed.
+        let mut reported: Vec<String> = Vec::new();
+        let merged_value = serde_json::Value::Object(merged.clone());
+        collect_schema_errors(validator, &merged_value, &mut reported, &mut errors);
+
+        if combinations > MAX_PARAM_COMBINATIONS {
+            // Fail closed: checking only some combinations would let
+            // a violating one through exactly when the request is
+            // most hostile.
+            errors.push(format!(
+                "too many combinations of repeated query parameter values to validate \
+                 (limit {MAX_PARAM_COMBINATIONS})"
+            ));
+        } else if !varying.is_empty() {
+            // Validate every combination of one value per repeated
+            // key as a full params object, so rules about
+            // combinations of values from different keys judge every
+            // pair (or triple) a handler can observe. The merged
+            // object is the all-first-values combination; dedupe
+            // keeps its failures from being reported twice.
+            let mut instances = vec![merged];
+            for (key, candidates) in &varying {
+                let mut next = Vec::with_capacity(instances.len() * candidates.len());
+                for base in &instances {
+                    for candidate in candidates {
+                        let mut instance = base.clone();
+                        instance.insert(
+                            (*key).clone(),
+                            serde_json::Value::String((*candidate).clone()),
+                        );
+                        next.push(instance);
+                    }
+                }
+                instances = next;
+            }
+            for instance in instances {
+                if errors.len() >= MAX_VALIDATION_DETAILS {
+                    break;
+                }
+                collect_schema_errors(
+                    validator,
+                    &serde_json::Value::Object(instance),
+                    &mut reported,
+                    &mut errors,
+                );
+            }
+        }
     }
 
     errors.truncate(MAX_VALIDATION_DETAILS);
     errors
+}
+
+/// Validate one params object, appending failures not already
+/// reported. Messages are deduped by raw text across passes.
+fn collect_schema_errors(
+    validator: &jsonschema::Validator,
+    instance: &serde_json::Value,
+    reported: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    for error in validator.iter_errors(instance).take(MAX_VALIDATION_DETAILS) {
+        let message = error.to_string();
+        if !reported.contains(&message) {
+            reported.push(message.clone());
+            errors.push(message);
+        }
+    }
 }
 
 /// Check a route's path-parameter constraints.
@@ -1192,15 +1300,61 @@ mod tests {
         let params = HashMap::new();
         let query = HashMap::new();
         assert!(
-            validate_route_schemas(&metas[0], br#"{"name":"ada"}"#, &params, &query).is_empty(),
+            validate_route_schemas(&metas[0], Some(br#"{"name":"ada"}"#), &params, &query)
+                .is_empty(),
             "valid body must pass"
         );
-        let errors = validate_route_schemas(&metas[0], br#"{"name":""}"#, &params, &query);
+        let errors = validate_route_schemas(&metas[0], Some(br#"{"name":""}"#), &params, &query);
         assert!(!errors.is_empty(), "empty name must fail");
-        let errors = validate_route_schemas(&metas[0], b"not json", &params, &query);
+        let errors = validate_route_schemas(&metas[0], Some(b"not json"), &params, &query);
         assert!(
             errors.iter().any(|e| e.contains("invalid JSON")),
             "non-JSON body must report a parse error: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_route_schemas_skips_body_when_none() {
+        // Multipart requests carry no JSON body; the caller passes
+        // None and the body schema must not reject them. Params
+        // schemas still apply.
+        let routes = [RouteDefinition {
+            method: "POST".into(),
+            path: "/upload".into(),
+            handler_name: "upload".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: Some(
+                r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}"#
+                    .into(),
+            ),
+            params_schema: Some(
+                r#"{"type":"object","properties":{"verbose":{"type":"string","enum":["0","1"]}}}"#
+                    .into(),
+            ),
+            response_schemas: vec![],
+        }];
+        let metas = build_route_metas(&routes).expect("valid schema compiles");
+        let params = HashMap::new();
+        let mut query: HashMap<String, Vec<String>> = HashMap::new();
+        assert!(
+            validate_route_schemas(&metas[0], None, &params, &query).is_empty(),
+            "no JSON body must skip the body schema"
+        );
+        // An empty JSON body still fails when one is expected.
+        assert!(
+            !validate_route_schemas(&metas[0], Some(b""), &params, &query).is_empty(),
+            "empty JSON body must fail"
+        );
+        // Params validation still runs when the body check is skipped.
+        query.insert("verbose".into(), vec!["9".into()]);
+        assert!(
+            !validate_route_schemas(&metas[0], None, &params, &query).is_empty(),
+            "params schema must still apply without a JSON body"
         );
     }
 
@@ -1253,19 +1407,81 @@ mod tests {
         let mut query: HashMap<String, Vec<String>> = HashMap::new();
         query.insert("verbose".into(), vec!["1".into()]);
         assert!(
-            validate_route_schemas(&metas[0], b"", &params, &query).is_empty(),
+            validate_route_schemas(&metas[0], Some(b""), &params, &query).is_empty(),
             "valid params must pass"
         );
         params.insert("id".into(), "abc".into());
         assert!(
-            !validate_route_schemas(&metas[0], b"", &params, &query).is_empty(),
+            !validate_route_schemas(&metas[0], Some(b""), &params, &query).is_empty(),
             "non-numeric id must fail"
         );
         params.insert("id".into(), "42".into());
         query.insert("verbose".into(), vec!["9".into()]);
         assert!(
-            !validate_route_schemas(&metas[0], b"", &params, &query).is_empty(),
+            !validate_route_schemas(&metas[0], Some(b""), &params, &query).is_empty(),
             "verbose outside the enum must fail"
+        );
+    }
+
+    #[test]
+    fn test_validate_route_schemas_repeated_query_values() {
+        let routes = [RouteDefinition {
+            method: "GET".into(),
+            path: "/users/{id}".into(),
+            handler_name: "get_user".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: None,
+            params_schema: Some(
+                r#"{"type":"object","properties":{"id":{"type":"string","pattern":"^[0-9]+$"},"verbose":{"type":"string","enum":["0","1"]}}}"#
+                    .into(),
+            ),
+            response_schemas: vec![],
+        }];
+        let metas = build_route_metas(&routes).expect("valid schema compiles");
+        let mut params = HashMap::new();
+        params.insert("id".into(), "42".into());
+        let mut query: HashMap<String, Vec<String>> = HashMap::new();
+
+        // Every repeated value is valid: passes.
+        query.insert("verbose".into(), vec!["0".into(), "1".into()]);
+        assert!(
+            validate_route_schemas(&metas[0], Some(b""), &params, &query).is_empty(),
+            "repeated valid values must pass"
+        );
+
+        // A later invalid value must fail even when the first is valid:
+        // handlers can read every value, not just the first.
+        query.insert("verbose".into(), vec!["0".into(), "9".into()]);
+        assert!(
+            !validate_route_schemas(&metas[0], Some(b""), &params, &query).is_empty(),
+            "invalid later value must fail"
+        );
+
+        // An invalid first value still fails.
+        query.insert("verbose".into(), vec!["9".into(), "0".into()]);
+        assert!(
+            !validate_route_schemas(&metas[0], Some(b""), &params, &query).is_empty(),
+            "invalid first value must fail"
+        );
+
+        // A query key shadowed by a path param is still checked: the
+        // merged object carries the path value, so query values for
+        // that name would otherwise escape validation entirely.
+        query.clear();
+        query.insert("id".into(), vec!["abc".into()]);
+        assert!(
+            !validate_route_schemas(&metas[0], Some(b""), &params, &query).is_empty(),
+            "query value shadowed by a path param must fail"
+        );
+        query.insert("id".into(), vec!["7".into()]);
+        assert!(
+            validate_route_schemas(&metas[0], Some(b""), &params, &query).is_empty(),
+            "valid shadowed query value must pass"
         );
     }
 
@@ -1288,7 +1504,8 @@ mod tests {
             response_schemas: vec![],
         }];
         let metas = build_route_metas(&routes).expect("valid schema compiles");
-        let errors = validate_route_schemas(&metas[0], b"{}", &HashMap::new(), &HashMap::new());
+        let errors =
+            validate_route_schemas(&metas[0], Some(b"{}"), &HashMap::new(), &HashMap::new());
         assert_eq!(errors.len(), MAX_VALIDATION_DETAILS);
     }
 
@@ -1353,5 +1570,348 @@ mod tests {
         let params = HashMap::new();
         // Missing param should not trigger constraint failure
         assert_eq!(check_route_constraints(meta, &params), None);
+    }
+
+    fn meta_with_params_schema(schema: &str) -> Arc<RouteMeta> {
+        let routes = [RouteDefinition {
+            method: "GET".into(),
+            path: "/users/{id}".into(),
+            handler_name: "get_user".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: None,
+            params_schema: Some(schema.to_string()),
+            response_schemas: Vec::new(),
+        }];
+        let mut metas = build_route_metas(&routes).expect("test params schema compiles");
+        metas.remove(0)
+    }
+
+    fn query_map(pairs: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> {
+        pairs
+            .iter()
+            .map(|(key, values)| {
+                (
+                    (*key).to_string(),
+                    values.iter().map(|value| (*value).to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn id_path_params() -> HashMap<String, String> {
+        HashMap::from([("id".to_string(), "42".to_string())])
+    }
+
+    fn params_errors(
+        meta: &RouteMeta,
+        path: &HashMap<String, String>,
+        pairs: &[(&str, &[&str])],
+    ) -> Vec<String> {
+        validate_route_schemas(meta, None, path, &query_map(pairs))
+    }
+
+    fn assert_params_pass(
+        meta: &RouteMeta,
+        path: &HashMap<String, String>,
+        pairs: &[(&str, &[&str])],
+    ) {
+        assert_eq!(
+            params_errors(meta, path, pairs),
+            Vec::<String>::new(),
+            "params {pairs:?} must pass"
+        );
+    }
+
+    fn assert_params_fail(
+        meta: &RouteMeta,
+        path: &HashMap<String, String>,
+        pairs: &[(&str, &[&str])],
+        why: &str,
+    ) {
+        assert_ne!(
+            params_errors(meta, path, pairs),
+            Vec::<String>::new(),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn test_params_schema_repeated_query_values_all_checked() {
+        let meta = meta_with_params_schema(
+            r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","pattern":"^[0-9]+$"},"verbose":{"type":"string","enum":["0","1"]}}}"#,
+        );
+        let path = id_path_params();
+        assert_params_pass(&meta, &path, &[("verbose", &["1"])]);
+        assert_params_pass(&meta, &path, &[("verbose", &["0", "1"])]);
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("verbose", &["0", "9"])],
+            "invalid later value of a repeated key must fail",
+        );
+    }
+
+    #[test]
+    fn test_params_schema_ref_into_defs_compiles_and_validates() {
+        // A property that references a shared subschema in $defs must
+        // not fail startup, and repeated values must still be checked
+        // against the referenced schema.
+        let meta = meta_with_params_schema(
+            r##"{"type":"object","required":["id"],"$defs":{"flag":{"type":"string","enum":["0","1"]}},"properties":{"id":{"type":"string","pattern":"^[0-9]+$"},"verbose":{"$ref":"#/$defs/flag"}}}"##,
+        );
+        let path = id_path_params();
+        assert_params_pass(&meta, &path, &[("verbose", &["1"])]);
+        assert_params_pass(&meta, &path, &[("verbose", &["0", "1"])]);
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("verbose", &["0", "9"])],
+            "invalid later value behind a $ref must fail",
+        );
+    }
+
+    #[test]
+    fn test_params_schema_ref_into_definitions_compiles_and_validates() {
+        // Same as the $defs case, with the draft-07 definitions spelling.
+        let meta = meta_with_params_schema(
+            r##"{"type":"object","required":["id"],"definitions":{"flag":{"type":"string","enum":["0","1"]}},"properties":{"id":{"type":"string","pattern":"^[0-9]+$"},"verbose":{"$ref":"#/definitions/flag"}}}"##,
+        );
+        let path = id_path_params();
+        assert_params_pass(&meta, &path, &[("verbose", &["1"])]);
+        assert_params_pass(&meta, &path, &[("verbose", &["0", "1"])]);
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("verbose", &["0", "9"])],
+            "invalid later value behind a $ref must fail",
+        );
+    }
+
+    #[test]
+    fn test_params_schema_additional_properties_repeated_values_checked() {
+        // Keys governed by additionalProperties instead of named
+        // properties must still have every repeated value checked.
+        let meta = meta_with_params_schema(
+            r#"{"type":"object","additionalProperties":{"type":"string","enum":["0","1"]}}"#,
+        );
+        let path = HashMap::new();
+        assert_params_pass(&meta, &path, &[("x", &["0", "1"])]);
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("x", &["0", "9"])],
+            "invalid later value under additionalProperties must fail",
+        );
+    }
+
+    #[test]
+    fn test_params_schema_pattern_properties_repeated_values_checked() {
+        // Keys governed by patternProperties must still have every
+        // repeated value checked.
+        let meta = meta_with_params_schema(
+            r#"{"type":"object","patternProperties":{"^x_":{"type":"string","enum":["0","1"]}}}"#,
+        );
+        let path = HashMap::new();
+        assert_params_pass(&meta, &path, &[("x_flag", &["0", "1"])]);
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("x_flag", &["0", "9"])],
+            "invalid later value under patternProperties must fail",
+        );
+    }
+
+    #[test]
+    fn test_params_schema_if_then_repeated_values_checked() {
+        // Cross-field rules must judge every repeated value: a later
+        // value that triggers the rule must fail even when the first
+        // value does not.
+        let meta = meta_with_params_schema(
+            r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"a":{"enum":["0","1"]},"b":{"type":"string"}},"if":{"properties":{"a":{"const":"0"}}},"then":{"required":["b"]}}"#,
+        );
+        let path = id_path_params();
+        assert_params_pass(&meta, &path, &[("a", &["1"])]);
+        assert_params_pass(&meta, &path, &[("a", &["0"]), ("b", &["x"])]);
+        assert_params_pass(&meta, &path, &[("a", &["1", "0"]), ("b", &["x"])]);
+        assert_params_fail(&meta, &path, &[("a", &["0"])], "a=0 without b must fail");
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("a", &["1", "0"])],
+            "later a=0 without b must fail",
+        );
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("a", &["0", "1"])],
+            "first a=0 without b must fail",
+        );
+    }
+
+    #[test]
+    fn test_params_schema_dependent_schemas_repeated_values_checked() {
+        // A dependentSchemas rule whose inner condition depends on
+        // the value must also see later repeated values.
+        let meta = meta_with_params_schema(
+            r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"a":{"enum":["0","1"]},"b":{"type":"string"}},"dependentSchemas":{"a":{"if":{"properties":{"a":{"const":"0"}}},"then":{"required":["b"]}}}}"#,
+        );
+        let path = id_path_params();
+        assert_params_pass(&meta, &path, &[("a", &["1"])]);
+        assert_params_pass(&meta, &path, &[("a", &["1", "0"]), ("b", &["x"])]);
+        assert_params_fail(&meta, &path, &[("a", &["0"])], "a=0 without b must fail");
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("a", &["1", "0"])],
+            "later a=0 without b must fail",
+        );
+    }
+
+    #[test]
+    fn test_params_schema_root_not_repeated_values_checked() {
+        // A root-level not is a composite rule about the whole
+        // object; a later repeated value that trips it must fail.
+        let meta = meta_with_params_schema(
+            r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"a":{"enum":["0","1"]}},"not":{"required":["a"],"properties":{"a":{"const":"0"}}}}"#,
+        );
+        let path = id_path_params();
+        assert_params_pass(&meta, &path, &[("a", &["1"])]);
+        assert_params_pass(&meta, &path, &[("a", &["1", "1"])]);
+        assert_params_fail(&meta, &path, &[("a", &["0"])], "a=0 must fail the root not");
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("a", &["1", "0"])],
+            "later a=0 must fail the root not",
+        );
+    }
+
+    #[test]
+    fn test_params_schema_repeated_value_errors_deduped() {
+        // The same failure surfacing in both the merged-object pass
+        // and a substituted-value pass is reported once.
+        let meta =
+            meta_with_params_schema(r#"{"type":"object","properties":{"a":{"enum":["0","1"]}}}"#);
+        let path = HashMap::new();
+        let errors = params_errors(&meta, &path, &[("a", &["9", "9"])]);
+        assert_eq!(
+            errors.len(),
+            1,
+            "identical failure must be reported once: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_params_schema_multi_key_combination_rejected() {
+        // A rule about a combination of values from two keys must
+        // judge later values of both keys together, not one key at
+        // a time with the other left at its first value.
+        let meta = meta_with_params_schema(
+            r#"{"type":"object","properties":{"a":{"enum":["0","1"]},"b":{"enum":["0","1"]}},"not":{"allOf":[{"properties":{"a":{"const":"0"}},"required":["a"]},{"properties":{"b":{"const":"0"}},"required":["b"]}]}}"#,
+        );
+        let path = HashMap::new();
+        assert_params_pass(&meta, &path, &[("a", &["1"]), ("b", &["1"])]);
+        assert_params_pass(&meta, &path, &[("a", &["0"]), ("b", &["1"])]);
+        assert_params_pass(&meta, &path, &[("a", &["1", "1"]), ("b", &["1", "1"])]);
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("a", &["0"]), ("b", &["0"])],
+            "a=0 together with b=0 must fail",
+        );
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("a", &["1", "0"]), ("b", &["0"])],
+            "later a=0 together with b=0 must fail",
+        );
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("a", &["1", "0"]), ("b", &["1", "0"])],
+            "later a=0 together with later b=0 must fail",
+        );
+    }
+
+    #[test]
+    fn test_params_schema_three_key_combination_rejected() {
+        // The forbidden combination needs later values of all three
+        // keys at once; any two of them together are fine.
+        let meta = meta_with_params_schema(
+            r#"{"type":"object","properties":{"a":{"enum":["0","1"]},"b":{"enum":["0","1"]},"c":{"enum":["0","1"]}},"not":{"allOf":[{"properties":{"a":{"const":"0"}},"required":["a"]},{"properties":{"b":{"const":"0"}},"required":["b"]},{"properties":{"c":{"const":"0"}},"required":["c"]}]}}"#,
+        );
+        let path = HashMap::new();
+        assert_params_pass(
+            &meta,
+            &path,
+            &[("a", &["1", "0"]), ("b", &["1", "0"]), ("c", &["1"])],
+        );
+        assert_params_fail(
+            &meta,
+            &path,
+            &[("a", &["1", "0"]), ("b", &["1", "0"]), ("c", &["1", "0"])],
+            "later values of all three keys together must fail",
+        );
+    }
+
+    #[test]
+    fn test_params_schema_combination_cap_fails_closed() {
+        // Past the combination cap the request fails closed instead
+        // of skipping checks. The schema allows everything, so only
+        // the cap can fail these requests.
+        let meta = meta_with_params_schema(r#"{"type":"object"}"#);
+        let path = HashMap::new();
+        let vals: [&str; 2] = ["0", "1"];
+
+        // 8 keys with 2 values each = 256 combinations: at the cap.
+        let keys_at: Vec<String> = (0..8).map(|i| format!("k{i}")).collect();
+        let pairs_at: Vec<(&str, &[&str])> =
+            keys_at.iter().map(|k| (k.as_str(), &vals[..])).collect();
+        assert_params_pass(&meta, &path, &pairs_at);
+
+        // 9 keys with 2 values each = 512 combinations: over the cap.
+        let keys_over: Vec<String> = (0..9).map(|i| format!("k{i}")).collect();
+        let pairs_over: Vec<(&str, &[&str])> =
+            keys_over.iter().map(|k| (k.as_str(), &vals[..])).collect();
+        let errors = params_errors(&meta, &path, &pairs_over);
+        assert!(!errors.is_empty(), "over-cap combinations must fail closed");
+        assert!(
+            errors.iter().any(|e| e.contains("too many")),
+            "cap failure must say why: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_params_schema_invalid_property_schema_fails_startup() {
+        // A genuinely invalid schema must still fail at startup; the
+        // whole-schema compile is the guard.
+        let routes = [RouteDefinition {
+            method: "GET".into(),
+            path: "/users/{id}".into(),
+            handler_name: "get_user".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: None,
+            params_schema: Some(
+                r#"{"type":"object","properties":{"verbose":{"type":"nonsense"}}}"#.to_string(),
+            ),
+            response_schemas: Vec::new(),
+        }];
+        match build_route_metas(&routes) {
+            Ok(_) => panic!("invalid params schema must fail startup"),
+            Err(err) => assert!(
+                err.contains("invalid params schema"),
+                "unexpected startup error: {err}"
+            ),
+        }
     }
 }
