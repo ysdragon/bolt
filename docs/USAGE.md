@@ -315,6 +315,8 @@ When the same key appears multiple times, use `queryAll()` to get all values:
 ### Form Data
 
 ```ring
+hash = new Hash
+
 @post("/login", func {
     username = $bolt.formField("username")
     password = $bolt.formField("password")
@@ -714,7 +716,7 @@ new Bolt() {
     port = 3000
     
     # Set cookie signing secret
-    setCookieSecret("my-super-secret-key-32chars!")
+    setCookieSecret("my-super-secret-key-32-bytes!!!!")
     
     @get("/set", func {
         $bolt.setSignedCookie("user_id", "12345")
@@ -1317,10 +1319,13 @@ new Bolt() {
     enableTls("./certs/server.crt", "./certs/server.key")
     
     # Force HTTPS redirect.
-    # Only trust X-Forwarded-Proto behind a configured proxy whitelist
-    # (proxyWhitelist()). Never echo the Host header into a redirect -
-    # use your own domain (or a validated allowlist). $bolt.uri() returns
-    # the real request path+query; $bolt.path() returns the route pattern.
+    # X-Forwarded-Proto is client-controllable unless a trusted proxy
+    # strips or overwrites it. proxyWhitelist() only controls client-IP
+    # resolution, not header trust. Terminate TLS at the proxy that
+    # redirects before forwarding, and restrict direct access to the
+    # backend. Never echo the Host header into a redirect - use your own
+    # domain (or a validated allowlist). $bolt.uri() returns the real
+    # request path+query; $bolt.path() returns the route pattern.
     @before(func {
         if $bolt.header("X-Forwarded-Proto") = "http"
             $bolt.redirectPermanent("https://app.example.com" + $bolt.uri())
@@ -1502,7 +1507,7 @@ new Bolt() {
     $bolt.rateLimit(1000, 60)  # 1000 req/min per IP
     
     enableCsrf("my-csrf-secret-0123456789abcdefgh")
-    setCookieSecret("my-cookie-secret-key-32chars!")
+    setCookieSecret("my-cookie-secret-key-32-bytes!!!")
     
     # Features
     enableCompression()
@@ -1828,7 +1833,7 @@ Attach JSON Schemas to a route to validate requests before your handler runs and
 schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1},"age":{"type":"integer","minimum":0}}}')
 ```
 
-Body schemas are JSON-only: they apply to requests that carry a JSON body. Multipart requests skip body-schema validation (their form fields and files are not JSON), while parameter schemas still apply to them.
+Body schemas are JSON-only: every non-multipart request body (including form-urlencoded and empty bodies) is parsed as JSON and returns `400` if parsing fails. Multipart requests skip body-schema validation (their form fields and files are not JSON), while parameter schemas still apply to them.
 
 ### Validating Parameters
 
@@ -1943,7 +1948,7 @@ curl -X POST http://localhost:3000/upload \
 4. **Enable security features**
    ```ring
    enableCsrf("strong-secret-0123456789abcdefgh")
-   setCookieSecret("another-strong-secret")
+   setCookieSecret("another-strong-secret-value-32bytes")
    ```
 
 5. **Use systemd service**

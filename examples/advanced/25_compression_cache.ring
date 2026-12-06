@@ -4,9 +4,9 @@
 load "bolt.ring"
 
 env = new Env()
-cAdminKey = env.getOr("ADMIN_KEY", "change-me-admin-key")
-if env.getVar("ADMIN_KEY") = ""
-    ? "WARNING: ADMIN_KEY not set, using insecure default"
+cAdminKey = env.getVar("ADMIN_KEY")
+if cAdminKey = ""
+    raise("ADMIN_KEY must be set; refusing to use a public default")
 ok
 
 new Bolt() {

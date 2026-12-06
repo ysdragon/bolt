@@ -25,8 +25,9 @@ def test_free_after_stop_releases_server(tmp_path):
         '? "FREED-OK"\n'
     )
     bolt_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ring_cmd = os.environ.get("RING_CMD", "ring")
     proc = subprocess.Popen(
-        ["ring", str(script)], env=env,
+        [ring_cmd, str(script)], env=env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         preexec_fn=os.setsid, cwd=bolt_root,
     )

@@ -38,7 +38,9 @@ def test_cancel_job_stops_runs(client):
     r = client.get("/cancel-tick")
     assert unwrap(r.json())["cancelled"] == 0
 
-    time.sleep(0.4)
+    # Wait a full interval so a tick queued before the cancel has run,
+    # then prove no further ticks arrive.
+    time.sleep(2.3)
     before = _counts(client)["ticks"]
     time.sleep(2.3)
     after = _counts(client)["ticks"]
@@ -56,8 +58,12 @@ def test_error_job_does_not_kill_server(client):
     assert errored, f"no job recorded an error: {jobs}"
     assert errored[0]["runs"] >= 1
 
-    # The healthy tick job keeps running alongside the failing one.
-    assert _wait_until(lambda: _counts(client)["ticks"] >= 1), _counts(client)
+    # Observe a healthy run *after* the error was recorded, not just a
+    # tick that happened before the failing job ran.
+    ticks_after_error = _counts(client)["ticks"]
+    assert _wait_until(
+        lambda: _counts(client)["ticks"] > ticks_after_error
+    ), _counts(client)
 
 
 def test_named_job_replacement(client):
@@ -83,7 +89,7 @@ def test_remove_named_job(client):
     r = client.get("/remove-named")
     assert unwrap(r.json())["removed"] == 0
 
-    time.sleep(0.4)
+    time.sleep(2.3)
     before = _counts(client)["named"]
     time.sleep(2.3)
     after = _counts(client)["named"]

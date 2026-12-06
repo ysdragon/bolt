@@ -73,7 +73,7 @@ encoded = $bolt.bodyBase64()
 ```
 
 ### $bolt.base64Decode(cStr)
-Decode a base64-encoded string.
+Decode a base64-encoded string. Raises an error on invalid base64 or when the decoded bytes are not valid UTF-8 (it no longer returns an empty string for bad input).
 
 ```ring
 decoded = $bolt.base64Decode("aGVsbG8gd29ybGQ=")  # "hello world"
@@ -94,7 +94,7 @@ encoded = $bolt.base64UrlEncode("hello world")  # "aGVsbG8gd29ybGQ"
 ```
 
 ### $bolt.base64UrlDecode(cStr)
-Decode a URL-safe base64-encoded string.
+Decode a URL-safe base64-encoded string. Raises an error on invalid input or non-UTF-8 output.
 
 ```ring
 decoded = $bolt.base64UrlDecode("aGVsbG8gd29ybGQ")  # "hello world"

@@ -6,7 +6,7 @@ aPackageInfo = [
 	:email = "youssefelkholey@gmail.com",
 	:license = "MIT",
 	:version = "1.0.0",
-	:ringversion = "1.27",
+	:ringversion = "1.28",
 	:versions = 	[
 		[
 			:version = "1.0.0",

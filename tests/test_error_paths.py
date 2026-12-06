@@ -68,21 +68,17 @@ def test_template_undefined_variable(client):
 
 
 def test_aes_wrong_key_decrypt(client):
-    try:
-        r = client.get("/aes/wrong-key")
-        assert r.status_code == 500
-    except Exception:
-        pass
+    r = client.get("/aes/wrong-key")
+    assert r.status_code == 500
+    assert unwrap(r.json())["caught"] == 1
 
 
 def test_base64_decode_bad_input(client):
     # Invalid input now raises (500) instead of
     # silently returning an empty string.
-    try:
-        r = client.get("/base64/bad")
-        assert r.status_code == 500
-    except Exception:
-        pass
+    r = client.get("/base64/bad")
+    assert r.status_code == 500
+    assert unwrap(r.json())["caught"] == 1
 
 
 def test_json_encode_non_list(client):
@@ -114,11 +110,9 @@ def test_env_load_missing_file(client):
 def test_base64_url_decode_bad_input(client):
     # Invalid input now raises (500) instead of
     # silently returning an empty string.
-    try:
-        r = client.get("/base64/url-bad")
-        assert r.status_code == 500
-    except Exception:
-        pass
+    r = client.get("/base64/url-bad")
+    assert r.status_code == 500
+    assert unwrap(r.json())["caught"] == 1
 
 
 def test_validate_json_errors_returns_list(client):

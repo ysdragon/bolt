@@ -141,7 +141,7 @@ ringpm install bolt from ysdragon
 ```
 
 **Requirements**
-- Ring 1.27+
+- Ring 1.28+
 - Pre-built binaries included for Windows, Linux (glibc / musl), macOS, and FreeBSD
 
 ---

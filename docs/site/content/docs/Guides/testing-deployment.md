@@ -46,7 +46,7 @@ curl -X POST http://localhost:3000/upload \
 4. **Enable security features**
    ```ring
    enableCsrf("strong-secret-0123456789abcdefgh")
-   setCookieSecret("another-strong-secret")
+   setCookieSecret("another-strong-secret-value-32bytes")
    ```
 
 5. **Use systemd service**

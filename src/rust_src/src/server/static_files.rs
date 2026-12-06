@@ -160,16 +160,6 @@ mod tests {
     use actix_web::App;
     use actix_web::test as aw_test;
 
-    #[test]
-    fn test_static_route_definition() {
-        let route = StaticRoute {
-            url_path: "/assets".into(),
-            dir_path: "./public".into(),
-        };
-        assert_eq!(route.url_path, "/assets");
-        assert_eq!(route.dir_path, "./public");
-    }
-
     #[actix_web::test]
     async fn test_integration_ip_whitelist_blocks() {
         let mut state = build_test_app_state();
@@ -239,18 +229,35 @@ mod tests {
     }
 
     #[test]
-    fn test_ip_whitelist_empty_allows_all() {
-        let mut state = build_test_app_state();
-        // Empty whitelist should allow all IPs
-        state.ip_whitelist = vec![];
-        assert_eq!(state.ip_whitelist, Vec::<ipnetwork::IpNetwork>::new());
+    fn test_ip_allowed_empty_lists_allow_all() {
+        // With no whitelist and no blacklist every address passes,
+        // for both address families.
+        for text in ["203.0.113.7", "192.168.1.50", "2001:db8::1", "::1"] {
+            let ip: std::net::IpAddr = text.parse().unwrap();
+            assert!(is_ip_allowed(ip, &[], &[]), "{text} must pass empty lists");
+        }
     }
 
     #[test]
-    fn test_ip_blacklist_empty_blocks_none() {
-        let mut state = build_test_app_state();
-        // Empty blacklist should not block any IP
-        state.ip_blacklist = vec![];
-        assert_eq!(state.ip_blacklist, Vec::<ipnetwork::IpNetwork>::new());
+    fn test_ip_allowed_loopback_entries() {
+        let v6_loopback: std::net::IpAddr = "::1".parse().unwrap();
+        let v4_loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let v6_entry: Vec<ipnetwork::IpNetwork> = vec!["::1/128".parse().unwrap()];
+        let v4_entry: Vec<ipnetwork::IpNetwork> = vec!["127.0.0.1/32".parse().unwrap()];
+        let other_entry: Vec<ipnetwork::IpNetwork> = vec!["192.168.1.0/24".parse().unwrap()];
+
+        // IPv6 loopback matches its own entry directly and the IPv4
+        // loopback entry through the loopback bridge.
+        assert!(is_ip_allowed(v6_loopback, &v6_entry, &[]));
+        assert!(is_ip_allowed(v6_loopback, &v4_entry, &[]));
+        assert!(!is_ip_allowed(v6_loopback, &other_entry, &[]));
+        // IPv4 loopback matches its own entry; an IPv6-only entry
+        // does not cover it.
+        assert!(is_ip_allowed(v4_loopback, &v4_entry, &[]));
+        assert!(!is_ip_allowed(v4_loopback, &v6_entry, &[]));
+        // The bridge applies to blacklists too.
+        assert!(!is_ip_allowed(v6_loopback, &[], &v6_entry));
+        assert!(!is_ip_allowed(v6_loopback, &[], &v4_entry));
+        assert!(is_ip_allowed(v6_loopback, &[], &other_entry));
     }
 }

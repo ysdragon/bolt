@@ -55,7 +55,7 @@ tag("Admin")
 ```
 
 ### schema(cJson)
-Validate the JSON request body against a JSON Schema. Invalid bodies return `400` with `{"error":"validation failed","details":[...]}` before the handler runs. Also appears as the OpenAPI `requestBody`.
+Validate the JSON request body against a JSON Schema. Invalid bodies return `400` with `{"error":"validation failed","details":[...]}` before the handler runs. Every non-multipart body is parsed as JSON, so form-urlencoded and empty bodies also fail when a body schema is declared; multipart requests skip the body schema but still validate parameters. Also appears as the OpenAPI `requestBody`.
 
 ```ring
 @post("/users", func { ... })

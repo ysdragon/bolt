@@ -332,8 +332,9 @@ static REQUEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 const REQUEST_TAG_HEX_CHARS: usize = 12;
 
 /// Per-process tag (12 hex chars = 48 bits, generated ONCE at first use).
-/// Prefixing the counter makes request ids unique across restarts/instances
-/// without paying UUID cost per request (Fastify uses a bare counter, which
+/// Prefixing the counter keeps request ids unique within a process and
+/// makes collisions across restarts or instances probabilistically
+/// negligible rather than guaranteed (Fastify uses a bare counter, which
 /// collides after a restart). Collision chance after 1k restarts: ~1e-9.
 /// ~50ns/req total vs ~262ns for `UUIDv4`.
 static REQUEST_TAG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -350,8 +351,8 @@ pub(crate) fn next_request_id() -> u64 {
 
 /// Build the `X-Request-Id` value for one request.
 ///
-/// The default is the process-tagged counter (cheap, monotonic, unique
-/// across restarts); `UUIDv4` is used only when the server opted in via
+/// The default is the process-tagged counter (cheap, monotonic within a
+/// process); `UUIDv4` is used only when the server opted in via
 /// `requestIdUuid()`. Shared by the real pipeline and the test handler
 /// so tests observe the same formats production emits.
 pub(crate) fn request_id_string(state: &AppState, counter: u64) -> String {

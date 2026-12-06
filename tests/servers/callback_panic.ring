@@ -12,7 +12,18 @@ new Bolt() {
     @get("/health", func { $bolt.send("ok") })
 
     @get("/hook", func {
-        $bolt.json([:available = isfunction("bolt_test_panic")])
+        # isfunction() only sees Ring-defined functions, so probe by
+        # calling: a registered hook panics and the boundary reports
+        # "internal error", a missing one reports R3 instead.
+        nAvailable = 0
+        try
+            bolt_test_panic()
+        catch
+            if cCatchError = "internal error"
+                nAvailable = 1
+            ok
+        done
+        $bolt.json([:available = nAvailable])
     })
 
     @get("/panic-callback", func {

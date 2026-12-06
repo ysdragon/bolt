@@ -13,23 +13,13 @@ def test_listen_returns_after_vm_thread_stops(tmp_path):
     port = 8971
     env = os.environ.copy()
     env["BOLT_TEST_PORT"] = str(port)
-    script = tmp_path / "stop_probe.ring"
-    script.write_text(
-        'load "bolt.ring"\n'
-        'new Bolt() {\n'
-        f'    port = {port}\n'
-        '    @get("/health", func { $bolt.send("ok") })\n'
-        '    @get("/slow", func {\n'
-        '        nT = clock()\n'
-        '        while (clock() - nT) < 2000000\n'
-        '        end\n'
-        '        $bolt.send("done")\n'
-        '    })\n'
-        '}\n'
-    )
+    marker = tmp_path / "entered.txt"
+    env["BOLT_TEST_MARKER"] = str(marker)
     bolt_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = os.path.join(bolt_root, "tests", "servers", "vm_shutdown.ring")
+    ring_cmd = os.environ.get("RING_CMD", "ring")
     proc = subprocess.Popen(
-        ["ring", str(script)], env=env,
+        [ring_cmd, script], env=env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         preexec_fn=os.setsid, cwd=bolt_root,
     )
@@ -48,10 +38,22 @@ def test_listen_returns_after_vm_thread_stops(tmp_path):
             target=lambda: httpx.get(f"http://127.0.0.1:{port}/slow", timeout=10),
             daemon=True,
         ).start()
-        time.sleep(0.3)
+        # Wait until the handler is actually inside its loop; a fixed sleep
+        # can fire SIGTERM before /slow starts and pass on an idle server.
+        # The handler signals through a marker file because VM execution
+        # is serialized: a second request cannot run while /slow loops.
+        entered = False
+        for _ in range(100):
+            if marker.exists():
+                entered = True
+                break
+            time.sleep(0.05)
+        assert entered, "slow handler never entered"
         os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        rc = proc.wait(timeout=15)  # must not hang; must not abort (rc != -6)
-        assert rc in (0, -15), f"unexpected exit {rc}"
+        rc = proc.wait(timeout=15)  # must not hang
+        # Graceful shutdown must return from bolt_listen and exit 0; -15
+        # means the process was killed before the handler ran.
+        assert rc == 0, f"unexpected exit {rc}"
     finally:
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)

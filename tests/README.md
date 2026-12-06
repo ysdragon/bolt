@@ -18,7 +18,7 @@ Ring server (from `servers/`) and exercises it over HTTP with `httpx`.
 
 ## Running
 
-From the repository root:
+From this directory (`tests/`):
 
 ```bash
 pip install -r requirements.txt
@@ -56,10 +56,11 @@ loadable by the Ring binary:
    built library), or point `RING_LOAD` at a directory laid out the same
    way.
 
-3. Put the Ring shared library and the built Bolt library on
-   `LD_LIBRARY_PATH`:
+3. From the repository root, put the Ring shared library and the built
+   Bolt library on `LD_LIBRARY_PATH`:
 
    ```bash
+   cd ../..
    export LD_LIBRARY_PATH=/path/to/ring/lib:$PWD/src/rust_src/target/release
    ```
 

@@ -31,13 +31,17 @@ def test_env_load_file_blocked_after_start(client):
     # Dotenv loaders mutate environ; refused once listening.
     r = client.get("/env/load-file")
     assert r.status_code == 200
-    assert unwrap(r.json())["blocked"] == 1
+    data = unwrap(r.json())
+    assert data["blocked"] == 1
+    assert "after server has started" in data["error"].lower()
 
 
 def test_env_load_env_blocked_after_start(client):
     r = client.get("/env/load-env")
     assert r.status_code == 200
-    assert unwrap(r.json())["blocked"] == 1
+    data = unwrap(r.json())
+    assert data["blocked"] == 1
+    assert "after server has started" in data["error"].lower()
 
 
 def test_env_load_blocked_after_start(client):

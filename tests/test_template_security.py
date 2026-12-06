@@ -6,7 +6,7 @@ traversal, no NUL, includes confined to the template's directory, and
 autoescape ON for every extension. Never pass user input as a template path.
 """
 
-import socket
+OUTSIDE_MARKER = "OUTSIDE-SECRET"
 
 
 def test_jinja2_extension_autoescapes(client):
@@ -18,17 +18,15 @@ def test_jinja2_extension_autoescapes(client):
 
 
 def test_include_absolute_path_blocked(client):
-    # {% include "/etc/hostname" %} read arbitrary files because
-    # Path::join replaces the base dir for absolute names.
+    # The template includes a controlled file outside its directory; the
+    # confinement must not read it.
     r = client.get("/inc")
-    hostname = socket.gethostname()
-    assert hostname not in r.text, f"hostname leaked: {r.text[:200]}"
+    assert OUTSIDE_MARKER not in r.text, f"outside file leaked: {r.text[:200]}"
 
 
 def test_include_traversal_blocked(client):
     r = client.get("/inc-trav")
-    hostname = socket.gethostname()
-    assert hostname not in r.text
+    assert OUTSIDE_MARKER not in r.text
 
 
 def test_legitimate_relative_include_still_works(client):

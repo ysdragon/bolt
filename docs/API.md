@@ -4,14 +4,16 @@ Complete API documentation for the Bolt framework.
 
 **String semantics at the Rust boundary:** Ring strings passed to
 `bolt_*` functions are treated as NUL-terminated UTF-8. An embedded NUL
-truncates the string at that byte; invalid UTF-8 yields an empty string.
-Functions that accept paths or secrets reject NUL bytes explicitly where it
-matters security-wise (templates, uploads, env keys).
+truncates the string at that byte before Bolt sees it, so path and template
+validators observe only the prefix; never build a path from an untrusted
+Ring string. Invalid UTF-8 yields an empty string.
 
 **Server lifecycle:** `new Bolt()` allocates a server object; `bolt_listen`
 blocks until shutdown. After it returns, `$bolt.free()` releases the object
-(call exactly once; never while running). One server per process is the
-typical pattern, so omitting `free()` leaks only a bounded allocation.
+(calling it more than once is safe; never while running). The low-level
+`bolt_free(cpointer)` does not null the caller's cpointer, so call that
+exactly once. One server per process is the typical pattern, so omitting
+`free()` leaks only a bounded allocation.
 
 ## Table of Contents
 
@@ -502,7 +504,7 @@ encoded = $bolt.bodyBase64()
 ```
 
 ### $bolt.base64Decode(cStr)
-Decode a base64-encoded string.
+Decode a base64-encoded string. Raises an error on invalid base64 or when the decoded bytes are not valid UTF-8 (it no longer returns an empty string for bad input).
 
 ```ring
 decoded = $bolt.base64Decode("aGVsbG8gd29ybGQ=")  # "hello world"
@@ -741,7 +743,7 @@ $bolt.deleteCookie("user")
 Set secret for signed cookies.
 
 ```ring
-setCookieSecret("my-secret-key")
+setCookieSecret("my-cookie-secret-key-32-bytes!!!")
 ```
 
 ### $bolt.setSignedCookie(cName, cValue)
@@ -896,6 +898,8 @@ Encode list/object to JSON string.
 ```ring
 str = $bolt.jsonEncode([:name = "John"])  # '{"name":"John"}'
 ```
+
+Only a list of nested `[key, value]` pairs (the shape Ring hash literals produce) is encoded as an object. A flat list is encoded as an array, even when an item starts with `:`.
 
 ### $bolt.jsonDecode(cJson)
 Decode JSON string to list/object.
@@ -1357,7 +1361,7 @@ ok
 ```
 
 ### $bolt.setRateLimitCap(nCap)
-Set the tracked-IP cap for the global per-IP limiter. `nCap` must be an integer between 1 and 10,000,000. Default: 200,000. At the cap, requests from new IPs are denied (fail-closed).
+Set the tracked-IP cap for the global per-IP limiter. `nCap` must be an integer between 1 and 10,000,000. Default: 200,000. At the cap, requests from new IPs are denied (fail-closed); already-tracked IPs keep their quota and are still counted normally.
 
 ```ring
 $bolt.setRateLimitCap(50000)
@@ -1365,7 +1369,7 @@ $bolt.setRateLimitCap(50000)
 
 Rate limiting now runs before the request body is read: rejected clients never force the server to buffer their payload.
 
-Each route keeps its own keyed limiter. IPv6 clients are aggregated by /64 so rotating source addresses within an allocation can neither evade the limit nor grow the limiter map without bound. A route limiter is hard-capped at 100,000 keys: under a distributed flood the map is trimmed and further requests on new keys are rejected (fail-closed). A warning is logged when the cap is reached. Limiters are trimmed in the background every 5 minutes.
+Each route keeps its own keyed limiter. IPv6 clients are aggregated by /64 so rotating source addresses within an allocation can neither evade the limit nor grow the limiter map without bound. A route limiter is hard-capped at 100,000 keys: at the cap, requests on that route are denied until entries expire (tracked keys are not exempt). A warning is logged when the cap is reached. Limiters are trimmed in the background every 5 minutes.
 
 ---
 
@@ -1424,7 +1428,7 @@ Attach JSON Schemas to the last registered route. Schemas are checked at registr
 #### schema(cJson)
 Validate the JSON request body. A body that is not valid JSON, or that fails the schema, returns `400` with `{"error":"validation failed","details":[...]}` (details capped at 20) and the handler is not called. Also becomes the OpenAPI `requestBody`.
 
-Body schemas are JSON-only: they apply to requests that carry a JSON body. Multipart requests skip body-schema validation (their form fields and files are not JSON), while parameter schemas still apply to them.
+Body schemas are JSON-only: every non-multipart request body (including form-urlencoded and empty bodies) is parsed as JSON and returns `400` if parsing fails. Multipart requests skip body-schema validation (their form fields and files are not JSON), while parameter schemas still apply to them.
 
 ```ring
 @post("/users", func { ... })
@@ -1533,7 +1537,7 @@ encoded = $bolt.base64Encode("hello world")  # "aGVsbG8gd29ybGQ="
 ```
 
 ### $bolt.base64Decode(cStr)
-Decode a base64-encoded string.
+Decode a base64-encoded string. Raises an error on invalid base64 or when the decoded bytes are not valid UTF-8 (it no longer returns an empty string for bad input).
 
 ```ring
 decoded = $bolt.base64Decode("aGVsbG8gd29ybGQ=")  # "hello world"
@@ -1547,7 +1551,7 @@ encoded = $bolt.base64UrlEncode("hello world")  # "aGVsbG8gd29ybGQ"
 ```
 
 ### $bolt.base64UrlDecode(cStr)
-Decode a URL-safe base64-encoded string.
+Decode a URL-safe base64-encoded string. Raises an error on invalid input or non-UTF-8 output.
 
 ```ring
 decoded = $bolt.base64UrlDecode("aGVsbG8gd29ybGQ")  # "hello world"
@@ -2104,7 +2108,7 @@ Every function registered with the Ring VM by the native library, with the DSL e
 | `bolt_listen(server, port)` | `startServer` | starts server (blocks!) |
 | `bolt_set_host(server, host)` | `setHost`, `startServer` | set IP address to listen on |
 | `bolt_stop(server)` | `stop` | trigger graceful shutdown |
-| `bolt_free(server)` | `free` | number (1) - release the server object after stop. |
+| `bolt_free(server)` | `free` | number (1) - release the server object after stop. Call exactly once: the raw function cannot null the caller's cpointer, so a second raw call is a use-after-free. Prefer `$bolt.free()`, which is safe to call more than once. |
 | `bolt_route(server, method, path, handler_name)` | `addRoute` | register HTTP route |
 | `bolt_static(server, url_path, dir_path)` | `@static` | serve static files from directory |
 | `bolt_use(server, middleware_name)` | `@use` | register global middleware |

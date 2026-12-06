@@ -149,6 +149,7 @@
   var closeSearchBtn = document.querySelector("[data-search-close]");
   var index = null;
   var indexPromise = null;
+  var indexFailed = false;
   var activeIdx = -1;
   var lastFocus = null;
 
@@ -159,8 +160,13 @@
       var url = meta ? meta.getAttribute("content") : "/search.json";
       indexPromise = fetch(url)
         .then(function (r) { return r.json(); })
-        .then(function (data) { index = data; return data; })
-        .catch(function () { index = []; return index; });
+        .then(function (data) { index = data; indexFailed = false; return data; })
+        .catch(function () {
+          // Leave `index` null so the next open or keystroke retries.
+          indexPromise = null;
+          indexFailed = true;
+          return [];
+        });
     }
     return indexPromise;
   }
@@ -211,6 +217,22 @@
       if (overlay && overlay.hidden) openSearch();
     } else if (e.key === "Escape" && overlay && !overlay.hidden) {
       closeSearch();
+    } else if (e.key === "Tab" && overlay && !overlay.hidden) {
+      // aria-modal does not trap Tab by itself; keep focus inside the
+      // dialog while it is open.
+      var focusable = overlay.querySelectorAll(
+        'input, button, a[href], [tabindex]:not([tabindex="-1"])'
+      );
+      if (!focusable.length) return;
+      var first = focusable[0];
+      var last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   });
 
@@ -220,14 +242,25 @@
     });
   }
 
+  function escapeRegex(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
   function highlight(text, terms) {
     var out = escapeHtml(text);
+    var unique = [];
     terms.forEach(function (t) {
-      if (!t) return;
-      var re = new RegExp("(" + t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ")", "ig");
-      out = out.replace(re, "<mark>$1</mark>");
+      if (t && unique.indexOf(t) === -1) unique.push(t);
     });
-    return out;
+    if (!unique.length) return out;
+    // One pass over all terms. Applying a term to already-marked HTML
+    // lets a later term match letters inside `<mark>` and corrupt tags.
+    unique.sort(function (a, b) { return b.length - a.length; });
+    var re = new RegExp(
+      "(" + unique.map(escapeRegex).join("|") + ")",
+      "ig"
+    );
+    return out.replace(re, "<mark>$1</mark>");
   }
 
   function snippet(content, terms) {
@@ -273,7 +306,12 @@
       input.setAttribute("aria-expanded", items.length ? "true" : "false");
       input.setAttribute("aria-activedescendant", items.length ? "search-result-0" : "");
     }
-    if (emptyEl) emptyEl.hidden = !(input && input.value.trim() && !items.length);
+    if (emptyEl) {
+      emptyEl.hidden = !(input && input.value.trim() && !items.length);
+      emptyEl.textContent = indexFailed
+        ? "Search index failed to load. Check your connection and try again."
+        : "No results. Try a different term.";
+    }
     if (hintEl) hintEl.hidden = !!(input && input.value.trim());
     var terms = input ? input.value.toLowerCase().split(/\s+/).filter(Boolean) : [];
     items.forEach(function (item, i) {

@@ -12,5 +12,10 @@ new Bolt() {
         $bolt.json([:v = $bolt.getSession("k")])
     })
 
+    @get("/sess-panic", func {
+        $bolt.setSession("k", "v")
+        raise("intentional session panic")
+    })
+
     @get("/safe", func { $bolt.json([:ok = 1]) })
 }

@@ -541,7 +541,20 @@ pub(crate) mod test_support {
                     map.entry(k).or_default().push(v);
                     map
                 });
-        let errors = validate_route_schemas(meta, Some(&body_bytes), path_params, &query_map);
+        // Production passes None for multipart bodies (body schemas
+        // describe JSON bodies) while still validating parameters.
+        // Mirror that here so tests exercise the same behavior.
+        let content_type = req
+            .headers()
+            .get(actix_web::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let body = if super::request::media_type_is(content_type, "multipart/form-data") {
+            None
+        } else {
+            Some(body_bytes.as_slice())
+        };
+        let errors = validate_route_schemas(meta, body, path_params, &query_map);
         if errors.is_empty() {
             return None;
         }

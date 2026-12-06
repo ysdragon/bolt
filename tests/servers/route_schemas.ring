@@ -33,6 +33,12 @@ new Bolt() {
     })
     schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
 
+    @post("/upload-params", func {
+        $bolt.json([:status = "uploaded", :verbose = $bolt.query("verbose")])
+    })
+    schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
+    schemaParams('{"type":"object","properties":{"verbose":{"type":"string","enum":["0","1"]}}}')
+
     @get("/creates", func {
         $bolt.json([:creates = $nCreates])
     })

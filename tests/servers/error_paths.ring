@@ -63,14 +63,23 @@ new Bolt() {
     })
 
     @get("/aes/wrong-key", func {
-        enc = $bolt.aesEncrypt("hello", "0123456789abcdef0123456789abcdef")
-        dec = $bolt.aesDecrypt(enc, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        $bolt.json([:decrypted = dec])
+        try
+            crypto = new Crypto
+            enc = crypto.aesEncrypt("hello", "0123456789abcdef0123456789abcdef")
+            dec = crypto.aesDecrypt(enc, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            $bolt.json([:decrypted = dec, :caught = 0])
+        catch
+            $bolt.jsonWithStatus(500, [:caught = 1])
+        done
     })
 
     @get("/base64/bad", func {
-        result = $bolt.base64Decode("!!!not-base64!!!")
-        $bolt.json([:result = result])
+        try
+            result = $bolt.base64Decode("!!!not-base64!!!")
+            $bolt.json([:result = result, :caught = 0])
+        catch
+            $bolt.jsonWithStatus(500, [:caught = 1])
+        done
     })
 
     @get("/json-encode/bad", func {
@@ -100,8 +109,12 @@ new Bolt() {
     })
 
     @get("/base64/url-bad", func {
-        result = $bolt.baseUrlDecode("!!!not-base64!!!")
-        $bolt.json([:result = result])
+        try
+            result = $bolt.base64UrlDecode("!!!not-base64!!!")
+            $bolt.json([:result = result, :caught = 0])
+        catch
+            $bolt.jsonWithStatus(500, [:caught = 1])
+        done
     })
 
     @get("/validate/json-errors", func {

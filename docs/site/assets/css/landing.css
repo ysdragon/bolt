@@ -1255,3 +1255,15 @@ html.anim .bars.in .bar-fill {
     font-size: 11.5px;
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  html.anim [data-reveal] {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+  html.anim .bar-fill {
+    transform: none;
+    transition: none;
+  }
+}

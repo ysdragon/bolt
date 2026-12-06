@@ -53,8 +53,9 @@ done
     env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs)
     script_path = tmp_path / "invalid_config.ring"
     script_path.write_text(script)
+    ring_cmd = os.environ.get("RING_CMD", "ring")
     proc = subprocess.run(
-        ["ring", str(script_path)],
+        [ring_cmd, str(script_path)],
         cwd=BOLT_ROOT,
         env=env,
         capture_output=True,

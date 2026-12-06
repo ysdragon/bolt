@@ -90,6 +90,26 @@ def test_multipart_skips_body_schema(client):
     assert unwrap(r.json())["status"] == "uploaded"
 
 
+def test_multipart_skips_body_schema_but_validates_params(client):
+    # Through the real request path: a multipart body is not JSON, so the
+    # body schema is skipped, but parameter validation still applies.
+    r = client.post(
+        "/upload-params",
+        params={"verbose": "1"},
+        files={"name": (None, "ada")},
+    )
+    assert r.status_code == 200
+    assert unwrap(r.json())["status"] == "uploaded"
+
+    r = client.post(
+        "/upload-params",
+        params={"verbose": "9"},
+        files={"name": (None, "ada")},
+    )
+    assert r.status_code == 400
+    assert r.json()["error"] == "validation failed"
+
+
 def test_upload_route_still_validates_json_body(client):
     r = client.post("/upload", json={"name": ""})
     assert r.status_code == 400

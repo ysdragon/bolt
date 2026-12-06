@@ -17,13 +17,13 @@ s = new Sanitize
 crypto = new Crypto
 dt = new DateTime
 
-cJwtSecret = env.getOr("JWT_SECRET", "change-me-in-production")
-if env.getVar("JWT_SECRET") = ""
-    ? "WARNING: JWT_SECRET not set, using insecure default"
+cJwtSecret = env.getVar("JWT_SECRET")
+if cJwtSecret = ""
+    raise("JWT_SECRET must be set; refusing to use a public default")
 ok
-cEncryptionKey = env.getOr("ENCRYPTION_KEY", "bolt-demo-change-me-in-production!!")
-if env.getVar("ENCRYPTION_KEY") = ""
-    ? "WARNING: ENCRYPTION_KEY not set, using insecure default"
+cEncryptionKey = env.getVar("ENCRYPTION_KEY")
+if cEncryptionKey = ""
+    raise("ENCRYPTION_KEY must be set; refusing to use a public default")
 ok
 aUsers = []
 nNextId = 1

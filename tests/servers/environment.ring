@@ -28,7 +28,7 @@ new Bolt() {
             env.loadFile(testDir + "/test.env")
             $bolt.json([:value = env.getOr("TEST_ENV_VAR", "(not found)"), :blocked = 0])
         catch
-            $bolt.json([:blocked = 1])
+            $bolt.json([:blocked = 1, :error = cCatchError])
         done
     })
 
@@ -49,7 +49,7 @@ new Bolt() {
             env.loadEnv()
             $bolt.json([:home = env.getVar("HOME"), :blocked = 0])
         catch
-            $bolt.json([:blocked = 1])
+            $bolt.json([:blocked = 1, :error = cCatchError])
         done
     })
 

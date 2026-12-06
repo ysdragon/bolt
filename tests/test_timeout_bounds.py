@@ -14,9 +14,13 @@ def test_zero_timeout_rejected(client):
     assert data["rejected"] == 1
 
 
-def test_valid_timeout_accepted(client):
+def test_valid_timeout_rejected_while_running(client):
+    # A valid value is still refused from inside a handler: the timeout
+    # is copied into the running server at listen time, so accepting it
+    # would silently do nothing.
     data = unwrap(client.get("/valid-timeout").json())
-    assert data["ok"] == 1
+    assert data["ok"] == 0
+    assert client.get("/health").status_code == 200
 
 
 def test_nested_listen_rejected(client):

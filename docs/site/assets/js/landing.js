@@ -24,7 +24,9 @@
           }
         });
       },
-      { threshold: 0.15, rootMargin: "0px 0px -40px 0px" }
+      // A tall section can never reach 15% visibility in a short
+      // viewport; 1% still waits for it to enter the page.
+      { threshold: 0.01, rootMargin: "0px 0px -40px 0px" }
     );
     document.querySelectorAll("[data-reveal], .bars").forEach(function (el) {
       observer.observe(el);
@@ -32,6 +34,20 @@
   } else {
     revealAll();
   }
+
+  // If the visitor switches to reduced motion after load, stop the
+  // transitions and show everything immediately.
+  var motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+  function syncMotionPreference() {
+    if (motionQuery.matches) {
+      document.documentElement.classList.remove("anim");
+      revealAll();
+    }
+  }
+  if (motionQuery.addEventListener) {
+    motionQuery.addEventListener("change", syncMotionPreference);
+  }
+  syncMotionPreference();
 
   // Copy the install command, with live feedback for assistive tech.
   // Every copy button on the page is wired; feedback is scoped to the
@@ -59,6 +75,19 @@
           }
         }, 2000);
       }
+      function failed() {
+        if (copyFeedback) {
+          copyFeedback.textContent = "Copy failed";
+          copyFeedback.classList.add("show");
+        }
+        window.clearTimeout(resetTimer);
+        resetTimer = window.setTimeout(function () {
+          if (copyFeedback) {
+            copyFeedback.classList.remove("show");
+            copyFeedback.textContent = "";
+          }
+        }, 2000);
+      }
       function fallback() {
         var ta = document.createElement("textarea");
         ta.value = text;
@@ -67,13 +96,18 @@
         ta.style.left = "-9999px";
         document.body.appendChild(ta);
         ta.select();
+        var copied = false;
         try {
-          document.execCommand("copy");
+          copied = document.execCommand("copy");
         } catch (err) {
-          // Clipboard unavailable; still show feedback so the state is clear.
+          copied = false;
         }
         document.body.removeChild(ta);
-        done();
+        if (copied) {
+          done();
+        } else {
+          failed();
+        }
       }
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(text).then(done, fallback);
