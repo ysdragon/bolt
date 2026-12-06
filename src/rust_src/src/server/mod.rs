@@ -33,6 +33,22 @@ unsafe extern "C" {
     fn bolt_vm_error_active(pVM: *mut std::ffi::c_void) -> i32;
 }
 
+/// True when the VM currently has an active error. Ring leaves the
+/// flag set after a passerror-handled error (execution resumes at
+/// the next statement), so during a callback this also means "an
+/// error already happened in this callback and was handled". The
+/// flag is cleared before each callback dispatch and by Ring's
+/// try/catch path. A null pointer reports no error. Callers are
+/// `ring_func` bodies, where `p` is the live VM on the VM thread.
+pub(crate) fn vm_error_now(p: *mut std::ffi::c_void) -> bool {
+    if p.is_null() {
+        return false;
+    }
+    // SAFETY: p is the live VM pointer passed to every ring_func
+    // body, used only on the VM thread; null is handled above.
+    unsafe { bolt_vm_error_active(p) != 0 }
+}
+
 pub use auth::*;
 pub use cache::*;
 pub use config::*;
@@ -105,6 +121,25 @@ unsafe impl Send for VmPtr {}
 // Ring main thread before the VM starts / after it is joined.
 unsafe impl Sync for VmPtr {}
 
+/// Lifecycle of one server object.
+///
+/// `Running` covers a live listen; `Stopping` covers the window
+/// between a shutdown request (stop call or signal) and completed
+/// teardown, when the listener is going away but the VM thread has
+/// not been joined yet. The server object may only be freed in
+/// `Idle`: freeing during `Stopping` would drop state the teardown
+/// still touches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerLifecycle {
+    /// Not listening; safe to configure, listen, or free.
+    Idle,
+    /// A listen is active.
+    Running,
+    /// Shutdown requested; teardown and VM thread join in progress.
+    Stopping,
+}
+
 /// HTTP Server state
 #[expect(
     clippy::type_complexity,
@@ -153,6 +188,10 @@ pub struct HttpServer {
     pub vm: Arc<Mutex<VmPtr>>,
     /// Running.
     pub running: Arc<Mutex<bool>>,
+    /// Lifecycle state: idle, running, or stopping (teardown in
+    /// progress). Finer than `running`, which only reflects a
+    /// shutdown request, not completed teardown.
+    pub lifecycle: Arc<Mutex<ServerLifecycle>>,
     /// Current request.
     pub current_request: Arc<Mutex<Option<RequestContext>>>,
     /// Current response.
@@ -249,6 +288,7 @@ impl HttpServer {
             ws_broadcast_tx: tokio::sync::broadcast::channel(10_000).0,
             vm: Arc::new(Mutex::new(VmPtr(vm))),
             running: Arc::new(Mutex::new(false)),
+            lifecycle: Arc::new(Mutex::new(ServerLifecycle::Idle)),
             current_request: Arc::new(Mutex::new(None)),
             current_response: Arc::new(Mutex::new(None)),
             ws_clients: Arc::new(DashMap::new()),
@@ -367,44 +407,48 @@ impl HttpServer {
         found
     }
 
-    /// Set the request body schema on every route with this handler name.
-    /// Returns true when at least one route matched.
-    pub fn set_route_body_schema(&mut self, handler_name: &str, schema_text: &str) -> bool {
-        let mut found = false;
+    /// Set the request body schema on the route with this method and
+    /// path. The route is identified the same way descriptions and
+    /// tags identify it, so a handler reused across routes only
+    /// changes the one route the caller named. Returns true when a
+    /// route matched.
+    pub fn set_route_body_schema(&mut self, method: &str, path: &str, schema_text: &str) -> bool {
+        let actix_path = convert_path_params(path);
         for route in &mut self.routes {
-            if route.handler_name == handler_name {
+            if route.method == method.to_uppercase() && route.path == actix_path {
                 route.body_schema = Some(schema_text.to_string());
-                found = true;
+                return true;
             }
         }
-        found
+        false
     }
 
-    /// Set the params schema on every route with this handler name.
-    /// Returns true when at least one route matched.
-    pub fn set_route_params_schema(&mut self, handler_name: &str, schema_text: &str) -> bool {
-        let mut found = false;
+    /// Set the params schema on the route with this method and path.
+    /// Returns true when a route matched.
+    pub fn set_route_params_schema(&mut self, method: &str, path: &str, schema_text: &str) -> bool {
+        let actix_path = convert_path_params(path);
         for route in &mut self.routes {
-            if route.handler_name == handler_name {
+            if route.method == method.to_uppercase() && route.path == actix_path {
                 route.params_schema = Some(schema_text.to_string());
-                found = true;
+                return true;
             }
         }
-        found
+        false
     }
 
-    /// Add a response schema for one status code on every route with this
-    /// handler name, replacing an earlier schema for the same status.
-    /// Returns true when at least one route matched.
+    /// Add a response schema for one status code on the route with
+    /// this method and path, replacing an earlier schema for the
+    /// same status. Returns true when a route matched.
     pub fn add_route_response_schema(
         &mut self,
-        handler_name: &str,
+        method: &str,
+        path: &str,
         status: u16,
         schema_text: &str,
     ) -> bool {
-        let mut found = false;
+        let actix_path = convert_path_params(path);
         for route in &mut self.routes {
-            if route.handler_name == handler_name {
+            if route.method == method.to_uppercase() && route.path == actix_path {
                 if let Some(existing) = route
                     .response_schemas
                     .iter_mut()
@@ -416,10 +460,10 @@ impl HttpServer {
                         .response_schemas
                         .push((status, schema_text.to_string()));
                 }
-                found = true;
+                return true;
             }
         }
-        found
+        false
     }
 }
 
@@ -431,7 +475,10 @@ impl HttpServer {
 )]
 pub(crate) struct AppState {
     sse_broadcast_channels: Arc<Mutex<HashMap<String, tokio::sync::broadcast::Sender<SseEvent>>>>,
-    vm_tx: tokio::sync::mpsc::Sender<VmWork>,
+    /// HTTP request queue for the VM thread.
+    vm_http_tx: tokio::sync::mpsc::Sender<VmWork>,
+    /// Deferred queue for WebSocket events and job ticks.
+    vm_deferred_tx: tokio::sync::mpsc::Sender<VmWork>,
     ws_broadcast_tx: tokio::sync::broadcast::Sender<String>,
     ws_clients: Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>>,
     ws_abort_signals: Arc<DashMap<String, tokio::sync::broadcast::Sender<()>>>,
@@ -480,12 +527,14 @@ pub static SERVER_STARTED: std::sync::atomic::AtomicBool =
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::{
-        AppState, Arc, DashMap, HashMap, Mutex, RouteDefinition, RouteMeta, VmWork,
-        build_route_metas, check_route_constraints, is_ip_allowed, next_request_id,
-        parse_client_ip, request_id_string, validate_route_schemas,
+        AppState, Arc, DashMap, HashMap, MAX_LIMITER_KEYS, Mutex, PendingResponse, ResponseBody,
+        RouteDefinition, RouteLimiterCheck, RouteMeta, VmWork, build_route_limiter,
+        build_route_metas, check_route_constraints, handle_request, is_ip_allowed, next_request_id,
+        parse_client_ip, rate_limit_key, request_id_string, route_limiter_check,
     };
     use actix_web::{App, web};
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // ========================================
     // Integration Test Helpers
@@ -501,6 +550,7 @@ pub(crate) mod test_support {
             before_middleware: Vec::new(),
             after_middleware: Vec::new(),
             limiter: OnceLock::new(),
+            limiter_keys: dashmap::DashMap::new(),
             body_validator: None,
             params_validator: None,
         })
@@ -515,69 +565,20 @@ pub(crate) mod test_support {
         test_handle_request_core(req, state, payload, direct_route_meta()).await
     }
 
-    /// Buffer the payload and run route schema validation, returning the
-    /// 400 response when validation fails. Mirrors the real pipeline in
-    /// `handle_request` so unit tests exercise the same behavior.
-    async fn test_schema_validation_response(
-        req: &actix_web::HttpRequest,
-        payload: &mut web::Payload,
-        meta: &RouteMeta,
-        path_params: &HashMap<String, String>,
-    ) -> Option<actix_web::HttpResponse> {
-        use futures_util::StreamExt;
-        if meta.body_validator.is_none() && meta.params_validator.is_none() {
-            return None;
-        }
-        let mut body_bytes = Vec::new();
-        while let Some(chunk) = payload.next().await {
-            if let Ok(bytes) = chunk {
-                body_bytes.extend_from_slice(&bytes);
-            }
-        }
-        let query_map: HashMap<String, Vec<String>> =
-            form_urlencoded::parse(req.query_string().as_bytes())
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .fold(HashMap::new(), |mut map, (k, v)| {
-                    map.entry(k).or_default().push(v);
-                    map
-                });
-        // Production passes None for multipart bodies (body schemas
-        // describe JSON bodies) while still validating parameters.
-        // Mirror that here so tests exercise the same behavior.
-        let content_type = req
-            .headers()
-            .get(actix_web::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("");
-        let body = if super::request::media_type_is(content_type, "multipart/form-data") {
-            None
-        } else {
-            Some(body_bytes.as_slice())
-        };
-        let errors = validate_route_schemas(meta, body, path_params, &query_map);
-        if errors.is_empty() {
-            return None;
-        }
-        let body = serde_json::json!({
-            "error": "validation failed",
-            "details": errors,
-        })
-        .to_string();
-        Some(
-            actix_web::HttpResponse::BadRequest()
-                .content_type("application/json")
-                .body(body),
-        )
-    }
-
+    #[expect(
+        clippy::unused_async,
+        reason = "actix handler signature requires a future; the echo handler itself never awaits"
+    )]
     pub(crate) async fn test_handle_request_core(
         req: actix_web::HttpRequest,
         state: web::Data<AppState>,
-        mut payload: web::Payload,
+        _payload: web::Payload,
         meta: Arc<RouteMeta>,
     ) -> actix_web::HttpResponse {
-        // Build a minimal response using the same logic as handle_request
-        // but skipping the VM channel entirely
+        // Echo test handler: reports what the route matched without
+        // running production request handling. Tests that need the
+        // real pipeline (schema validation, VM dispatch) use
+        // build_prod_test_app_with_state instead.
         let path_params: HashMap<String, String> = req
             .match_info()
             .iter()
@@ -590,12 +591,34 @@ pub(crate) mod test_support {
                 .body(format!("Invalid parameter: {failed_param}"));
         }
 
-        // Mirror the real pipeline: buffer the body, then run the route
-        // schema validation before the (skipped) VM dispatch.
-        if let Some(resp) =
-            test_schema_validation_response(&req, &mut payload, &meta, &path_params).await
-        {
-            return resp;
+        // Mirror the real pipeline's per-route rate limit so tests
+        // observe the same 429 behavior production emits. Each
+        // route meta owns its limiter, so routes sharing a handler
+        // have separate budgets.
+        if let Some((max_req, window_secs)) = meta.rate_limit {
+            let peer = req
+                .peer_addr()
+                .map_or_else(|| "unknown".to_string(), |a| a.ip().to_string());
+            if max_req == 0 {
+                return actix_web::HttpResponse::TooManyRequests().body("Too Many Requests");
+            }
+            let limiter = meta
+                .limiter
+                .get_or_init(|| build_route_limiter(max_req, window_secs));
+            let key = rate_limit_key(&peer);
+            match route_limiter_check(
+                limiter,
+                &meta.limiter_keys,
+                &key,
+                MAX_LIMITER_KEYS,
+                window_secs,
+                true,
+            ) {
+                RouteLimiterCheck::Allowed => {}
+                RouteLimiterCheck::QuotaExceeded | RouteLimiterCheck::CapacityExceeded => {
+                    return actix_web::HttpResponse::TooManyRequests().body("Too Many Requests");
+                }
+            }
         }
 
         let headers: HashMap<String, String> = req
@@ -663,10 +686,12 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn build_test_app_state() -> AppState {
-        let (vm_tx, _vm_rx) = tokio::sync::mpsc::channel::<VmWork>(256);
+        let (vm_http_tx, _vm_http_rx) = tokio::sync::mpsc::channel::<VmWork>(256);
+        let (vm_deferred_tx, _vm_deferred_rx) = tokio::sync::mpsc::channel::<VmWork>(256);
         AppState {
             sse_broadcast_channels: Arc::new(Mutex::new(HashMap::new())),
-            vm_tx,
+            vm_http_tx,
+            vm_deferred_tx,
             ws_broadcast_tx: tokio::sync::broadcast::channel(10).0,
             ws_clients: Arc::new(DashMap::new()),
             ws_abort_signals: Arc::new(DashMap::new()),
@@ -786,6 +811,115 @@ pub(crate) mod test_support {
 
         app
     }
+
+    /// Test app state whose VM channel receiver is kept, so a test
+    /// can stand in for the Ring VM thread.
+    pub(crate) fn build_test_app_state_with_vm() -> (AppState, tokio::sync::mpsc::Receiver<VmWork>)
+    {
+        let (vm_tx, vm_rx) = tokio::sync::mpsc::channel::<VmWork>(256);
+        let mut state = build_test_app_state();
+        state.vm_http_tx = vm_tx;
+        (state, vm_rx)
+    }
+
+    /// Stand-in for the Ring VM thread: counts HTTP work items and
+    /// answers each with a plain 200 response. Lets tests exercise
+    /// the production request pipeline end to end and observe
+    /// whether a request reached the VM at all.
+    pub(crate) fn spawn_fake_vm(
+        mut vm_rx: tokio::sync::mpsc::Receiver<VmWork>,
+        hits: Arc<AtomicUsize>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Some(work) = vm_rx.recv().await {
+                if let VmWork::Http { response_tx, .. } = work {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = response_tx.send(Some(PendingResponse {
+                        status: 200,
+                        headers: HashMap::new(),
+                        cookies: Vec::new(),
+                        body: ResponseBody::Bytes(b"ok".to_vec()),
+                        only_headers: false,
+                        locked: false,
+                        after_error: false,
+                    }));
+                }
+            }
+        })
+    }
+
+    /// Like `build_test_app_with_state`, but routes run through the
+    /// production `handle_request` pipeline (body buffering, schema
+    /// validation, VM dispatch) instead of the echo test handler.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "test helper consumes a fresh route vector at each call site"
+    )]
+    pub(crate) fn build_prod_test_app_with_state(
+        routes: Vec<RouteDefinition>,
+        state: AppState,
+    ) -> App<
+        impl actix_web::dev::ServiceFactory<
+            actix_web::dev::ServiceRequest,
+            Config = (),
+            Response = actix_web::dev::ServiceResponse<impl actix_web::body::MessageBody>,
+            Error = actix_web::Error,
+            InitError = (),
+        >,
+    > {
+        let state_data = web::Data::new(state);
+        let route_metas = build_route_metas(&routes).expect("test routes have valid schemas");
+
+        let mut app = App::new()
+            .app_data(state_data)
+            .app_data(web::PayloadConfig::new(50 * 1024 * 1024));
+
+        for (route, meta) in routes.iter().zip(route_metas) {
+            let path = route.path.clone();
+            let meta_for_route = Arc::clone(&meta);
+
+            app = match route.method.as_str() {
+                "GET" => app.route(
+                    &path,
+                    web::get().to(move |req, state, payload| {
+                        handle_request(req, state, payload, Arc::clone(&meta_for_route))
+                    }),
+                ),
+                "POST" => app.route(
+                    &path,
+                    web::post().to(move |req, state, payload| {
+                        handle_request(req, state, payload, Arc::clone(&meta_for_route))
+                    }),
+                ),
+                "PUT" => app.route(
+                    &path,
+                    web::put().to(move |req, state, payload| {
+                        handle_request(req, state, payload, Arc::clone(&meta_for_route))
+                    }),
+                ),
+                "DELETE" => app.route(
+                    &path,
+                    web::delete().to(move |req, state, payload| {
+                        handle_request(req, state, payload, Arc::clone(&meta_for_route))
+                    }),
+                ),
+                _ => {
+                    let custom_method = route.method.clone();
+                    match actix_web::http::Method::from_bytes(custom_method.as_bytes()) {
+                        Ok(method) => app.route(
+                            &path,
+                            web::route().method(method).to(move |req, state, payload| {
+                                handle_request(req, state, payload, Arc::clone(&meta_for_route))
+                            }),
+                        ),
+                        Err(_) => app,
+                    }
+                }
+            };
+        }
+
+        app
+    }
 }
 
 #[cfg(test)]
@@ -822,19 +956,25 @@ mod tests {
     }
 
     #[test]
-    fn test_route_schemas_set_by_handler_name() {
+    fn test_route_schemas_set_by_method_and_path() {
         let mut server = HttpServer::new(std::ptr::null_mut());
         server.add_route("POST", "/users", "create_user");
         server.add_route("GET", "/users/:id", "get_user");
 
-        assert!(server.set_route_body_schema("create_user", "{\"type\":\"object\"}"));
-        assert!(!server.set_route_body_schema("missing", "{\"type\":\"object\"}"));
-        assert!(server.set_route_params_schema("get_user", "{\"type\":\"object\"}"));
-        assert!(!server.set_route_params_schema("missing", "{\"type\":\"object\"}"));
-        assert!(server.add_route_response_schema("create_user", 201, "{\"type\":\"object\"}"));
-        assert!(!server.add_route_response_schema("missing", 201, "{\"type\":\"object\"}"));
+        assert!(server.set_route_body_schema("POST", "/users", "{\"type\":\"object\"}"));
+        assert!(!server.set_route_body_schema("POST", "/missing", "{\"type\":\"object\"}"));
+        assert!(!server.set_route_body_schema("GET", "/users", "{\"type\":\"object\"}"));
+        assert!(server.set_route_params_schema("GET", "/users/:id", "{\"type\":\"object\"}"));
+        assert!(!server.set_route_params_schema("GET", "/missing", "{\"type\":\"object\"}"));
+        assert!(server.add_route_response_schema("POST", "/users", 201, "{\"type\":\"object\"}"));
+        assert!(!server.add_route_response_schema(
+            "POST",
+            "/missing",
+            201,
+            "{\"type\":\"object\"}"
+        ));
         // Re-declaring the same status replaces the earlier schema.
-        assert!(server.add_route_response_schema("create_user", 201, "{\"type\":\"array\"}"));
+        assert!(server.add_route_response_schema("POST", "/users", 201, "{\"type\":\"array\"}"));
 
         let create = &server.routes[0];
         assert_eq!(create.body_schema.as_deref(), Some("{\"type\":\"object\"}"));
@@ -843,6 +983,40 @@ mod tests {
         let get = &server.routes[1];
         assert_eq!(get.params_schema.as_deref(), Some("{\"type\":\"object\"}"));
         assert!(get.body_schema.is_none());
+    }
+
+    #[test]
+    fn test_route_schemas_only_change_named_route_when_handler_reused() {
+        // One handler name on two routes: naming the second route
+        // must leave the first route untouched.
+        let mut server = HttpServer::new(std::ptr::null_mut());
+        server.add_route("POST", "/a", "shared");
+        server.add_route("POST", "/b", "shared");
+
+        assert!(server.set_route_body_schema("POST", "/b", "{\"type\":\"object\"}"));
+        assert!(server.set_route_params_schema("POST", "/b", "{\"type\":\"object\"}"));
+        assert!(server.add_route_response_schema("POST", "/b", 200, "{\"type\":\"object\"}"));
+
+        let first = &server.routes[0];
+        assert!(
+            first.body_schema.is_none(),
+            "first route body schema changed"
+        );
+        assert!(
+            first.params_schema.is_none(),
+            "first route params schema changed"
+        );
+        assert!(
+            first.response_schemas.is_empty(),
+            "first route response schemas changed"
+        );
+        let second = &server.routes[1];
+        assert_eq!(second.body_schema.as_deref(), Some("{\"type\":\"object\"}"));
+        assert_eq!(
+            second.params_schema.as_deref(),
+            Some("{\"type\":\"object\"}")
+        );
+        assert_eq!(second.response_schemas.len(), 1);
     }
 
     #[test]
@@ -1180,6 +1354,8 @@ mod tests {
             cookies: vec!["BOLTSESSION=signed-secret".to_string()],
             body: ResponseBody::Bytes(b"body-secret".to_vec()),
             only_headers: false,
+            locked: false,
+            after_error: false,
         };
         let out = format!("{res:?}");
         assert!(!out.contains("signed-secret"), "cookie leaked: {out}");

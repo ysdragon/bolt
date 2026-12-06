@@ -57,7 +57,7 @@ bolt_func!(bolt_render_template, |p| {
         }
     };
 
-    match tmpl.render(&data) {
+    match tmpl.render(minijinja::value::Serde(&data)) {
         Ok(result) => ring_ret_string!(p, &result),
         Err(e) => {
             ring_error!(p, &format!("Render error: {e}"));
@@ -605,7 +605,7 @@ bolt_func!(bolt_render_file, |p| {
         }
     };
 
-    match tmpl.render(&data) {
+    match tmpl.render(minijinja::value::Serde(&data)) {
         Ok(result) => ring_ret_string!(p, &result),
         Err(e) => {
             ring_error!(p, &format!("Render error: {e}"));

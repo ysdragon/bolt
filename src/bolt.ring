@@ -281,8 +281,9 @@ class Bolt {
     /// schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
     /// @endcode
     func schema(cJson) {
-        if (!isNull($bolt_last_route)) {
-            bolt_route_body_schema(pHandle, $bolt_last_route, cJson)
+        if (!isNull($bolt_last_route) && len(aRoutes) > 0) {
+            aLastRoute = aRoutes[len(aRoutes)]
+            bolt_route_body_schema(pHandle, aLastRoute[:method], aLastRoute[:path], cJson)
         }
         return self
     }
@@ -302,8 +303,9 @@ class Bolt {
     /// schemaParams('{"type":"object","properties":{"id":{"type":"string","pattern":"^[0-9]+$"},"verbose":{"type":"string","enum":["0","1"]}}}')
     /// @endcode
     func schemaParams(cJson) {
-        if (!isNull($bolt_last_route)) {
-            bolt_route_params_schema(pHandle, $bolt_last_route, cJson)
+        if (!isNull($bolt_last_route) && len(aRoutes) > 0) {
+            aLastRoute = aRoutes[len(aRoutes)]
+            bolt_route_params_schema(pHandle, aLastRoute[:method], aLastRoute[:path], cJson)
         }
         return self
     }
@@ -321,8 +323,9 @@ class Bolt {
     /// schemaResponse(201, '{"type":"object","properties":{"id":{"type":"integer"}}}')
     /// @endcode
     func schemaResponse(nStatus, cJson) {
-        if (!isNull($bolt_last_route)) {
-            bolt_route_response_schema(pHandle, $bolt_last_route, nStatus, cJson)
+        if (!isNull($bolt_last_route) && len(aRoutes) > 0) {
+            aLastRoute = aRoutes[len(aRoutes)]
+            bolt_route_response_schema(pHandle, aLastRoute[:method], aLastRoute[:path], nStatus, cJson)
         }
         return self
     }
@@ -731,21 +734,25 @@ class Bolt {
     /// @param cName Cookie name.
     /// @param cValue Cookie value.
     func setCookie(cName, cValue) {
-        bolt_set_cookie(pHandle, cName, cValue, "Path=/; HttpOnly; SameSite=Lax")
+        bolt_set_cookie(pHandle, cName, cValue, "Path=/; HttpOnly; SameSite=Lax", 0)
     }
 
     /// @brief Sets a cookie with custom options.
+    /// @details The options are used exactly as written: the
+    ///          automatic Secure flag (under TLS or
+    ///          forceSecureCookies()) is not added, so include
+    ///          "Secure" in the options when the cookie needs it.
     /// @param cName Cookie name.
     /// @param cValue Cookie value.
     /// @param cOptions Cookie options string (e.g., "Path=/; Max-Age=3600").
     func setCookieEx(cName, cValue, cOptions) {
-        bolt_set_cookie(pHandle, cName, cValue, cOptions)
+        bolt_set_cookie(pHandle, cName, cValue, cOptions, 1)
     }
 
     /// @brief Deletes a cookie by name.
     /// @param cName Cookie name to delete.
     func deleteCookie(cName) {
-        bolt_set_cookie(pHandle, cName, "", "Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+        bolt_set_cookie(pHandle, cName, "", "Path=/; HttpOnly; SameSite=Lax; Max-Age=0", 0)
     }
 
     // ========================================
@@ -955,10 +962,14 @@ class Bolt {
     // ========================================
 
     /// @brief Sets a response header.
+    /// @details An invalid name or value answers 400 and returns 0;
+    ///          that rejection cannot be replaced by a later
+    ///          response in the same handler.
     /// @param cName Header name.
     /// @param cValue Header value.
+    /// @return 1 when the header was accepted, 0 when it was rejected.
     func setHeader(cName, cValue) {
-        bolt_set_header(pHandle, cName, cValue)
+        return bolt_set_header(pHandle, cName, cValue)
     }
 
     // ========================================

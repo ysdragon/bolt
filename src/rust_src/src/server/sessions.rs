@@ -22,7 +22,7 @@ use crate::HTTP_SERVER_TYPE;
 use super::{HttpServer, PendingResponse, ResponseBody};
 
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -134,6 +134,7 @@ bolt_func!(bolt_session_set, |p| {
                     .any(|c| c.starts_with("BOLTSESSION=") || c.starts_with("__Host-BOLTSESSION="))
                 {
                     res.cookies.push(cookie);
+                    res.after_error = super::vm_error_now(p);
                 }
             } else {
                 *response = Some(PendingResponse {
@@ -142,6 +143,8 @@ bolt_func!(bolt_session_set, |p| {
                     cookies: vec![cookie],
                     body: ResponseBody::Bytes(Vec::new()),
                     only_headers: true,
+                    locked: false,
+                    after_error: super::vm_error_now(p),
                 });
             }
         }
@@ -295,6 +298,7 @@ bolt_func!(bolt_session_regenerate, |p| {
                     !c.starts_with("BOLTSESSION=") && !c.starts_with("__Host-BOLTSESSION=")
                 });
                 res.cookies.push(cookie);
+                res.after_error = super::vm_error_now(p);
             } else {
                 *response = Some(PendingResponse {
                     status: 200,
@@ -302,6 +306,8 @@ bolt_func!(bolt_session_regenerate, |p| {
                     cookies: vec![cookie],
                     body: ResponseBody::Bytes(Vec::new()),
                     only_headers: true,
+                    locked: false,
+                    after_error: super::vm_error_now(p),
                 });
             }
         }
@@ -354,6 +360,7 @@ bolt_func!(bolt_session_clear, |p| {
                     !c.starts_with("BOLTSESSION=") && !c.starts_with("__Host-BOLTSESSION=")
                 });
                 res.cookies.push(expired_cookie.to_string());
+                res.after_error = super::vm_error_now(p);
             } else {
                 *response = Some(PendingResponse {
                     status: 200,
@@ -361,6 +368,8 @@ bolt_func!(bolt_session_clear, |p| {
                     cookies: vec![expired_cookie.to_string()],
                     body: ResponseBody::Bytes(Vec::new()),
                     only_headers: true,
+                    locked: false,
+                    after_error: super::vm_error_now(p),
                 });
             }
         }

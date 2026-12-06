@@ -99,7 +99,10 @@ fn is_scrub_data_key(key: &str) -> bool {
 /// Object keys whose values are name-keyed maps: schema property
 /// names, definition names and the like. A key inside one of these
 /// maps is a name, so `servers` there names a schema or property
-/// instead of declaring spec structure.
+/// instead of declaring spec structure. `responses` belongs here
+/// too: its keys are status codes or the name `default`, and each
+/// value is a response object whose own structure still gets
+/// scrubbed.
 fn is_name_map_key(key: &str) -> bool {
     matches!(
         key,
@@ -110,6 +113,7 @@ fn is_name_map_key(key: &str) -> bool {
             | "dependentSchemas"
             | "headers"
             | "examples"
+            | "responses"
     )
 }
 
@@ -143,10 +147,22 @@ fn scrub_openapi_value(value: &mut serde_json::Value, scope: ScrubScope) {
                 // an operation, so the value shape decides.
                 let examples_is_data =
                     key == "examples" && matches!(child, serde_json::Value::Array(_));
+                // Classification follows structural position, not
+                // the key name alone. Entries under a name-keyed
+                // map are schemas or spec objects whatever they
+                // are named, including `default`: a property, a
+                // component schema or a response carrying that
+                // name still gets its value scrubbed as structure,
+                // which is where the name-map scope falls through
+                // below. The instance-data exemption applies only
+                // where a data keyword actually sits in a schema,
+                // which is the structural scope.
                 let child_scope = match scope {
                     ScrubScope::Components => ScrubScope::NameMap,
                     ScrubScope::Structural if key == "components" => ScrubScope::Components,
-                    _ if is_scrub_data_key(key) || examples_is_data => ScrubScope::Data,
+                    ScrubScope::Structural if is_scrub_data_key(key) || examples_is_data => {
+                        ScrubScope::Data
+                    }
                     ScrubScope::Structural if is_name_map_key(key) => ScrubScope::NameMap,
                     _ => ScrubScope::Structural,
                 };
@@ -402,14 +418,15 @@ bolt_func!(bolt_add_constraint, |p| {
     ring_ret_number!(p, 1.0);
 });
 
-/// bolt_route_body_schema(server, handler_name, schema_json) → set the
-/// request body JSON Schema on the route with that handler name. The
+/// bolt_route_body_schema(server, method, path, schema_json) → set the
+/// request body JSON Schema on the route with that method and path. The
 /// schema is checked here so a bad schema fails where it is declared.
 bolt_func!(bolt_route_body_schema, |p| {
-    ring_check_paracount!(p, 3);
+    ring_check_paracount!(p, 4);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
     ring_check_string!(p, 3);
+    ring_check_string!(p, 4);
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
@@ -417,8 +434,9 @@ bolt_func!(bolt_route_body_schema, |p| {
         return;
     }
 
-    let handler_name = ring_get_string!(p, 2).to_string();
-    let schema_text = ring_get_string!(p, 3).to_string();
+    let method = ring_get_string!(p, 2).to_string();
+    let path = ring_get_string!(p, 3).to_string();
+    let schema_text = ring_get_string!(p, 4).to_string();
 
     if let Err(message) = check_json_schema(&schema_text) {
         ring_error!(p, &format!("body schema: {message}"));
@@ -428,23 +446,24 @@ bolt_func!(bolt_route_body_schema, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     let found = unsafe {
         let server = &mut *ptr.cast::<HttpServer>();
-        server.set_route_body_schema(&handler_name, &schema_text)
+        server.set_route_body_schema(&method, &path, &schema_text)
     };
     if !found {
-        ring_error!(p, "body schema: no route with that handler name");
+        ring_error!(p, "body schema: no route with that method and path");
         return;
     }
 
     ring_ret_number!(p, 1.0);
 });
 
-/// bolt_route_params_schema(server, handler_name, schema_json) → set the
-/// path and query params JSON Schema on the route with that handler name.
+/// bolt_route_params_schema(server, method, path, schema_json) → set the
+/// path and query params JSON Schema on the route with that method and path.
 bolt_func!(bolt_route_params_schema, |p| {
-    ring_check_paracount!(p, 3);
+    ring_check_paracount!(p, 4);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
     ring_check_string!(p, 3);
+    ring_check_string!(p, 4);
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
@@ -452,8 +471,9 @@ bolt_func!(bolt_route_params_schema, |p| {
         return;
     }
 
-    let handler_name = ring_get_string!(p, 2).to_string();
-    let schema_text = ring_get_string!(p, 3).to_string();
+    let method = ring_get_string!(p, 2).to_string();
+    let path = ring_get_string!(p, 3).to_string();
+    let schema_text = ring_get_string!(p, 4).to_string();
 
     if let Err(message) = check_json_schema(&schema_text) {
         ring_error!(p, &format!("params schema: {message}"));
@@ -463,25 +483,26 @@ bolt_func!(bolt_route_params_schema, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     let found = unsafe {
         let server = &mut *ptr.cast::<HttpServer>();
-        server.set_route_params_schema(&handler_name, &schema_text)
+        server.set_route_params_schema(&method, &path, &schema_text)
     };
     if !found {
-        ring_error!(p, "params schema: no route with that handler name");
+        ring_error!(p, "params schema: no route with that method and path");
         return;
     }
 
     ring_ret_number!(p, 1.0);
 });
 
-/// bolt_route_response_schema(server, handler_name, status, schema_json)
+/// bolt_route_response_schema(server, method, path, status, schema_json)
 /// → declare a response JSON Schema for one status code, used by the
 /// generated OpenAPI document.
 bolt_func!(bolt_route_response_schema, |p| {
-    ring_check_paracount!(p, 4);
+    ring_check_paracount!(p, 5);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
-    ring_check_number!(p, 3);
-    ring_check_string!(p, 4);
+    ring_check_string!(p, 3);
+    ring_check_number!(p, 4);
+    ring_check_string!(p, 5);
 
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
@@ -489,8 +510,9 @@ bolt_func!(bolt_route_response_schema, |p| {
         return;
     }
 
-    let handler_name = ring_get_string!(p, 2).to_string();
-    let status_f = ring_get_number!(p, 3);
+    let method = ring_get_string!(p, 2).to_string();
+    let path = ring_get_string!(p, 3).to_string();
+    let status_f = ring_get_number!(p, 4);
     if !valid_response_schema_status(status_f) {
         ring_error!(
             p,
@@ -499,7 +521,7 @@ bolt_func!(bolt_route_response_schema, |p| {
         return;
     }
     let status = status_f as u16;
-    let schema_text = ring_get_string!(p, 4).to_string();
+    let schema_text = ring_get_string!(p, 5).to_string();
 
     if let Err(message) = check_json_schema(&schema_text) {
         ring_error!(p, &format!("response schema: {message}"));
@@ -509,10 +531,10 @@ bolt_func!(bolt_route_response_schema, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
     let found = unsafe {
         let server = &mut *ptr.cast::<HttpServer>();
-        server.add_route_response_schema(&handler_name, status, &schema_text)
+        server.add_route_response_schema(&method, &path, status, &schema_text)
     };
     if !found {
-        ring_error!(p, "response schema: no route with that handler name");
+        ring_error!(p, "response schema: no route with that method and path");
         return;
     }
 
@@ -703,26 +725,31 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
 /// before lookup; a slash-free fragment is treated as a JSON Schema
 /// anchor (`$anchor` or an `$id` fragment). Keywords sitting next to
 /// a `$ref` are kept: JSON Schema evaluates the referenced schema
-/// and its siblings as an intersection, so when a sibling keyword
-/// also exists in the referenced schema the two are combined under
-/// `allOf`; otherwise they merge flat.
+/// and its siblings as an intersection, so the siblings stay in
+/// their own schema object next to the referenced schema under
+/// `allOf` instead of being merged flat into it. A flat merge
+/// would lose the boundary between the two sides whenever both
+/// constrain the same aspect through different keywords.
 ///
 /// Returns `None` when the schema cannot be inlined safely: an
 /// external/missing/cyclic reference, a boolean target with sibling
-/// keywords, or an expansion past [`MAX_RESOLVED_SCHEMA_NODES`].
-/// Callers omit the affected `OpenAPI` schema rather than emitting a
-/// reference the document cannot resolve.
+/// keywords, or an expansion past [`MAX_RESOLVED_SCHEMA_NODES`] or
+/// [`MAX_RESOLVED_SCHEMA_BYTES`]. Callers omit the affected
+/// `OpenAPI` schema rather than emitting a reference the document
+/// cannot resolve.
 fn resolve_local_refs(
     schema: &serde_json::Value,
     root: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     let mut budget = MAX_RESOLVED_SCHEMA_NODES;
+    let mut byte_budget = MAX_RESOLVED_SCHEMA_BYTES;
     resolve_local_refs_inner(
         schema,
         root,
         &mut Vec::new(),
         0,
         &mut budget,
+        &mut byte_budget,
         RefPosition::Schema,
     )
 }
@@ -762,6 +789,41 @@ enum RefPosition {
     NameMap,
 }
 
+/// Approximate serialized size of a JSON value, used to charge
+/// cloned output against the byte budget. Counts string and key
+/// bytes plus a small allowance per node, saturating instead of
+/// overflowing on pathological input.
+fn value_byte_size(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(_) => 5,
+        serde_json::Value::Number(number) => number.to_string().len(),
+        serde_json::Value::String(text) => text.len().saturating_add(2),
+        serde_json::Value::Array(items) => items.iter().fold(2usize, |total, item| {
+            total
+                .saturating_add(value_byte_size(item))
+                .saturating_add(1)
+        }),
+        serde_json::Value::Object(map) => map.iter().fold(2usize, |total, (key, item)| {
+            total
+                .saturating_add(key.len())
+                .saturating_add(3)
+                .saturating_add(value_byte_size(item))
+        }),
+    }
+}
+
+/// Deduct `bytes` from the aggregate output-size budget.
+/// Returns `None` when the budget is exhausted, which omits the
+/// affected schema the same way the node budget does.
+fn charge_byte_budget(byte_budget: &mut usize, bytes: usize) -> Option<()> {
+    if bytes > *byte_budget {
+        return None;
+    }
+    *byte_budget -= bytes;
+    Some(())
+}
+
 /// Resolve one keyword value of a schema object: data keywords
 /// copy verbatim, name-keyed maps resolve with their keys treated
 /// as names, everything else resolves as a schema.
@@ -772,8 +834,15 @@ fn resolve_schema_child(
     resolving: &mut Vec<String>,
     depth: usize,
     budget: &mut usize,
+    byte_budget: &mut usize,
 ) -> Option<serde_json::Value> {
     if is_schema_data_keyword(key) {
+        // A data value can be arbitrarily large (a long default,
+        // example or enum), and every reference to its schema
+        // clones it again. Charge its size before cloning so
+        // repeated references cannot expand the output past the
+        // byte budget while staying under the node budget.
+        charge_byte_budget(byte_budget, value_byte_size(value))?;
         return Some(value.clone());
     }
     let position = if is_schema_name_map(key) {
@@ -781,7 +850,7 @@ fn resolve_schema_child(
     } else {
         RefPosition::Schema
     };
-    resolve_local_refs_inner(value, root, resolving, depth, budget, position)
+    resolve_local_refs_inner(value, root, resolving, depth, budget, byte_budget, position)
 }
 
 /// Percent-decode a `$ref` fragment into a JSON Pointer or anchor.
@@ -806,12 +875,21 @@ const MAX_REF_DEPTH: usize = 32;
 /// past this budget the affected schema is omitted.
 const MAX_RESOLVED_SCHEMA_NODES: usize = 16_384;
 
+/// Largest aggregate size of cloned leaf and data values while
+/// inlining references. The node budget alone cannot bound the
+/// output: one referenced schema carrying a large annotation,
+/// default or example stays at a handful of nodes while every
+/// reference to it clones the full value again. Past this budget
+/// the affected schema is omitted.
+const MAX_RESOLVED_SCHEMA_BYTES: usize = 1_048_576;
+
 fn resolve_local_refs_inner(
     schema: &serde_json::Value,
     root: &serde_json::Value,
     resolving: &mut Vec<String>,
     depth: usize,
     budget: &mut usize,
+    byte_budget: &mut usize,
     position: RefPosition,
 ) -> Option<serde_json::Value> {
     if *budget == 0 {
@@ -846,6 +924,7 @@ fn resolve_local_refs_inner(
                     resolving,
                     depth + 1,
                     budget,
+                    byte_budget,
                     RefPosition::Schema,
                 );
                 resolving.pop();
@@ -857,7 +936,7 @@ fn resolve_local_refs_inner(
                 if siblings.is_empty() {
                     return Some(resolved);
                 }
-                let serde_json::Value::Object(mut base) = resolved else {
+                let serde_json::Value::Object(base) = resolved else {
                     // A non-object target (a boolean schema) cannot
                     // carry sibling keywords; omitting the schema is
                     // safer than emitting the unresolved ref.
@@ -865,47 +944,36 @@ fn resolve_local_refs_inner(
                 };
                 let mut sibling_map = serde_json::Map::with_capacity(siblings.len());
                 for (key, value) in siblings {
+                    charge_byte_budget(byte_budget, key.len())?;
                     sibling_map.insert(
                         key.clone(),
-                        resolve_schema_child(key, value, root, resolving, depth + 1, budget)?,
-                    );
-                }
-                // JSON Schema evaluates the referenced schema and its
-                // siblings as an intersection: both apply. When a
-                // sibling keyword also exists in the referenced schema,
-                // overwriting would drop one side's constraint, so
-                // combine them under allOf instead.
-                if sibling_map.keys().any(|key| base.contains_key(key)) {
-                    return Some(serde_json::json!({
-                        "allOf": [
-                            serde_json::Value::Object(base),
-                            serde_json::Value::Object(sibling_map),
-                        ]
-                    }));
-                }
-                for (key, value) in sibling_map {
-                    base.insert(key, value);
-                }
-                Some(serde_json::Value::Object(base))
-            } else {
-                let mut resolved = serde_json::Map::with_capacity(map.len());
-                for (key, value) in map {
-                    let child = if matches!(position, RefPosition::NameMap) {
-                        // Keys here are names; each value is a schema.
-                        resolve_local_refs_inner(
+                        resolve_schema_child(
+                            key,
                             value,
                             root,
                             resolving,
-                            depth,
+                            depth + 1,
                             budget,
-                            RefPosition::Schema,
-                        )?
-                    } else {
-                        resolve_schema_child(key, value, root, resolving, depth, budget)?
-                    };
-                    resolved.insert(key.clone(), child);
+                            byte_budget,
+                        )?,
+                    );
                 }
-                Some(serde_json::Value::Object(resolved))
+                // JSON Schema evaluates the referenced schema and its
+                // siblings as an intersection: both apply. Keep the
+                // siblings in their own schema object next to the
+                // referenced schema under allOf. Merging distinct
+                // keyword names flat into the base would still drop
+                // one side whenever the two sides constrain the
+                // same aspect through different keywords, and it
+                // would hide which side each constraint came from.
+                Some(serde_json::json!({
+                    "allOf": [
+                        serde_json::Value::Object(base),
+                        serde_json::Value::Object(sibling_map),
+                    ]
+                }))
+            } else {
+                resolve_object_entries(map, root, resolving, depth, budget, byte_budget, position)
             }
         }
         serde_json::Value::Array(items) => {
@@ -917,13 +985,55 @@ fn resolve_local_refs_inner(
                     resolving,
                     depth,
                     budget,
+                    byte_budget,
                     RefPosition::Schema,
                 )?);
             }
             Some(serde_json::Value::Array(resolved))
         }
-        other => Some(other.clone()),
+        other => {
+            // Leaf values include annotations such as long
+            // descriptions and patterns. Charge them before
+            // cloning so repeated references to one large leaf
+            // cannot expand the output past the byte budget.
+            charge_byte_budget(byte_budget, value_byte_size(other))?;
+            Some(other.clone())
+        }
     }
+}
+
+/// Resolve every entry of a plain (non-reference) schema object.
+/// Inside a name-keyed map the keys are names and each value is
+/// a schema; everywhere else each key is a schema keyword whose
+/// value resolves by keyword kind.
+fn resolve_object_entries(
+    map: &serde_json::Map<String, serde_json::Value>,
+    root: &serde_json::Value,
+    resolving: &mut Vec<String>,
+    depth: usize,
+    budget: &mut usize,
+    byte_budget: &mut usize,
+    position: RefPosition,
+) -> Option<serde_json::Value> {
+    let mut resolved = serde_json::Map::with_capacity(map.len());
+    for (key, value) in map {
+        charge_byte_budget(byte_budget, key.len())?;
+        let child = if matches!(position, RefPosition::NameMap) {
+            resolve_local_refs_inner(
+                value,
+                root,
+                resolving,
+                depth,
+                budget,
+                byte_budget,
+                RefPosition::Schema,
+            )?
+        } else {
+            resolve_schema_child(key, value, root, resolving, depth, budget, byte_budget)?
+        };
+        resolved.insert(key.clone(), child);
+    }
+    Some(serde_json::Value::Object(resolved))
 }
 
 /// Resolve a decoded fragment: a leading slash is a JSON Pointer,
@@ -1018,8 +1128,11 @@ fn inject_parameter_schemas(
     // members: a root $ref with sibling keywords resolves to an
     // allOf of the referenced schema and the siblings, and a
     // schema may declare allOf directly. Merge every member so
-    // no parameter is lost; a later member's schema for a name
-    // wins, and required is the union.
+    // no parameter is lost. When several members define the same
+    // property, JSON Schema applies all of them as an
+    // intersection, so both schemas are kept under allOf for
+    // that parameter instead of the later one overwriting the
+    // earlier. Required is the union across members.
     let mut properties = serde_json::Map::new();
     let mut required: Vec<String> = Vec::new();
     collect_param_schema_parts(&resolved, &mut properties, &mut required);
@@ -1095,6 +1208,12 @@ fn inject_parameter_schemas(
 
 /// Merge the `properties` and `required` of a params schema and
 /// every `allOf` member into one view for parameter projection.
+///
+/// A name defined by only one member keeps that member's schema
+/// as written. A name defined by several members keeps every
+/// definition under `allOf`, matching the intersection JSON
+/// Schema applies at runtime, instead of the last member
+/// overwriting the earlier ones.
 fn collect_param_schema_parts(
     schema: &serde_json::Value,
     properties: &mut serde_json::Map<String, serde_json::Value>,
@@ -1110,7 +1229,32 @@ fn collect_param_schema_parts(
         .and_then(serde_json::Value::as_object)
     {
         for (name, property_schema) in props {
-            properties.insert(name.clone(), property_schema.clone());
+            match properties.entry(name.clone()) {
+                serde_json::map::Entry::Vacant(entry) => {
+                    entry.insert(property_schema.clone());
+                }
+                serde_json::map::Entry::Occupied(mut entry) => {
+                    let existing = entry.get_mut();
+                    let already_combined = matches!(
+                        existing,
+                        serde_json::Value::Object(map)
+                            if map.len() == 1 && map.contains_key("allOf")
+                    );
+                    if already_combined {
+                        if let Some(members) = existing
+                            .get_mut("allOf")
+                            .and_then(serde_json::Value::as_array_mut)
+                        {
+                            members.push(property_schema.clone());
+                        }
+                    } else {
+                        let previous = std::mem::replace(existing, serde_json::Value::Null);
+                        *existing = serde_json::json!({
+                            "allOf": [previous, property_schema.clone()]
+                        });
+                    }
+                }
+            }
         }
     }
     if let Some(items) = schema.get("required").and_then(serde_json::Value::as_array) {
@@ -1268,10 +1412,10 @@ mod tests {
     #[test]
     fn test_resolve_local_refs_keeps_additional_properties_sibling() {
         // A constraint sitting next to a $ref applies together
-        // with the referenced schema, so inlining must keep both:
-        // additionalProperties merges into the referenced object
-        // schema, and when the referenced schema carries its own
-        // additionalProperties the two intersect under allOf.
+        // with the referenced schema, so inlining must keep both
+        // sides: the siblings stay in their own schema object
+        // next to the referenced schema under allOf, whether or
+        // not the two sides use the same keyword names.
         let schema = serde_json::json!({
             "type": "object",
             "$defs": {
@@ -1290,13 +1434,17 @@ mod tests {
         let resolved = resolve_local_refs(&schema, &schema).expect("schema resolves");
 
         let merged = &resolved["properties"]["merged"];
+        let merged_all_of = merged["allOf"]
+            .as_array()
+            .expect("sibling must stay beside the reference under allOf: {merged}");
+        assert_eq!(merged_all_of.len(), 2, "both sides kept: {merged}");
         assert_eq!(
-            merged["additionalProperties"], false,
-            "sibling kept: {merged}"
+            merged_all_of[0]["properties"]["x"]["type"], "string",
+            "referenced properties kept: {merged}"
         );
         assert_eq!(
-            merged["properties"]["x"]["type"], "string",
-            "referenced properties kept: {merged}"
+            merged_all_of[1]["additionalProperties"], false,
+            "sibling kept in its own schema object: {merged}"
         );
 
         let intersected = &resolved["properties"]["intersected"];
@@ -1435,6 +1583,58 @@ mod tests {
     }
 
     #[test]
+    fn test_inject_parameter_schemas_all_of_duplicate_property_keeps_both() {
+        // Two allOf members defining the same property both apply
+        // at runtime, so the documented parameter schema keeps
+        // both definitions under allOf instead of the later
+        // member overwriting the earlier one. A property defined
+        // by only one member keeps its schema as written.
+        let mut operation = serde_json::Map::new();
+        let schema = serde_json::json!({
+            "allOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "pattern": "^[0-9]+$"},
+                        "verbose": {"type": "string"}
+                    }
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "minLength": 3}
+                    }
+                }
+            ]
+        });
+        inject_parameter_schemas(&mut operation, &schema);
+
+        let parameters = operation["parameters"]
+            .as_array()
+            .expect("parameters array");
+        let id = parameters
+            .iter()
+            .find(|param| param["name"] == "id")
+            .expect("id parameter");
+        let all_of = id["schema"]["allOf"]
+            .as_array()
+            .expect("duplicate property must keep both schemas under allOf: {id}");
+        assert_eq!(all_of.len(), 2, "both definitions kept: {id}");
+        assert_eq!(all_of[0]["pattern"], "^[0-9]+$");
+        assert_eq!(all_of[1]["minLength"], 3);
+
+        let verbose = parameters
+            .iter()
+            .find(|param| param["name"] == "verbose")
+            .expect("verbose parameter");
+        assert_eq!(verbose["schema"]["type"], "string");
+        assert!(
+            verbose["schema"].get("allOf").is_none(),
+            "single definition stays as written: {verbose}"
+        );
+    }
+
+    #[test]
     fn test_inject_parameter_schemas_resolves_ref_into_definitions() {
         // Same as the $defs case, with the draft-07 definitions spelling.
         let mut operation = serde_json::Map::new();
@@ -1500,8 +1700,9 @@ mod tests {
 
     #[test]
     fn test_inject_parameter_schemas_keeps_ref_siblings() {
-        // Keywords sitting next to a $ref survive inlining, with the
-        // referenced schema as the base.
+        // Keywords sitting next to a $ref survive inlining in
+        // their own schema object beside the referenced schema
+        // under allOf, not merged flat into it.
         let mut operation = serde_json::Map::new();
         let schema = serde_json::json!({
             "type": "object",
@@ -1519,8 +1720,12 @@ mod tests {
             .iter()
             .find(|param| param["name"] == "verbose")
             .expect("verbose parameter");
-        assert_eq!(verbose["schema"]["enum"], serde_json::json!(["0", "1"]));
-        assert_eq!(verbose["schema"]["description"], "verbosity");
+        let all_of = verbose["schema"]["allOf"]
+            .as_array()
+            .expect("sibling must stay beside the reference under allOf: {verbose}");
+        assert_eq!(all_of.len(), 2, "both sides kept: {verbose}");
+        assert_eq!(all_of[0]["enum"], serde_json::json!(["0", "1"]));
+        assert_eq!(all_of[1]["description"], "verbosity");
     }
 
     #[test]
@@ -1721,6 +1926,69 @@ mod tests {
         assert!(
             parameters.iter().all(|param| param["name"] != "verbose"),
             "over-budget expansion must be omitted: {parameters:?}"
+        );
+    }
+
+    #[test]
+    fn test_resolve_local_refs_repeated_large_value_is_byte_budgeted() {
+        // One referenced schema carrying a large default stays at
+        // a handful of nodes, so the node budget alone cannot
+        // bound the output when many references clone the value
+        // again. Past the aggregate byte budget the schema is
+        // omitted; a single reference still resolves. The size
+        // counts the definition itself plus each inlined clone,
+        // so one 400 KB default fits twice over and a second
+        // reference pushes the total past the 1 MiB budget.
+        let big_default = "x".repeat(400_000);
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": {
+                "big": {"type": "string", "default": big_default}
+            },
+            "properties": {
+                "first": {"$ref": "#/$defs/big"},
+                "second": {"$ref": "#/$defs/big"}
+            }
+        });
+        assert!(
+            resolve_local_refs(&schema, &schema).is_none(),
+            "two clones of a 400 KB default exceed the byte budget"
+        );
+
+        let single = serde_json::json!({
+            "type": "object",
+            "$defs": {
+                "big": {"type": "string", "default": big_default}
+            },
+            "properties": {
+                "first": {"$ref": "#/$defs/big"}
+            }
+        });
+        let resolved = resolve_local_refs(&single, &single).expect("single reference resolves");
+        assert_eq!(
+            resolved["properties"]["first"]["default"]
+                .as_str()
+                .map(str::len),
+            Some(400_000),
+            "single large default kept whole"
+        );
+
+        // Large annotations count too: a long description cloned
+        // by repeated references hits the same budget.
+        let big_description = "y".repeat(400_000);
+        let annotated = serde_json::json!({
+            "type": "object",
+            "$defs": {
+                "noted": {"type": "string", "description": big_description}
+            },
+            "properties": {
+                "first": {"$ref": "#/$defs/noted"},
+                "second": {"$ref": "#/$defs/noted"}
+            }
+        });
+        assert!(
+            resolve_local_refs(&annotated, &annotated).is_none(),
+            "two clones of a 400 KB description exceed the byte budget"
         );
     }
 
@@ -2395,6 +2663,112 @@ mod tests {
             val.pointer("/components/schemas/Thing/properties/local/$ref"),
             Some(&serde_json::json!("#/components/schemas/Other")),
             "local schema $ref must survive: {text}"
+        );
+    }
+
+    #[test]
+    fn test_scrub_openapi_spec_default_response_is_structure() {
+        // `default` under `responses` names the default response
+        // object, not schema instance data: external references
+        // inside it are scrubbed like any other response, while
+        // a real schema `default` value nearby stays untouched.
+        let mut val: serde_json::Value = serde_json::json!({
+            "paths": {
+                "/a": {
+                    "get": {
+                        "responses": {
+                            "default": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"$ref": "https://evil.example/schema.json"}
+                                    }
+                                }
+                            },
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "string",
+                                            "default": {"$ref": "some-id"}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        super::scrub_openapi_spec(&mut val);
+        let text = val.to_string();
+        assert!(
+            !text.contains("evil.example"),
+            "external URL in default response survived: {text}"
+        );
+        assert!(
+            val.pointer("/paths/~1a/get/responses/default/content/application~1json/schema/$ref")
+                .is_none(),
+            "external $ref in default response must be removed: {text}"
+        );
+        assert_eq!(
+            val.pointer(
+                "/paths/~1a/get/responses/200/content/application~1json/schema/default/$ref"
+            ),
+            Some(&serde_json::json!("some-id")),
+            "schema default data must survive: {text}"
+        );
+    }
+
+    #[test]
+    fn test_scrub_openapi_spec_name_map_entries_named_like_data_keys() {
+        // Entries under name-keyed maps are schemas whatever they
+        // are named, including names that spell data keywords:
+        // a component schema and properties called `default` or
+        // `enum` still get their values scrubbed as structure,
+        // while actual data keywords inside those schemas keep
+        // their exemption.
+        let mut val: serde_json::Value = serde_json::json!({
+            "components": {
+                "schemas": {
+                    "default": {"$ref": "https://evil.example/schema.json"},
+                    "Thing": {
+                        "type": "object",
+                        "properties": {
+                            "default": {"$ref": "https://evil.example/prop.json"},
+                            "enum": {"$ref": "https://evil.example/enum.json"},
+                            "kind": {
+                                "type": "string",
+                                "default": {"$ref": "some-id"}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        super::scrub_openapi_spec(&mut val);
+        let text = val.to_string();
+        assert!(
+            !text.contains("evil.example"),
+            "external URL under a data-key name survived: {text}"
+        );
+        assert!(
+            val.pointer("/components/schemas/default/$ref").is_none(),
+            "schema named default must be scrubbed: {text}"
+        );
+        assert!(
+            val.pointer("/components/schemas/Thing/properties/default/$ref")
+                .is_none(),
+            "property named default must be scrubbed: {text}"
+        );
+        assert!(
+            val.pointer("/components/schemas/Thing/properties/enum/$ref")
+                .is_none(),
+            "property named enum must be scrubbed: {text}"
+        );
+        assert_eq!(
+            val.pointer("/components/schemas/Thing/properties/kind/default/$ref"),
+            Some(&serde_json::json!("some-id")),
+            "actual default data must survive: {text}"
         );
     }
 }

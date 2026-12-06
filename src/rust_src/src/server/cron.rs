@@ -84,7 +84,7 @@ pub struct JobRegistry {
     jobs: Mutex<HashMap<u64, Job>>,
     next_id: AtomicU64,
     runtime: Mutex<Option<tokio::runtime::Handle>>,
-    vm_tx: Mutex<Option<mpsc::Sender<VmWork>>>,
+    vm_deferred_tx: Mutex<Option<mpsc::Sender<VmWork>>>,
     /// Job handlers currently running on the VM thread, counted by
     /// `begin_run`/`end_run` so `cancel_all` can wait for them.
     in_flight: Mutex<usize>,
@@ -118,7 +118,7 @@ impl JobRegistry {
             jobs: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             runtime: Mutex::new(None),
-            vm_tx: Mutex::new(None),
+            vm_deferred_tx: Mutex::new(None),
             in_flight: Mutex::new(0),
             in_flight_idle: parking_lot::Condvar::new(),
             timer_gate: Mutex::new(true),
@@ -149,7 +149,7 @@ impl JobRegistry {
         // handles read after mean no timer spawns here and the
         // next attach starts it.
         let runtime = self.runtime.lock().clone();
-        let vm_tx = self.vm_tx.lock().clone();
+        let vm_deferred_tx = self.vm_deferred_tx.lock().clone();
         // Remove any older job with the same name before the new
         // timer starts, so a replaced handler can never tick after
         // replacement. Removal, spawn, and insert share one lock
@@ -187,8 +187,8 @@ impl JobRegistry {
         };
         // Spawn the timer now when the server is already listening;
         // otherwise attach() spawns it when the server starts.
-        if let (Some(handle), Some(vm_tx)) = (&runtime, &vm_tx) {
-            spawn_job_task(self, &mut job, handle, vm_tx);
+        if let (Some(handle), Some(vm_deferred_tx)) = (&runtime, &vm_deferred_tx) {
+            spawn_job_task(self, &mut job, handle, vm_deferred_tx);
         }
         jobs.insert(id, job);
         Some(id)
@@ -310,18 +310,18 @@ impl JobRegistry {
     pub(crate) fn attach(
         self: &Arc<Self>,
         handle: &tokio::runtime::Handle,
-        vm_tx: &mpsc::Sender<VmWork>,
+        vm_deferred_tx: &mpsc::Sender<VmWork>,
     ) {
         // Reopen the timer gate before any timer can tick: a
         // previous cancellation closed it, and timers spawned
         // below must be able to enqueue on the new channel.
         *self.timer_gate.lock() = true;
         *self.runtime.lock() = Some(handle.clone());
-        *self.vm_tx.lock() = Some(vm_tx.clone());
+        *self.vm_deferred_tx.lock() = Some(vm_deferred_tx.clone());
         let mut jobs = self.jobs.lock();
         for job in jobs.values_mut() {
             if !job.started {
-                spawn_job_task(self, job, handle, vm_tx);
+                spawn_job_task(self, job, handle, vm_deferred_tx);
             }
         }
     }
@@ -353,7 +353,7 @@ impl JobRegistry {
         // covered by the in-flight wait below and by begin_run.
         *self.timer_gate.lock() = false;
         *self.runtime.lock() = None;
-        *self.vm_tx.lock() = None;
+        *self.vm_deferred_tx.lock() = None;
         {
             let mut jobs = self.jobs.lock();
             for job in jobs.values_mut() {
@@ -375,7 +375,7 @@ impl JobRegistry {
     pub fn cancel_all(&self) {
         *self.timer_gate.lock() = false;
         *self.runtime.lock() = None;
-        *self.vm_tx.lock() = None;
+        *self.vm_deferred_tx.lock() = None;
         {
             let mut jobs = self.jobs.lock();
             for (_, mut job) in jobs.drain() {
@@ -393,7 +393,7 @@ fn spawn_job_task(
     registry: &Arc<JobRegistry>,
     job: &mut Job,
     handle: &tokio::runtime::Handle,
-    vm_tx: &mpsc::Sender<VmWork>,
+    vm_deferred_tx: &mpsc::Sender<VmWork>,
 ) {
     let (cancel_tx, cancel_rx) = oneshot::channel();
     job.cancel = Some(cancel_tx);
@@ -403,7 +403,7 @@ fn spawn_job_task(
         job.id,
         job.interval_secs,
         job.handler_name.clone(),
-        vm_tx.clone(),
+        vm_deferred_tx.clone(),
         cancel_rx,
     ));
 }
@@ -417,7 +417,7 @@ async fn run_job_timer(
     job_id: u64,
     interval_secs: u64,
     handler_name: String,
-    vm_tx: mpsc::Sender<VmWork>,
+    vm_deferred_tx: mpsc::Sender<VmWork>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
@@ -443,7 +443,7 @@ async fn run_job_timer(
                 let send_result = {
                     let gate = registry.timer_gate.lock();
                     if *gate {
-                        Some(vm_tx.try_send(work))
+                        Some(vm_deferred_tx.try_send(work))
                     } else {
                         None
                     }
@@ -887,8 +887,8 @@ mod tests {
         // this pins the serialized outcome both orders must reach.
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         let registry = Arc::new(JobRegistry::new());
-        let (vm_tx, _vm_rx) = mpsc::channel::<VmWork>(64);
-        registry.attach(runtime.handle(), &vm_tx);
+        let (vm_deferred_tx, _vm_rx) = mpsc::channel::<VmWork>(64);
+        registry.attach(runtime.handle(), &vm_deferred_tx);
         registry.cancel_timers();
 
         let id = registry
@@ -920,18 +920,30 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         let registry = Arc::new(JobRegistry::new());
         *registry.timer_gate.lock() = false;
-        let (vm_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
+        let (vm_deferred_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let timer = runtime.spawn(run_job_timer(
             Arc::clone(&registry),
             1,
             1,
             "gated".to_string(),
-            vm_tx,
+            vm_deferred_tx,
             cancel_rx,
         ));
-        // More than one interval: the tick fires but cannot send.
-        std::thread::sleep(Duration::from_millis(1500));
+        // Wait for the timer task itself to finish, bounded. With
+        // the gate closed the timer exits on its first tick instead
+        // of sending, so task completion proves the tick reached
+        // the gate check. A fixed sleep could assert before the
+        // tick fired and pass without exercising the gate at all.
+        // If the gate let the tick through, the timer would queue
+        // it and wait for a completion that never arrives, so this
+        // wait would time out instead of completing.
+        let joined =
+            runtime.block_on(async { tokio::time::timeout(Duration::from_secs(10), timer).await });
+        assert!(
+            joined.is_ok(),
+            "gated timer did not exit after its tick reached the closed gate"
+        );
         assert!(
             matches!(
                 vm_rx.try_recv(),
@@ -940,9 +952,6 @@ mod tests {
             "gated timer enqueued a tick"
         );
         drop(cancel_tx);
-        runtime.block_on(async {
-            let _ = timer.await;
-        });
     }
 
     #[test]
@@ -973,8 +982,8 @@ mod tests {
         // the failure must start again on the next attach.
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         let registry = Arc::new(JobRegistry::new());
-        let (vm_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
-        registry.attach(runtime.handle(), &vm_tx);
+        let (vm_deferred_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
+        registry.attach(runtime.handle(), &vm_deferred_tx);
         let id = registry
             .register(None, 1, "tick".to_string())
             .expect("under the job cap");
@@ -1080,8 +1089,8 @@ mod tests {
         // finish the run before the next tick can fire.
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         let registry = Arc::new(JobRegistry::new());
-        let (vm_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
-        registry.attach(runtime.handle(), &vm_tx);
+        let (vm_deferred_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
+        registry.attach(runtime.handle(), &vm_deferred_tx);
         let id = registry
             .register(None, 1, "slow".to_string())
             .expect("under the job cap");
@@ -1162,8 +1171,8 @@ mod tests {
     fn replaced_job_never_ticks_after_replacement() {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         let registry = Arc::new(JobRegistry::new());
-        let (vm_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
-        registry.attach(runtime.handle(), &vm_tx);
+        let (vm_deferred_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
+        registry.attach(runtime.handle(), &vm_deferred_tx);
 
         let old_id = registry
             .register(Some("tick".to_string()), 2, "old_handler".to_string())

@@ -54,6 +54,17 @@ pub struct PendingResponse {
     pub body: ResponseBody,
     /// Only headers.
     pub only_headers: bool,
+    /// Locked against replacement by later respond calls. Set on
+    /// rejection responses (for example an invalid header) so a
+    /// handler that ignores the failure cannot overwrite the 400
+    /// with a normal body.
+    pub locked: bool,
+    /// True when this response was last set or touched while the VM
+    /// error flag was active: by the error handler during an error,
+    /// or by handler code that resumed after the error was handled.
+    /// Dispatch uses it to tell a deliberate recovery response from
+    /// a partial response set before the error, which is discarded.
+    pub after_error: bool,
 }
 
 /// Point copied response headers at a plain-text error body.
@@ -68,9 +79,15 @@ fn set_plain_text_error_headers(headers: &mut HashMap<String, String>) {
         !name.eq_ignore_ascii_case("content-encoding") && !name.eq_ignore_ascii_case("content-type")
     });
     headers.insert(
-        "content-type".to_string(),
+        "Content-Type".to_string(),
         "text/plain; charset=utf-8".to_string(),
     );
+}
+
+/// True when the pending response is a locked rejection that later
+/// respond calls must not replace.
+fn pending_response_locked(response: &Arc<Mutex<Option<PendingResponse>>>) -> bool {
+    response.lock().as_ref().is_some_and(|r| r.locked)
 }
 
 impl PendingResponse {
@@ -112,6 +129,8 @@ impl std::fmt::Debug for PendingResponse {
             .field("cookies", &format_args!("<{} cookies>", self.cookies.len()))
             .field("body", &self.body)
             .field("only_headers", &self.only_headers)
+            .field("locked", &self.locked)
+            .field("after_error", &self.after_error)
             .finish()
     }
 }
@@ -151,6 +170,33 @@ pub(crate) fn cookie_is_emittable(cookie: &str) -> bool {
     HeaderValue::from_str(cookie).is_ok()
 }
 
+/// Cookie options with the automatic Secure flag applied.
+///
+/// TLS (or forced secure cookies) implies Secure unless the caller
+/// already set it or explicitly opted out. The opt-out is how
+/// custom-options callers keep full control of the attribute list:
+/// they write Secure themselves when they want it. Attribute tokens
+/// are parsed on `;` instead of a substring search, which matched
+/// unrelated values like "Path=/secure-zone".
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "two independent toggles: server-side forcing and caller opt-out"
+)]
+pub(crate) fn cookie_options_with_secure(
+    options: &str,
+    force_secure: bool,
+    opt_out_secure: bool,
+) -> String {
+    let has_secure_attr = options
+        .split(';')
+        .any(|attr| attr.trim().eq_ignore_ascii_case("secure"));
+    if force_secure && !opt_out_secure && !has_secure_attr {
+        format!("{options}; Secure")
+    } else {
+        options.to_string()
+    }
+}
+
 /// True when `name` is a valid RFC 9110 header field name (`tchar`+).
 pub(crate) fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
@@ -188,6 +234,20 @@ bolt_func!(bolt_respond, |p| {
         return;
     }
 
+    // A locked rejection response is final: later respond calls in
+    // the same handler must not replace it. Report failure so the
+    // caller can branch instead of believing the body was sent.
+    // SAFETY: ptr is a live HttpServer cpointer (null-checked above);
+    // this read runs on the Ring VM thread like every ring_func body.
+    let locked = unsafe {
+        let server = &*(ptr as *const HttpServer);
+        pending_response_locked(&server.current_response)
+    };
+    if locked {
+        ring_ret_number!(p, 0.0);
+        return;
+    }
+
     let status_f = ring_get_number!(p, 2);
     // Raise on invalid status instead of silent u16 wrap.
     if !valid_status(status_f) {
@@ -218,6 +278,8 @@ bolt_func!(bolt_respond, |p| {
             headers: existing_headers,
             cookies: existing_cookies,
             only_headers: false,
+            locked: false,
+            after_error: super::vm_error_now(p),
             body: ResponseBody::Bytes(body),
         });
     }
@@ -234,6 +296,20 @@ bolt_func!(bolt_respond_json, |p| {
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
         ring_error!(p, "Invalid HTTP server");
+        return;
+    }
+
+    // A locked rejection response is final: later respond calls in
+    // the same handler must not replace it. Report failure so the
+    // caller can branch instead of believing the body was sent.
+    // SAFETY: ptr is a live HttpServer cpointer (null-checked above);
+    // this read runs on the Ring VM thread like every ring_func body.
+    let locked = unsafe {
+        let server = &*(ptr as *const HttpServer);
+        pending_response_locked(&server.current_response)
+    };
+    if locked {
+        ring_ret_number!(p, 0.0);
         return;
     }
 
@@ -273,6 +349,8 @@ bolt_func!(bolt_respond_json, |p| {
             headers: existing_headers,
             cookies: existing_cookies,
             only_headers: false,
+            locked: false,
+            after_error: super::vm_error_now(p),
             body: ResponseBody::Bytes(json_body.as_bytes().to_vec()),
         });
     }
@@ -289,6 +367,20 @@ bolt_func!(bolt_respond_file, |p| {
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
         ring_error!(p, "Invalid HTTP server");
+        return;
+    }
+
+    // A locked rejection response is final: later respond calls in
+    // the same handler must not replace it. Report failure so the
+    // caller can branch instead of believing the body was sent.
+    // SAFETY: ptr is a live HttpServer cpointer (null-checked above);
+    // this read runs on the Ring VM thread like every ring_func body.
+    let locked = unsafe {
+        let server = &*(ptr as *const HttpServer);
+        pending_response_locked(&server.current_response)
+    };
+    if locked {
+        ring_ret_number!(p, 0.0);
         return;
     }
 
@@ -358,6 +450,8 @@ bolt_func!(bolt_respond_file, |p| {
             headers,
             cookies: existing_cookies,
             only_headers: false,
+            locked: false,
+            after_error: super::vm_error_now(p),
             body: ResponseBody::File(file_path.to_string()),
         });
     }
@@ -374,6 +468,20 @@ bolt_func!(bolt_respond_redirect, |p| {
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
         ring_error!(p, "Invalid HTTP server");
+        return;
+    }
+
+    // A locked rejection response is final: later respond calls in
+    // the same handler must not replace it. Report failure so the
+    // caller can branch instead of believing the body was sent.
+    // SAFETY: ptr is a live HttpServer cpointer (null-checked above);
+    // this read runs on the Ring VM thread like every ring_func body.
+    let locked = unsafe {
+        let server = &*(ptr as *const HttpServer);
+        pending_response_locked(&server.current_response)
+    };
+    if locked {
+        ring_ret_number!(p, 0.0);
         return;
     }
 
@@ -399,6 +507,8 @@ bolt_func!(bolt_respond_redirect, |p| {
                     b"redirect: invalid URL (control characters rejected)".to_vec(),
                 ),
                 only_headers: false,
+                locked: false,
+                after_error: super::vm_error_now(p),
             });
         }
         ring_ret_number!(p, 0.0);
@@ -432,6 +542,8 @@ bolt_func!(bolt_respond_redirect, |p| {
             headers,
             cookies: existing_cookies,
             only_headers: false,
+            locked: false,
+            after_error: super::vm_error_now(p),
             body: ResponseBody::Bytes(Vec::new()),
         });
     }
@@ -448,6 +560,20 @@ bolt_func!(bolt_respond_status, |p| {
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
         ring_error!(p, "Invalid HTTP server");
+        return;
+    }
+
+    // A locked rejection response is final: later respond calls in
+    // the same handler must not replace it. Report failure so the
+    // caller can branch instead of believing the body was sent.
+    // SAFETY: ptr is a live HttpServer cpointer (null-checked above);
+    // this read runs on the Ring VM thread like every ring_func body.
+    let locked = unsafe {
+        let server = &*(ptr as *const HttpServer);
+        pending_response_locked(&server.current_response)
+    };
+    if locked {
+        ring_ret_number!(p, 0.0);
         return;
     }
 
@@ -483,6 +609,8 @@ bolt_func!(bolt_respond_status, |p| {
             headers: existing_headers,
             cookies: existing_cookies,
             only_headers: false,
+            locked: false,
+            after_error: super::vm_error_now(p),
             body: ResponseBody::Bytes(Vec::new()),
         });
     }
@@ -499,6 +627,20 @@ bolt_func!(bolt_respond_binary, |p| {
     let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
     if ptr.is_null() {
         ring_error!(p, "Invalid HTTP server");
+        return;
+    }
+
+    // A locked rejection response is final: later respond calls in
+    // the same handler must not replace it. Report failure so the
+    // caller can branch instead of believing the body was sent.
+    // SAFETY: ptr is a live HttpServer cpointer (null-checked above);
+    // this read runs on the Ring VM thread like every ring_func body.
+    let locked = unsafe {
+        let server = &*(ptr as *const HttpServer);
+        pending_response_locked(&server.current_response)
+    };
+    if locked {
+        ring_ret_number!(p, 0.0);
         return;
     }
 
@@ -538,6 +680,8 @@ bolt_func!(bolt_respond_binary, |p| {
             headers: existing_headers,
             cookies: existing_cookies,
             only_headers: false,
+            locked: false,
+            after_error: super::vm_error_now(p),
             body: ResponseBody::Bytes(body),
         });
     }
@@ -569,9 +713,9 @@ bolt_func!(bolt_urldecode, |p| {
     }
 });
 
-/// bolt_set_cookie(server, name, value, options) → set response cookie
+/// bolt_set_cookie(server, name, value, options, opt_out_secure?) → set response cookie
 bolt_func!(bolt_set_cookie, |p| {
-    ring_check_paracount_range!(p, 3, 4);
+    ring_check_paracount_range!(p, 3, 5);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
     ring_check_string!(p, 3);
@@ -590,6 +734,13 @@ bolt_func!(bolt_set_cookie, |p| {
     } else {
         "Path=/".to_string()
     };
+
+    // Explicit opt-out from the automatic Secure flag. The Ring
+    // wrapper for custom-options cookies passes it so those callers
+    // control the attribute list; ordinary cookies keep the
+    // automatic flag under TLS or forced secure cookies.
+    let opt_out_secure =
+        ring_api_paracount(p) >= 5 && ring_api_isnumber(p, 5) && ring_get_number!(p, 5) != 0.0;
 
     // Reject cookie names/values containing control chars or newlines
     if name
@@ -614,24 +765,13 @@ bolt_func!(bolt_set_cookie, |p| {
         return;
     }
 
-    // TLS (or forceSecureCookies) implies the Secure flag
-    // unless the caller explicitly set it; setCookieEx is the opt-out path.
     // SAFETY: ptr is a live HttpServer cpointer (null-checked above); this
     // read runs on the Ring VM thread like every ring_func body.
     let force_secure = unsafe {
         let server = &*(ptr.cast::<HttpServer>());
         server.tls.enabled || server.config.force_secure_cookies
     };
-    let mut options = options;
-    // Parse `;` attribute tokens instead of a
-    // substring search, which matched unrelated values like
-    // "Path=/secure-zone" or a custom attribute containing "secure".
-    let has_secure_attr = options
-        .split(';')
-        .any(|attr| attr.trim().eq_ignore_ascii_case("secure"));
-    if force_secure && !has_secure_attr {
-        options.push_str("; Secure");
-    }
+    let options = cookie_options_with_secure(&options, force_secure, opt_out_secure);
 
     let cookie_str = format!("{name}={value}; {options}");
     let cookie = cookie::Cookie::parse(cookie_str)
@@ -651,6 +791,7 @@ bolt_func!(bolt_set_cookie, |p| {
         let mut guard = server.current_response.lock();
         if let Some(ref mut res) = *guard {
             res.cookies.push(cookie);
+            res.after_error = super::vm_error_now(p);
         } else {
             *guard = Some(PendingResponse {
                 status: 200,
@@ -658,6 +799,8 @@ bolt_func!(bolt_set_cookie, |p| {
                 cookies: vec![cookie],
                 body: ResponseBody::Bytes(Vec::new()),
                 only_headers: true,
+                locked: false,
+                after_error: super::vm_error_now(p),
             });
         }
     }
@@ -748,7 +891,9 @@ bolt_func!(bolt_set_header, |p| {
     // RFC 9110 tchar (the old ASCII-graphic check accepted separators
     // like ':' and '('); values use the shared header-value check.
     // Answers 400 directly and returns 0 so callers can branch on the
-    // result. Headers/cookies set earlier survive.
+    // result. Headers/cookies set earlier survive. The rejection is
+    // locked: a later respond call in the same handler must not
+    // replace it with a normal body.
     if !valid_header_name(name) || !valid_header_value(value) {
         // SAFETY: ptr is a live HttpServer cpointer (checked above); no lock
         // guards or &mut aliases are live across this block.
@@ -764,6 +909,8 @@ bolt_func!(bolt_set_header, |p| {
                     b"header: invalid name or value (control characters rejected)".to_vec(),
                 ),
                 only_headers: false,
+                locked: true,
+                after_error: super::vm_error_now(p),
             });
         }
         ring_ret_number!(p, 0.0);
@@ -776,6 +923,7 @@ bolt_func!(bolt_set_header, |p| {
         let mut guard = server.current_response.lock();
         if let Some(ref mut res) = *guard {
             res.headers.insert(name.to_string(), value.to_string());
+            res.after_error = super::vm_error_now(p);
         } else {
             let mut headers = HashMap::new();
             headers.insert(name.to_string(), value.to_string());
@@ -785,6 +933,8 @@ bolt_func!(bolt_set_header, |p| {
                 cookies: Vec::new(),
                 body: ResponseBody::Bytes(Vec::new()),
                 only_headers: true,
+                locked: false,
+                after_error: super::vm_error_now(p),
             });
         }
     }
@@ -866,6 +1016,62 @@ mod tests {
     }
 
     #[test]
+    fn test_cookie_options_secure_flag() {
+        // Ordinary cookie under forced secure: flag added.
+        assert_eq!(
+            cookie_options_with_secure("Path=/; HttpOnly", true, false),
+            "Path=/; HttpOnly; Secure"
+        );
+        // Explicit opt-out: options kept exactly as written.
+        assert_eq!(
+            cookie_options_with_secure("Path=/; Max-Age=3600", true, true),
+            "Path=/; Max-Age=3600"
+        );
+        // Caller-written Secure is kept once, with or without opt-out.
+        assert_eq!(
+            cookie_options_with_secure("Path=/; Secure", true, false),
+            "Path=/; Secure"
+        );
+        assert_eq!(
+            cookie_options_with_secure("Path=/; Secure", true, true),
+            "Path=/; Secure"
+        );
+        // No forcing: nothing added either way.
+        assert_eq!(cookie_options_with_secure("Path=/", false, false), "Path=/");
+        // A path containing the word secure is not the attribute.
+        assert_eq!(
+            cookie_options_with_secure("Path=/secure-zone", true, false),
+            "Path=/secure-zone; Secure"
+        );
+    }
+
+    #[test]
+    fn test_pending_response_locked_check() {
+        let none: Arc<Mutex<Option<PendingResponse>>> = Arc::new(Mutex::new(None));
+        assert!(!pending_response_locked(&none));
+        let open = Arc::new(Mutex::new(Some(PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            body: ResponseBody::Bytes(Vec::new()),
+            only_headers: false,
+            locked: false,
+            after_error: false,
+        })));
+        assert!(!pending_response_locked(&open));
+        let locked = Arc::new(Mutex::new(Some(PendingResponse {
+            status: 400,
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            body: ResponseBody::Bytes(b"rejected".to_vec()),
+            only_headers: false,
+            locked: true,
+            after_error: false,
+        })));
+        assert!(pending_response_locked(&locked));
+    }
+
+    #[test]
     fn test_cookie_emittable_gate() {
         assert!(cookie_is_emittable("session=abc; Path=/; HttpOnly"));
         assert!(!cookie_is_emittable("session=abc\r\nInjected: x"));
@@ -884,8 +1090,12 @@ mod tests {
         set_plain_text_error_headers(&mut headers);
         assert_eq!(headers.len(), 2, "got: {headers:?}");
         assert_eq!(
-            headers.get("content-type").map(String::as_str),
+            headers.get("Content-Type").map(String::as_str),
             Some("text/plain; charset=utf-8")
+        );
+        assert!(
+            !headers.contains_key("content-type"),
+            "error type must use the canonical Content-Type key, got: {headers:?}"
         );
         assert_eq!(headers.get("X-Custom").map(String::as_str), Some("keep"));
     }
@@ -910,6 +1120,8 @@ mod tests {
             cookies: cookies.clone(),
             body: ResponseBody::Bytes(b"hello".to_vec()),
             only_headers: false,
+            locked: false,
+            after_error: false,
         };
 
         let response = Arc::new(Mutex::new(Some(pending)));
@@ -926,6 +1138,8 @@ mod tests {
             cookies: vec![],
             body: ResponseBody::Bytes(vec![]),
             only_headers: true,
+            locked: false,
+            after_error: false,
         };
         assert!(pending.only_headers);
 
@@ -935,6 +1149,8 @@ mod tests {
             cookies: vec![],
             body: ResponseBody::Bytes(vec![]),
             only_headers: false,
+            locked: false,
+            after_error: false,
         };
         assert!(!pending.only_headers);
     }
@@ -969,6 +1185,8 @@ mod tests {
             cookies: vec!["session=abc".into()],
             body: ResponseBody::Bytes(b"body".to_vec()),
             only_headers: false,
+            locked: false,
+            after_error: false,
         })));
 
         let handles: Vec<_> = (0..20)
@@ -995,6 +1213,8 @@ mod tests {
             cookies: vec![],
             body: ResponseBody::Bytes(vec![]),
             only_headers: false,
+            locked: false,
+            after_error: false,
         };
         assert_eq!(pending.status, 200);
         assert!(pending.headers.is_empty());
@@ -1013,6 +1233,8 @@ mod tests {
             cookies: vec![],
             body: ResponseBody::File("/tmp/this_file_does_not_exist_99999.txt".into()),
             only_headers: false,
+            locked: false,
+            after_error: false,
         };
         match pending.body {
             ResponseBody::File(path) => {

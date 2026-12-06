@@ -30,7 +30,7 @@ use crate::HTTP_SERVER_TYPE;
 // ========================================
 
 use base64::Engine;
-use hmac::Mac as _;
+use hmac::{KeyInit as _, Mac as _};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq as _;
 
@@ -278,6 +278,7 @@ bolt_func!(bolt_csrf_token, |p| {
                     .any(|c| c.starts_with("BOLTSESSION=") || c.starts_with("__Host-BOLTSESSION="))
                 {
                     res.cookies.push(cookie_val);
+                    res.after_error = super::vm_error_now(p);
                 }
             } else {
                 *response = Some(PendingResponse {
@@ -286,6 +287,8 @@ bolt_func!(bolt_csrf_token, |p| {
                     cookies: vec![cookie_val],
                     body: ResponseBody::Bytes(Vec::new()),
                     only_headers: true,
+                    locked: false,
+                    after_error: super::vm_error_now(p),
                 });
             }
         }
@@ -462,11 +465,12 @@ bolt_func!(bolt_jwt_encode, |p| {
         }
     };
 
-    match jsonwebtoken::encode(
-        &jsonwebtoken::Header::default(),
-        &claims,
-        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
-    ) {
+    let Ok(encoding_key) = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()) else {
+        ring_error!(p, "JWT encode error: invalid secret");
+        return;
+    };
+
+    match jsonwebtoken::encode(&jsonwebtoken::Header::default(), &claims, &encoding_key) {
         Ok(token) => ring_ret_string!(p, &token),
         Err(e) => {
             ring_error!(p, &format!("JWT encode error: {e}"));
@@ -501,11 +505,12 @@ bolt_func!(bolt_jwt_decode, |p| {
 
     let validation = jwt_validation();
 
-    match jsonwebtoken::decode::<JwtClaims>(
-        token,
-        &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    ) {
+    let Ok(decoding_key) = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()) else {
+        ring_ret_string!(p, "");
+        return;
+    };
+
+    match jsonwebtoken::decode::<JwtClaims>(token, &decoding_key, &validation) {
         Ok(token_data) => {
             let json = serde_json::to_string(&token_data.claims.data).unwrap_or_default();
             ring_ret_string!(p, &json);
@@ -531,11 +536,12 @@ bolt_func!(bolt_jwt_verify, |p| {
 
     let validation = jwt_validation();
 
-    match jsonwebtoken::decode::<JwtClaims>(
-        token,
-        &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    ) {
+    let Ok(decoding_key) = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()) else {
+        ring_ret_number!(p, 0.0);
+        return;
+    };
+
+    match jsonwebtoken::decode::<JwtClaims>(token, &decoding_key, &validation) {
         Ok(_) => ring_ret_number!(p, 1.0),
         Err(_) => {
             ring_ret_number!(p, 0.0);
@@ -604,7 +610,7 @@ mod tests {
     fn verify_for_test(token: &str, secret: &str) -> bool {
         jsonwebtoken::decode::<serde_json::Value>(
             token,
-            &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()),
+            &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()).unwrap(),
             &super::jwt_validation(),
         )
         .is_ok()
@@ -618,7 +624,7 @@ mod tests {
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::default(),
             &claims,
-            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         assert!(!verify_for_test(&token, secret));
@@ -635,7 +641,7 @@ mod tests {
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::default(),
             &claims,
-            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         assert!(!verify_for_test(&token, secret));
@@ -652,7 +658,7 @@ mod tests {
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::default(),
             &claims,
-            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         assert!(verify_for_test(&token, secret));
@@ -674,14 +680,14 @@ mod tests {
         let token = jsonwebtoken::encode(
             &jsonwebtoken::Header::default(),
             &claims,
-            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
         assert!(!verify_for_test(&token, secret));
     }
 
     fn mint_csrf_for_test(sess: &str, ts: u64, secret: &str) -> String {
-        use hmac::Mac;
+        use hmac::{KeyInit, Mac};
         let payload = format!("{sess}.{ts}");
         let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(payload.as_bytes());
@@ -784,7 +790,7 @@ mod tests {
         let token = jsonwebtoken::encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
 
@@ -794,7 +800,7 @@ mod tests {
 
         let decoded = jsonwebtoken::decode::<TestJwtClaims>(
             &token,
-            &DecodingKey::from_secret(secret.as_bytes()),
+            &DecodingKey::from_secret(secret.as_bytes()).unwrap(),
             &validation,
         )
         .unwrap();
@@ -821,7 +827,7 @@ mod tests {
         let token = jsonwebtoken::encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret1.as_bytes()),
+            &EncodingKey::from_secret(secret1.as_bytes()).unwrap(),
         )
         .unwrap();
 
@@ -831,7 +837,7 @@ mod tests {
 
         let result = jsonwebtoken::decode::<TestJwtClaims>(
             &token,
-            &DecodingKey::from_secret(secret2.as_bytes()),
+            &DecodingKey::from_secret(secret2.as_bytes()).unwrap(),
             &validation,
         );
         assert!(result.is_err());
@@ -856,7 +862,7 @@ mod tests {
         let token = jsonwebtoken::encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
 
@@ -866,7 +872,7 @@ mod tests {
 
         let result = jsonwebtoken::decode::<TestJwtClaims>(
             &token,
-            &DecodingKey::from_secret(secret.as_bytes()),
+            &DecodingKey::from_secret(secret.as_bytes()).unwrap(),
             &validation,
         );
         assert!(result.is_err());
@@ -937,7 +943,7 @@ mod tests {
         let mut token = jsonwebtoken::encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
 
@@ -954,7 +960,7 @@ mod tests {
 
         let result = jsonwebtoken::decode::<TestJwtClaims>(
             &token,
-            &DecodingKey::from_secret(secret.as_bytes()),
+            &DecodingKey::from_secret(secret.as_bytes()).unwrap(),
             &validation,
         );
         assert!(result.is_err());
@@ -976,7 +982,7 @@ mod tests {
 
         let result = jsonwebtoken::decode::<TestJwtClaims>(
             &forged,
-            &DecodingKey::from_secret(secret.as_bytes()),
+            &DecodingKey::from_secret(secret.as_bytes()).unwrap(),
             &validation,
         );
         assert!(result.is_err());
@@ -991,7 +997,7 @@ mod tests {
 
         let result = jsonwebtoken::decode::<TestJwtClaims>(
             "",
-            &DecodingKey::from_secret(secret.as_bytes()),
+            &DecodingKey::from_secret(secret.as_bytes()).unwrap(),
             &validation,
         );
         assert!(result.is_err());
@@ -1006,7 +1012,7 @@ mod tests {
 
         let result = jsonwebtoken::decode::<TestJwtClaims>(
             "not.a.jwt",
-            &DecodingKey::from_secret(secret.as_bytes()),
+            &DecodingKey::from_secret(secret.as_bytes()).unwrap(),
             &validation,
         );
         assert!(result.is_err());
@@ -1139,7 +1145,7 @@ mod tests {
         let token = jsonwebtoken::encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
 
@@ -1150,7 +1156,7 @@ mod tests {
 
         let result = jsonwebtoken::decode::<TestJwtClaims>(
             &token,
-            &DecodingKey::from_secret(secret.as_bytes()),
+            &DecodingKey::from_secret(secret.as_bytes()).unwrap(),
             &validation,
         );
         assert!(result.is_err());

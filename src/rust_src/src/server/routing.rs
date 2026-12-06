@@ -95,6 +95,13 @@ pub(crate) struct RouteMeta {
     pub after_middleware: Vec<String>,
     /// Keyed limiter, created lazily on the first rate-limited request.
     pub limiter: OnceLock<Arc<governor::DefaultKeyedRateLimiter<String>>>,
+    /// Client keys the limiter has already admitted, with the last
+    /// time each was seen. The keyed limiter exposes no way to ask
+    /// whether a key is already tracked without creating an entry,
+    /// so this side table is what lets the capacity cap reject only
+    /// new keys while tracked keys keep their quota checks. Entries
+    /// are pruned alongside the limiter's own stale-key sweeps.
+    pub limiter_keys: dashmap::DashMap<String, std::time::Instant>,
     /// Compiled validator for the request body, when the route declares one.
     pub body_validator: Option<jsonschema::Validator>,
     /// Compiled validator for path and query params, when declared.
@@ -163,6 +170,7 @@ impl RouteMeta {
             before_middleware: route.before_middleware.clone(),
             after_middleware: route.after_middleware.clone(),
             limiter: OnceLock::new(),
+            limiter_keys: dashmap::DashMap::new(),
             body_validator,
             params_validator,
         })
@@ -177,9 +185,48 @@ impl RouteMeta {
 /// compile, so the server refuses to start instead of serving a route
 /// whose validation can never run.
 pub(crate) fn build_route_metas(routes: &[RouteDefinition]) -> Result<Vec<Arc<RouteMeta>>, String> {
+    // Middleware is attached by handler name, so every route that
+    // shares a handler runs the same attachments. A route registered
+    // after an attachment was made starts with an empty list even
+    // though the attachment names its handler, so merge the lists
+    // per handler here: the merged list keeps each name as many
+    // times as the route that carries it most often (attachments
+    // append without deduping, so a repeated name runs repeatedly),
+    // in first-seen order across the routes in registration order.
+    fn merged_by_handler(
+        routes: &[RouteDefinition],
+        pick: fn(&RouteDefinition) -> &[String],
+    ) -> HashMap<String, Vec<String>> {
+        let mut merged: HashMap<String, Vec<String>> = HashMap::new();
+        for route in routes {
+            let list = pick(route);
+            let entry = merged.entry(route.handler_name.clone()).or_default();
+            for name in list {
+                let in_entry = entry.iter().filter(|seen| *seen == name).count();
+                let in_route = list.iter().filter(|seen| *seen == name).count();
+                if in_entry < in_route {
+                    entry.push(name.clone());
+                }
+            }
+        }
+        merged
+    }
+
+    let before = merged_by_handler(routes, |route| &route.before_middleware);
+    let after = merged_by_handler(routes, |route| &route.after_middleware);
+
     routes
         .iter()
-        .map(|route| RouteMeta::from_definition(route).map(Arc::new))
+        .map(|route| {
+            let mut meta = RouteMeta::from_definition(route)?;
+            if let Some(list) = before.get(&route.handler_name) {
+                meta.before_middleware.clone_from(list);
+            }
+            if let Some(list) = after.get(&route.handler_name) {
+                meta.after_middleware.clone_from(list);
+            }
+            Ok(Arc::new(meta))
+        })
         .collect()
 }
 
@@ -246,18 +293,39 @@ pub(crate) fn validate_route_schemas(
         // repeats collapse: they would validate the same instance.
         let mut varying: Vec<(&String, Vec<&String>)> = Vec::new();
         let mut combinations: usize = 1;
-        for (key, values) in query {
+        // Distinct values are tracked in a set so a key repeated
+        // many times stays linear instead of rescanning a growing
+        // list per value. The running product is updated as each
+        // distinct value lands, and collection stops as soon as it
+        // passes the cap: the request fails closed below either
+        // way, so gathering the remaining candidates would only
+        // waste work on a request that is already rejected. A
+        // product of exactly the cap still validates.
+        'collect: for (key, values) in query {
+            let mut seen: HashSet<&String> = HashSet::new();
             let mut candidates: Vec<&String> = Vec::new();
             if let Some(path_value) = path_params.get(key) {
+                seen.insert(path_value);
                 candidates.push(path_value);
             }
             for value in values {
-                if !candidates.contains(&value) {
-                    candidates.push(value);
+                if !seen.insert(value) {
+                    continue;
+                }
+                let before = candidates.len();
+                candidates.push(value);
+                if before == 1 {
+                    combinations = combinations.saturating_mul(2);
+                } else if before > 1 {
+                    combinations = combinations
+                        .saturating_div(before)
+                        .saturating_mul(before + 1);
+                }
+                if combinations > MAX_PARAM_COMBINATIONS {
+                    break 'collect;
                 }
             }
             if candidates.len() > 1 {
-                combinations = combinations.saturating_mul(candidates.len());
                 varying.push((key, candidates));
             }
         }
@@ -371,6 +439,85 @@ pub(crate) fn build_route_limiter(
         .expect("period is clamped to at least one nanosecond")
         .allow_burst(burst);
     Arc::new(RateLimiter::keyed(quota))
+}
+
+/// Outcome of one per-route limiter check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteLimiterCheck {
+    /// The request counts against the key's quota and may proceed.
+    Allowed,
+    /// The key is tracked and its quota is exhausted.
+    QuotaExceeded,
+    /// The key is new and the limiter already tracks `cap` keys.
+    CapacityExceeded,
+}
+
+/// Check one client key against a per-route limiter, honoring the
+/// tracked-key cap.
+///
+/// The cap bounds how many distinct keys the limiter stores, so it
+/// only gates keys that are not tracked yet: a tracked key always
+/// gets its quota check, even at the cap, while a new key at the
+/// cap is rejected without being inserted. The keyed limiter
+/// cannot report whether a key is already tracked (asking would
+/// create the entry), so `known_keys` mirrors the admitted keys
+/// with their last-seen times. When `allow_sweep` is set and a new
+/// key arrives at the cap, stale entries are swept from both the
+/// limiter and the mirror first, so a key whose quota window has
+/// fully passed does not hold its slot forever. Two racing first
+/// requests for different new keys can both pass the length check
+/// and overshoot the cap by the number of racers, which is
+/// harmless next to the cap itself.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the sweep toggle is computed by the caller from its amortization counter"
+)]
+pub(crate) fn route_limiter_check(
+    limiter: &governor::DefaultKeyedRateLimiter<String>,
+    known_keys: &dashmap::DashMap<String, std::time::Instant>,
+    key: &str,
+    cap: usize,
+    window_secs: u64,
+    allow_sweep: bool,
+) -> RouteLimiterCheck {
+    let now = std::time::Instant::now();
+    if known_keys.contains_key(key) {
+        known_keys.insert(key.to_string(), now);
+        return if limiter.check_key(&key.to_string()).is_ok() {
+            RouteLimiterCheck::Allowed
+        } else {
+            RouteLimiterCheck::QuotaExceeded
+        };
+    }
+    if limiter.len() >= cap {
+        if allow_sweep {
+            limiter.retain_recent();
+            let window = Duration::from_secs(window_secs.max(1));
+            known_keys.retain(|_, seen| now.duration_since(*seen) < window);
+        }
+        // A racer may have admitted this same key while the sweep
+        // ran; it is tracked now and gets its quota check.
+        if known_keys.contains_key(key) {
+            known_keys.insert(key.to_string(), now);
+            return if limiter.check_key(&key.to_string()).is_ok() {
+                RouteLimiterCheck::Allowed
+            } else {
+                RouteLimiterCheck::QuotaExceeded
+            };
+        }
+        if limiter.len() >= cap {
+            return RouteLimiterCheck::CapacityExceeded;
+        }
+    }
+    let allowed = limiter.check_key(&key.to_string()).is_ok();
+    // The check creates the limiter entry whether or not the
+    // quota allowed this request, so the key is tracked from here.
+    known_keys.insert(key.to_string(), now);
+    if allowed {
+        RouteLimiterCheck::Allowed
+    } else {
+        RouteLimiterCheck::QuotaExceeded
+    }
 }
 
 /// Convert Express-style path params (:param) to Actix-style ({param}).
@@ -690,13 +837,19 @@ where
             InitError = (),
         >,
 {
+    // Deferral exists only to keep user routes from shadowing the
+    // framework endpoints, and those endpoints are installed only
+    // when a spec is present. Without one, deferrable routes keep
+    // their registration order among the normal routes. Catch-alls
+    // stay in the last tier either way.
+    let deferral_active = openapi_spec.is_some();
     let mut catch_all_routes: Vec<(&RouteDefinition, &Arc<RouteMeta>)> = Vec::new();
     let mut deferred_routes: Vec<(&RouteDefinition, &Arc<RouteMeta>)> = Vec::new();
     let mut normal_routes: Vec<(&RouteDefinition, &Arc<RouteMeta>)> = Vec::new();
     for (route, meta) in routes.iter().zip(route_metas) {
         if is_catch_all_path(&route.path) {
             catch_all_routes.push((route, meta));
-        } else if is_deferred_path(&route.path) {
+        } else if deferral_active && is_deferred_path(&route.path) {
             deferred_routes.push((route, meta));
         } else {
             normal_routes.push((route, meta));
@@ -715,7 +868,7 @@ where
             catch_all_ws.push(ws_route);
             continue;
         }
-        if is_deferred_path(&path) {
+        if deferral_active && is_deferred_path(&path) {
             deferred_ws.push(ws_route);
             continue;
         }
@@ -735,11 +888,51 @@ where
             catch_all_sse.push(sse_route);
             continue;
         }
-        if is_deferred_path(path) {
+        if deferral_active && is_deferred_path(path) {
             deferred_sse.push(sse_route);
             continue;
         }
         app = register_sse_route(app, path);
+    }
+
+    // Framework endpoints go before the static mounts: a root
+    // static mount is a wildcard that matches every path, so
+    // registering it first would shadow the spec and the docs UI.
+    // The wildcard still serves every other path, such as
+    // /file.txt, because actix falls through to it when the exact
+    // framework routes do not match.
+    if let Some(spec) = openapi_spec {
+        let spec_for_json = spec.clone();
+        app = app.route(
+            "/openapi.json",
+            web::get().to(move |req: HttpRequest, state: web::Data<AppState>| {
+                let s = spec_for_json.clone();
+                async move {
+                    if let Some(resp) = check_openapi_ip(&req, &state) {
+                        return resp;
+                    }
+                    HttpResponse::Ok().content_type("application/json").body(s)
+                }
+            }),
+        );
+
+        let spec_parsed: utoipa::openapi::OpenApi = serde_json::from_str(spec).unwrap_or_default();
+        app = app.route(
+            "/docs",
+            web::get().to(
+                move |req: HttpRequest, state: web::Data<AppState>| async move {
+                    if let Some(resp) = check_openapi_ip(&req, &state) {
+                        return resp;
+                    }
+                    HttpResponse::Found()
+                        .insert_header(("location", "/docs/"))
+                        .finish()
+                },
+            ),
+        );
+        app = app.service(
+            utoipa_swagger_ui::SwaggerUi::new("/docs/{_:.*}").url("/openapi.json", spec_parsed),
+        );
     }
 
     for static_route in static_routes {
@@ -782,6 +975,15 @@ where
                     .get("bolt_static_path")
                     .unwrap_or("")
                     .to_string();
+                // The router leaves escapes for a few characters
+                // (such as %2B for '+') undecoded in captures, so
+                // decode the captured path before the dot-component
+                // and containment checks below, matching the former
+                // Files service behavior. Decoding first also means
+                // an encoded dot segment is judged by the same
+                // rules as a literal one.
+                let rel =
+                    urlencoding::decode(&rel).map_or(rel.clone(), std::borrow::Cow::into_owned);
                 // Preserve actix-files dotfile hiding (also blocks '..').
                 if std::path::Path::new(&rel)
                     .components()
@@ -800,7 +1002,7 @@ where
                     Some(ref r) if resolved.starts_with(r) => {}
                     _ => return HttpResponse::NotFound().body("Not Found"),
                 }
-                match actix_files::NamedFile::open_async(resolved).await {
+                match actix_files::NamedFile::open(resolved) {
                     Ok(f) => f.into_response(&req),
                     Err(_) => HttpResponse::NotFound().body("Not Found"),
                 }
@@ -822,40 +1024,6 @@ where
                     .to(handler),
             );
         }
-    }
-
-    if let Some(spec) = openapi_spec {
-        let spec_for_json = spec.clone();
-        app = app.route(
-            "/openapi.json",
-            web::get().to(move |req: HttpRequest, state: web::Data<AppState>| {
-                let s = spec_for_json.clone();
-                async move {
-                    if let Some(resp) = check_openapi_ip(&req, &state) {
-                        return resp;
-                    }
-                    HttpResponse::Ok().content_type("application/json").body(s)
-                }
-            }),
-        );
-
-        let spec_parsed: utoipa::openapi::OpenApi = serde_json::from_str(spec).unwrap_or_default();
-        app = app.route(
-            "/docs",
-            web::get().to(
-                move |req: HttpRequest, state: web::Data<AppState>| async move {
-                    if let Some(resp) = check_openapi_ip(&req, &state) {
-                        return resp;
-                    }
-                    HttpResponse::Found()
-                        .insert_header(("location", "/docs/"))
-                        .finish()
-                },
-            ),
-        );
-        app = app.service(
-            utoipa_swagger_ui::SwaggerUi::new("/docs/{_:.*}").url("/openapi.json", spec_parsed),
-        );
     }
 
     // Deferred routes are registered after framework endpoints so
@@ -927,7 +1095,9 @@ bolt_func!(bolt_route, |p| {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::build_test_app;
+    use super::super::test_support::{
+        build_prod_test_app_with_state, build_test_app, build_test_app_state_with_vm, spawn_fake_vm,
+    };
     use super::*;
     use actix_web::test as aw_test;
     use parking_lot::Mutex;
@@ -1373,6 +1543,7 @@ mod tests {
                     before_middleware: Vec::new(),
                     after_middleware: Vec::new(),
                     limiter: OnceLock::new(),
+                    limiter_keys: dashmap::DashMap::new(),
                     body_validator: None,
                     params_validator: None,
                 },
@@ -1619,6 +1790,8 @@ mod tests {
 
     #[actix_web::test]
     async fn test_integration_schema_body_validation() {
+        // Production pipeline with a fake VM receiver: a valid body
+        // reaches the VM, an invalid one is rejected before dispatch.
         let routes = vec![RouteDefinition {
             method: "POST".into(),
             path: "/users".into(),
@@ -1636,17 +1809,27 @@ mod tests {
             params_schema: None,
             response_schemas: vec![],
         }];
-        let app = aw_test::init_service(build_test_app(routes)).await;
+        let (state, vm_rx) = build_test_app_state_with_vm();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fake_vm = spawn_fake_vm(vm_rx, Arc::clone(&hits));
+        let app = aw_test::init_service(build_prod_test_app_with_state(routes, state)).await;
 
         let req = aw_test::TestRequest::post()
             .uri("/users")
+            .insert_header(("Content-Type", "application/json"))
             .set_payload(br#"{"name":"ada"}"#.to_vec())
             .to_request();
         let resp = aw_test::call_service(&app, req).await;
         assert_eq!(resp.status(), 200);
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "valid request must reach the VM"
+        );
 
         let req = aw_test::TestRequest::post()
             .uri("/users")
+            .insert_header(("Content-Type", "application/json"))
             .set_payload(br#"{"name":""}"#.to_vec())
             .to_request();
         let resp = aw_test::call_service(&app, req).await;
@@ -1655,6 +1838,13 @@ mod tests {
         assert_eq!(body["error"], "validation failed");
         let details = body["details"].as_array().expect("details array");
         assert_ne!(details.len(), 0, "details must not be empty");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "invalid request must not reach the VM"
+        );
+
+        fake_vm.abort();
     }
 
     #[test]
@@ -2050,6 +2240,381 @@ mod tests {
         assert_eq!(body, "index");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_route_limiter_check_cap_rejects_only_new_keys() {
+        // At the tracked-key cap, a new key is rejected without
+        // being inserted, while tracked keys keep counting against
+        // their own quota instead of being denied outright.
+        let limiter = build_route_limiter(2, 60);
+        let known: dashmap::DashMap<String, std::time::Instant> = dashmap::DashMap::new();
+        let check = |key: &str| route_limiter_check(&limiter, &known, key, 2, 60, true);
+
+        assert_eq!(check("a"), RouteLimiterCheck::Allowed);
+        assert_eq!(check("b"), RouteLimiterCheck::Allowed);
+        // Two keys tracked, at the cap: a new key is rejected...
+        assert_eq!(check("c"), RouteLimiterCheck::CapacityExceeded);
+        assert_eq!(known.len(), 2, "rejected new key must not be tracked");
+        assert_eq!(limiter.len(), 2, "rejected new key must not be inserted");
+        // ...while a tracked key still gets its quota check: its
+        // second request is allowed and its third hits the quota.
+        assert_eq!(check("a"), RouteLimiterCheck::Allowed);
+        assert_eq!(check("a"), RouteLimiterCheck::QuotaExceeded);
+        assert_eq!(check("b"), RouteLimiterCheck::Allowed);
+        assert_eq!(check("c"), RouteLimiterCheck::CapacityExceeded);
+    }
+
+    #[test]
+    fn test_build_route_metas_propagates_middleware_to_later_routes() {
+        // Middleware attaches by handler name, so a route registered
+        // after the attachment (starting with empty lists) must
+        // still run it. Other handlers are unaffected.
+        let routes = [
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/a".into(),
+                handler_name: "shared".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec!["auth".into()],
+                after_middleware: vec!["log".into()],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/b".into(),
+                handler_name: "shared".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/c".into(),
+                handler_name: "other".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+        ];
+        let metas = build_route_metas(&routes).expect("test routes have valid schemas");
+        assert_eq!(metas[0].before_middleware, vec!["auth"]);
+        assert_eq!(
+            metas[1].before_middleware,
+            vec!["auth"],
+            "later route with the same handler must run the attachment"
+        );
+        assert_eq!(metas[1].after_middleware, vec!["log"]);
+        assert!(
+            metas[2].before_middleware.is_empty() && metas[2].after_middleware.is_empty(),
+            "a different handler must not inherit the attachments"
+        );
+    }
+
+    #[test]
+    fn test_params_schema_combination_cap_boundary_and_duplicates() {
+        // Exactly at the cap still validates; one distinct value
+        // past it fails closed; repeats of one value collapse to a
+        // single candidate and never trip the cap.
+        let meta = meta_with_params_schema(r#"{"type":"object"}"#);
+        let path = HashMap::new();
+
+        let at: Vec<String> = (0..256).map(|i| i.to_string()).collect();
+        let at_refs: Vec<&str> = at.iter().map(String::as_str).collect();
+        assert_params_pass(&meta, &path, &[("x", &at_refs[..])]);
+
+        let over: Vec<String> = (0..257).map(|i| i.to_string()).collect();
+        let over_refs: Vec<&str> = over.iter().map(String::as_str).collect();
+        let errors = params_errors(&meta, &path, &[("x", &over_refs[..])]);
+        assert!(
+            errors.iter().any(|e| e.contains("too many")),
+            "257 distinct values must fail closed: {errors:?}"
+        );
+
+        let repeats: Vec<&str> = vec!["0"; 300];
+        assert_params_pass(&meta, &path, &[("x", &repeats[..])]);
+    }
+
+    #[actix_web::test]
+    async fn test_shared_handler_routes_have_separate_rate_budgets() {
+        // Contract: the per-route limiter is keyed by client IP
+        // inside each route's own limiter, so two routes sharing a
+        // handler each get the full configured budget. Exhausting
+        // one route must not throttle the other.
+        let routes = vec![
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/a".into(),
+                handler_name: "shared".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: Some((2, 60)),
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/b".into(),
+                handler_name: "shared".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: Some((2, 60)),
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+        ];
+        let app = aw_test::init_service(build_test_app(routes)).await;
+
+        for uri in ["/a", "/a"] {
+            let req = aw_test::TestRequest::get().uri(uri).to_request();
+            let resp = aw_test::call_service(&app, req).await;
+            assert_eq!(resp.status(), 200, "{uri} within its budget");
+        }
+        let req = aw_test::TestRequest::get().uri("/a").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 429, "/a exhausted its own budget");
+
+        for uri in ["/b", "/b"] {
+            let req = aw_test::TestRequest::get().uri(uri).to_request();
+            let resp = aw_test::call_service(&app, req).await;
+            assert_eq!(
+                resp.status(),
+                200,
+                "{uri} has its own budget despite the shared handler"
+            );
+        }
+        let req = aw_test::TestRequest::get().uri("/b").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 429, "/b exhausted its own budget");
+    }
+
+    #[actix_web::test]
+    async fn test_root_static_mount_does_not_shadow_framework_endpoints() {
+        use super::super::test_support::build_test_app_state;
+        use actix_web::App;
+
+        let dir =
+            std::env::temp_dir().join(format!("bolt-root-static-openapi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file.txt"), "hello").unwrap();
+        std::fs::write(dir.join("index.html"), "index").unwrap();
+
+        let static_routes = vec![StaticRoute {
+            url_path: "/".into(),
+            dir_path: dir.to_string_lossy().into_owned(),
+        }];
+        let spec = Some(
+            r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},"paths":{}}"#.to_string(),
+        );
+        let state_data = web::Data::new(build_test_app_state());
+        let app = aw_test::init_service(build_route_app(
+            App::new().app_data(state_data),
+            &[],
+            &[],
+            &[],
+            &[],
+            &static_routes,
+            &spec,
+        ))
+        .await;
+
+        let req = aw_test::TestRequest::get()
+            .uri("/openapi.json")
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "the spec must win over the root static wildcard"
+        );
+        let body = aw_test::read_body(resp).await;
+        assert!(String::from_utf8_lossy(&body).contains("openapi"));
+
+        let req = aw_test::TestRequest::get().uri("/docs").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 302, "the docs redirect must win too");
+
+        let req = aw_test::TestRequest::get().uri("/file.txt").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "the wildcard still serves files");
+        let body = aw_test::read_body(resp).await;
+        assert_eq!(body, "hello");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[actix_web::test]
+    async fn test_static_mount_decodes_encoded_file_names() {
+        use super::super::test_support::build_test_app_state;
+        use actix_web::App;
+
+        let dir = std::env::temp_dir().join(format!("bolt-static-decode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a+b.txt"), "plus").unwrap();
+        std::fs::write(dir.join(".hidden"), "secret").unwrap();
+        std::fs::write(dir.join("file.txt"), "hello").unwrap();
+
+        let static_routes = vec![StaticRoute {
+            url_path: "/".into(),
+            dir_path: dir.to_string_lossy().into_owned(),
+        }];
+        let state_data = web::Data::new(build_test_app_state());
+        let app = aw_test::init_service(build_route_app(
+            App::new().app_data(state_data),
+            &[],
+            &[],
+            &[],
+            &[],
+            &static_routes,
+            &None,
+        ))
+        .await;
+
+        // The router leaves %2B undecoded in captures; the handler
+        // decodes it, so the file with a literal '+' is served.
+        let req = aw_test::TestRequest::get().uri("/a%2Bb.txt").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "encoded plus must resolve to the file");
+        let body = aw_test::read_body(resp).await;
+        assert_eq!(body, "plus");
+
+        // An encoded leading dot is still a dotfile after decoding.
+        let req = aw_test::TestRequest::get().uri("/%2Ehidden").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 404, "encoded dotfile must stay hidden");
+
+        // An encoded traversal segment is rejected after decoding.
+        let req = aw_test::TestRequest::get()
+            .uri("/..%2Ffile.txt")
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 404, "encoded traversal must be rejected");
+
+        let req = aw_test::TestRequest::get().uri("/file.txt").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "plain names still serve");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[actix_web::test]
+    async fn test_deferred_routes_keep_registration_order_without_openapi() {
+        use super::super::test_support::build_test_app_state;
+        use actix_web::App;
+
+        // `/{id}` is registered first and can match `/users`; its
+        // constraint makes the match observable: when `/{id}` wins,
+        // the request fails the constraint with a 400 before any
+        // handler runs. When `/users` wins, the request reaches
+        // the (absent) VM and the test pipeline answers 503.
+        let routes = vec![
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/{id}".into(),
+                handler_name: "by_id".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![("id".into(), r"^\d+$".into())],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/users".into(),
+                handler_name: "users".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+        ];
+        let metas = build_route_metas(&routes).expect("test routes have valid schemas");
+
+        // No spec: no framework endpoints to protect, so `/{id}`
+        // keeps its earlier registration position and wins.
+        let state_data = web::Data::new(build_test_app_state());
+        let app = aw_test::init_service(build_route_app(
+            App::new().app_data(state_data),
+            &routes,
+            &metas,
+            &[],
+            &[],
+            &[],
+            &None,
+        ))
+        .await;
+        let req = aw_test::TestRequest::get().uri("/users").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            400,
+            "without a spec the earlier parameter route must win /users"
+        );
+
+        // With a spec: `/{id}` is deferred behind `/users`, so the
+        // exact route wins and the request proceeds past routing.
+        let spec = Some(
+            r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},"paths":{}}"#.to_string(),
+        );
+        let state_data = web::Data::new(build_test_app_state());
+        let app = aw_test::init_service(build_route_app(
+            App::new().app_data(state_data),
+            &routes,
+            &metas,
+            &[],
+            &[],
+            &[],
+            &spec,
+        ))
+        .await;
+        let req = aw_test::TestRequest::get().uri("/users").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            503,
+            "with a spec the exact route must win /users"
+        );
+        let req = aw_test::TestRequest::get().uri("/123").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            503,
+            "the deferred route still serves numeric ids"
+        );
     }
 
     #[test]

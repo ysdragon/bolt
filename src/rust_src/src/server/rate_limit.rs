@@ -56,7 +56,14 @@ impl IpRateEntry {
             } else {
                 (ws, cnt.saturating_add(1))
             };
-            let next = (nws << 32) | (ncnt & 0xFFFF_FFFF);
+            // Clamp the stored count at the 32-bit ceiling instead of
+            // masking it: masking wrapped a saturated count back to
+            // zero, which readmitted the client inside the same
+            // window. Admission below still uses the unclamped
+            // `ncnt`, so the saturating request itself is denied
+            // whenever the limit is below the ceiling.
+            let stored = ncnt.min(u64::from(u32::MAX));
+            let next = (nws << 32) | stored;
             if self
                 .state
                 .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
@@ -476,6 +483,32 @@ mod tests {
         // window is allowed, the third hits its own limit.
         assert!(check_rate_limit_in(&map, 2, "cap-a", 1000, 60, 2));
         assert!(!check_rate_limit_in(&map, 2, "cap-a", 1000, 60, 2));
+    }
+
+    #[test]
+    fn test_packed_state_count_clamps_instead_of_wrapping() {
+        // A saturated count must stay saturated: masking it back to
+        // zero would readmit the client inside the same window.
+        let e = IpRateEntry::new(1000);
+        e.state
+            .store((1000u64 << 32) | u64::from(u32::MAX), Ordering::SeqCst);
+        let max = u64::from(u32::MAX);
+        assert!(
+            !e.check_and_count(1000, 60, max),
+            "the request past the ceiling is denied"
+        );
+        assert_eq!(
+            e.state.load(Ordering::SeqCst) & 0xFFFF_FFFF,
+            u64::from(u32::MAX),
+            "stored count clamps at the ceiling instead of wrapping to zero"
+        );
+        assert!(
+            !e.check_and_count(1001, 60, max),
+            "still denied later in the same window"
+        );
+        // Window rollover still resets the count.
+        assert!(e.check_and_count(1061, 60, max));
+        assert_eq!(e.state.load(Ordering::SeqCst) & 0xFFFF_FFFF, 1);
     }
 
     #[test]

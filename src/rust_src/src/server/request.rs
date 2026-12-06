@@ -34,9 +34,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use super::{
-    AppState, HttpServer, MAX_LIMITER_KEYS, PendingResponse, ResponseBody, RouteMeta, UploadedFile,
-    VmWork, build_route_limiter, check_route_constraints, is_ip_allowed, rate_limit_key,
-    validate_route_schemas,
+    AppState, HttpServer, MAX_LIMITER_KEYS, PendingResponse, ResponseBody, RouteLimiterCheck,
+    RouteMeta, UploadedFile, VmWork, build_route_limiter, check_route_constraints, is_ip_allowed,
+    rate_limit_key, route_limiter_check, validate_route_schemas,
 };
 use crate::HTTP_SERVER_TYPE;
 
@@ -360,6 +360,10 @@ pub(crate) fn parse_client_ip(client_ip_str: &str) -> std::net::IpAddr {
 
 static REQUEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Amortizes the per-route limiter stale-key sweep across requests
+/// (see the rate-limit step in `handle_request`).
+static LIMITER_SWEEP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Hex chars taken from the high 64 bits of a `UUIDv4` (48 bits of entropy;
 /// the version nibble sits at hex index 12, so all 12 chars are random).
 const REQUEST_TAG_HEX_CHARS: usize = 12;
@@ -406,7 +410,22 @@ const BLOCKED_RESPONSE_HEADERS: &[&str] = &[
     "connection",
     "host",
     "upgrade",
+    // Reserved for the generated request id: handler-supplied
+    // values are dropped in both response branches so an app
+    // header cannot replace the id the framework issued (and
+    // logged) for this request. Setting it to the same generated
+    // value, as some apps do, stays a no-op.
+    "x-request-id",
 ];
+
+/// True when a handler-supplied response header must not be copied
+/// onto the wire response. Header names compare case-insensitively,
+/// matching HTTP semantics.
+fn is_blocked_response_header(key: &str) -> bool {
+    BLOCKED_RESPONSE_HEADERS
+        .iter()
+        .any(|blocked| key.eq_ignore_ascii_case(blocked))
+}
 
 #[expect(
     clippy::too_many_lines,
@@ -474,35 +493,35 @@ pub(crate) async fn handle_request(
             .limiter
             .get_or_init(|| build_route_limiter(max_req, window_secs));
         let key = rate_limit_key(&client_ip_str);
-        if limiter.len() >= MAX_LIMITER_KEYS {
-            // retain_recent is an O(n) sweep over
-            // every key; amortize it so a flood of new keys at the cap
-            // cannot force a full scan per request.
-            static LIMITER_SWEEP_COUNTER: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
-            if LIMITER_SWEEP_COUNTER
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                .is_multiple_of(64)
-            {
-                limiter.retain_recent();
+        // The stale-key sweep is an O(n) scan over every key;
+        // amortize it so a flood of new keys at the cap cannot
+        // force a full scan per request.
+        let allow_sweep = LIMITER_SWEEP_COUNTER
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .is_multiple_of(64);
+        // The cap rejects only keys the limiter does not track
+        // yet; tracked clients keep their quota check at the cap
+        // instead of being denied outright.
+        match route_limiter_check(
+            limiter,
+            &meta.limiter_keys,
+            &key,
+            MAX_LIMITER_KEYS,
+            window_secs,
+            allow_sweep,
+        ) {
+            RouteLimiterCheck::Allowed => {}
+            RouteLimiterCheck::QuotaExceeded => {
+                return HttpResponse::TooManyRequests()
+                    .insert_header(("X-Request-Id", request_id_str.clone()))
+                    .body("Too Many Requests");
             }
-            if limiter.len() >= MAX_LIMITER_KEYS {
+            RouteLimiterCheck::CapacityExceeded => {
                 return HttpResponse::TooManyRequests()
                     .insert_header(("X-Request-Id", request_id_str.clone()))
                     .insert_header(("Retry-After", window_secs.max(1).to_string()))
                     .body("Too Many Requests");
             }
-        }
-        let allowed = match key {
-            // `Borrowed` means the key is `client_ip_str` itself; reuse it
-            // instead of allocating a second `String` per request.
-            Cow::Borrowed(_) => limiter.check_key(&client_ip_str).is_ok(),
-            Cow::Owned(ref masked) => limiter.check_key(masked).is_ok(),
-        };
-        if !allowed {
-            return HttpResponse::TooManyRequests()
-                .insert_header(("X-Request-Id", request_id_str.clone()))
-                .body("Too Many Requests");
         }
     }
 
@@ -763,7 +782,7 @@ pub(crate) async fn handle_request(
     // - `ChannelDown`: the VM side is gone (server not running / crashed),
     // - outer `Err`: the deadline elapsed (enqueue OR response wait).
     let outcome = tokio::time::timeout(Duration::from_millis(state.request_timeout_ms), async {
-        if state.vm_tx.send(vm_req).await.is_err() {
+        if state.vm_http_tx.send(vm_req).await.is_err() {
             return VmOutcome::ChannelDown;
         }
         VmOutcome::Done(response_rx.await.unwrap_or(None))
@@ -848,10 +867,7 @@ pub(crate) async fn handle_request(
                 builder.insert_header(("X-Request-Id", request_id_str.clone()));
 
                 for (key, value) in headers {
-                    if BLOCKED_RESPONSE_HEADERS
-                        .iter()
-                        .any(|blocked| key.eq_ignore_ascii_case(blocked))
-                    {
+                    if is_blocked_response_header(&key) {
                         continue;
                     }
                     // Drop invalid handler-supplied header names/values rather
@@ -887,10 +903,7 @@ pub(crate) async fn handle_request(
                     }
 
                     for (key, value) in headers {
-                        if BLOCKED_RESPONSE_HEADERS
-                            .iter()
-                            .any(|blocked| key.eq_ignore_ascii_case(blocked))
-                        {
+                        if is_blocked_response_header(&key) {
                             continue;
                         }
                         if let (Ok(k), Ok(v)) = (
@@ -1290,6 +1303,20 @@ mod tests {
     };
     use super::*;
     use actix_web::test as aw_test;
+
+    #[test]
+    fn test_blocked_response_headers_reserve_request_id() {
+        // The generated request id is reserved in the filter both
+        // response branches share, so a handler-supplied value in
+        // any casing cannot replace it on the wire.
+        assert!(is_blocked_response_header("X-Request-Id"));
+        assert!(is_blocked_response_header("x-request-id"));
+        assert!(is_blocked_response_header("X-REQUEST-ID"));
+        assert!(is_blocked_response_header("Content-Length"));
+        assert!(is_blocked_response_header("transfer-encoding"));
+        assert!(!is_blocked_response_header("X-Custom"));
+        assert!(!is_blocked_response_header("ETag"));
+    }
 
     #[test]
     fn test_xrealip_must_parse() {

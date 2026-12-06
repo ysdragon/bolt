@@ -567,6 +567,18 @@ mod tests {
             .to_request();
         let resp = aw_test::call_service(&app, req).await;
         assert_eq!(resp.status(), 429, "second rapid subscription limited");
+        drop(resp);
+
+        // A different peer has its own limiter bucket, so its first
+        // subscription is admitted even while the first peer is
+        // limited.
+        let other_peer: std::net::SocketAddr = "203.0.113.10:40000".parse().expect("peer addr");
+        let req = aw_test::TestRequest::get()
+            .uri("/events")
+            .peer_addr(other_peer)
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "different peer admitted");
         // Limiter state is restored by the drop guard above.
     }
 

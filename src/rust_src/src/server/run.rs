@@ -50,8 +50,8 @@ use std::time::Duration;
 
 use super::{
     AppState, BoltCacheExpiry, CorsConfig, HttpServer, JobRegistry, MAX_LIMITER_KEYS,
-    PendingResponse, RequestContext, ResponseBody, RouteDefinition, RouteMeta, SseEvent,
-    SseRouteDefinition, StaticRoute, TlsConfig, VmPtr, WsEventContext, WsOutMessage,
+    PendingResponse, RequestContext, ResponseBody, RouteDefinition, RouteMeta, ServerLifecycle,
+    SseEvent, SseRouteDefinition, StaticRoute, TlsConfig, VmPtr, WsEventContext, WsOutMessage,
     WsRouteDefinition, build_route_app, build_route_metas, docs_ip_guard, parse_proxy_networks,
     valid_port,
 };
@@ -87,9 +87,13 @@ pub(crate) enum VmWork {
     Shutdown,
 }
 
-// SAFETY: All fields in VmWork (RequestContext, String, oneshot::Sender) are already Send.
-// This impl is technically redundant but ensures the compiler accepts cross-thread dispatch.
-unsafe impl Send for VmWork {}
+// VmWork is Send by inference: every field (RequestContext, RouteMeta,
+// oneshot senders, strings) is already Send, so no manual impl is needed.
+// This compile-time check keeps that true if a field changes.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<VmWork>();
+};
 
 /// Upper bound for Actix's request-read timeout. The handler timeout is
 /// separately configurable, but letting the read timeout grow to a year
@@ -105,63 +109,91 @@ const MAX_CLIENT_REQUEST_TIMEOUT_MS: u64 = 60_000;
 const VM_DRAIN_CAP: usize = 256;
 
 /// Most WebSocket and job items held in `ws_backlog` between VM loop
-/// iterations. One iteration receives up to [`VM_DRAIN_CAP`] items
-/// but dispatches only a few backlog items, so without this bound
-/// sustained WebSocket input would move items out of the bounded
-/// channel into an unbounded queue and bypass its backpressure.
-/// At the bound the drain stops and items stay in the channel,
-/// where senders see the channel fill instead.
+/// iterations. One iteration dispatches only a few backlog items,
+/// so without this bound sustained WebSocket input would move
+/// items out of the bounded deferred channel into an unbounded
+/// queue and bypass its backpressure. At the bound the deferred
+/// drain stops and items stay in the deferred channel, where
+/// senders see that channel fill instead. HTTP work travels on its
+/// own channel, so a full backlog can never delay collecting it.
 const WS_BACKLOG_CAP: usize = 256;
 
-/// Collect one batch of VM work: HTTP items form the batch, WebSocket
-/// and job items wait in `ws_backlog` for their per-iteration budget.
-/// Blocks for the first item only when the backlog is empty, then
-/// drains without blocking up to [`VM_DRAIN_CAP`] receives in total,
-/// stopping early once `ws_backlog` reaches [`WS_BACKLOG_CAP`].
-/// Returns `None` when the channel is closed and nothing was
+/// Collect one batch of VM work from the two bounded channels: HTTP
+/// items form the batch, WebSocket and job items wait in
+/// `ws_backlog` for their per-iteration budget. The HTTP channel is
+/// drained every iteration regardless of backlog state, so deferred
+/// work can never queue ahead of HTTP requests. When both channels
+/// are empty and the backlog is empty, this waits (polling briefly,
+/// since a blocking receive can only wait on one channel) until
+/// work arrives, a shutdown signal lands, or both channels close.
+/// Returns `None` when both channels are closed and nothing was
 /// collected. The boolean reports a shutdown signal: draining stops
 /// there, the caller still dispatches what was collected, and then
 /// exits its loop.
 fn collect_vm_work(
-    vm_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
+    http_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
+    deferred_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
     ws_backlog: &mut VecDeque<VmWork>,
 ) -> Option<(Vec<VmWork>, bool)> {
+    use tokio::sync::mpsc::error::TryRecvError;
+
     let mut http_batch: Vec<VmWork> = Vec::new();
-    let mut received = 0usize;
-
-    if ws_backlog.is_empty() {
-        match vm_rx.blocking_recv() {
-            Some(VmWork::Shutdown) => return Some((http_batch, true)),
-            Some(http @ VmWork::Http { .. }) => http_batch.push(http),
-            Some(ws @ VmWork::WsEvent { .. }) => ws_backlog.push_back(ws),
-            Some(job @ VmWork::Job { .. }) => ws_backlog.push_back(job),
-            None => return None,
-        }
-        received = 1;
-    }
-
     let mut shutdown = false;
-    while received < VM_DRAIN_CAP {
-        // A full backlog stops the drain: further items stay in
-        // the channel, so producers meet the channel bound
-        // instead of an ever-growing queue on this side.
-        if ws_backlog.len() >= WS_BACKLOG_CAP {
-            break;
-        }
-        match vm_rx.try_recv() {
-            Ok(VmWork::Shutdown) => {
-                shutdown = true;
-                break;
-            }
-            Ok(http @ VmWork::Http { .. }) => http_batch.push(http),
-            Ok(ws @ VmWork::WsEvent { .. }) => ws_backlog.push_back(ws),
-            Ok(job @ VmWork::Job { .. }) => ws_backlog.push_back(job),
-            Err(_) => break,
-        }
-        received += 1;
-    }
+    let mut http_closed = false;
+    let mut deferred_closed = false;
 
-    Some((http_batch, shutdown))
+    loop {
+        // HTTP first, every iteration, up to the batch cap. A
+        // shutdown signal stops all further draining.
+        while http_batch.len() < VM_DRAIN_CAP && !shutdown {
+            match http_rx.try_recv() {
+                Ok(VmWork::Shutdown) => shutdown = true,
+                Ok(http @ VmWork::Http { .. }) => http_batch.push(http),
+                // Deferred kinds never travel on this channel in
+                // practice; route them to the backlog if one does.
+                Ok(other) => {
+                    if ws_backlog.len() < WS_BACKLOG_CAP {
+                        ws_backlog.push_back(other);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    http_closed = true;
+                    break;
+                }
+            }
+        }
+
+        // Deferred work fills the backlog only up to its bound;
+        // the rest stays in the deferred channel as backpressure.
+        while ws_backlog.len() < WS_BACKLOG_CAP && !shutdown {
+            match deferred_rx.try_recv() {
+                Ok(VmWork::Shutdown) => shutdown = true,
+                Ok(http @ VmWork::Http { .. }) => {
+                    if http_batch.len() < VM_DRAIN_CAP {
+                        http_batch.push(http);
+                    }
+                }
+                Ok(other) => ws_backlog.push_back(other),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    deferred_closed = true;
+                    break;
+                }
+            }
+        }
+
+        if shutdown || !http_batch.is_empty() || !ws_backlog.is_empty() {
+            return Some((http_batch, shutdown));
+        }
+        if http_closed && deferred_closed {
+            return None;
+        }
+        // Nothing to do yet: wait briefly and poll again. A
+        // blocking receive can only wait on a single channel, and
+        // work may arrive on either one.
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn client_request_timeout_ms(request_timeout_ms: u64) -> u64 {
@@ -181,6 +213,13 @@ bolt_func!(bolt_new, |p| {
 
     ring_ret_cpointer!(p, ptr, HTTP_SERVER_TYPE);
 });
+
+/// True only when the server is fully idle: not listening and not
+/// mid-teardown. Freeing in any other state would drop state the
+/// listener or the VM thread join still touches.
+fn lifecycle_allows_free(state: ServerLifecycle) -> bool {
+    matches!(state, ServerLifecycle::Idle)
+}
 
 /// Releases the boxed `HttpServer`. Only valid after `bolt_listen`
 /// has returned; the handle is unusable afterwards. Call exactly once.
@@ -205,15 +244,25 @@ bolt_func!(bolt_free, |p| {
         return;
     }
 
-    // Refuse to free a running server: that would be use-after-free.
+    // Refuse to free a server that is running or still tearing
+    // down: that would be use-after-free. The lifecycle state, not
+    // the running flag, decides: the flag clears when shutdown is
+    // requested, but teardown and the VM thread join finish later.
     // SAFETY: ptr is a live HttpServer cpointer (null-checked above); this
     // read runs on the Ring VM thread like every ring_func body.
-    let running = unsafe {
+    let lifecycle = unsafe {
         let server = &*(ptr.cast::<HttpServer>());
-        *server.running.lock()
+        *server.lifecycle.lock()
     };
-    if running {
-        ring_error!(p, "bolt_free: server is still running; stop it first");
+    if !lifecycle_allows_free(lifecycle) {
+        if matches!(lifecycle, ServerLifecycle::Stopping) {
+            ring_error!(
+                p,
+                "bolt_free: server is still stopping; wait for listen to return"
+            );
+        } else {
+            ring_error!(p, "bolt_free: server is still running; stop it first");
+        }
         return;
     }
 
@@ -258,7 +307,9 @@ bolt_func!(bolt_listen, |p| {
     // SAFETY: `ptr` is a validated, non-null HttpServer cpointer and the read
     // happens on the single Ring VM thread with no live mutable alias.
     let already_running = unsafe { *(*ptr.cast::<HttpServer>()).running.lock() };
-    if already_running {
+    // SAFETY: same validated cpointer and thread as above.
+    let lifecycle = unsafe { *(*ptr.cast::<HttpServer>()).lifecycle.lock() };
+    if already_running || !matches!(lifecycle, ServerLifecycle::Idle) {
         ring_error!(p, "bolt_listen: server is already running");
         return;
     }
@@ -305,6 +356,7 @@ bolt_func!(bolt_listen, |p| {
         current_request,
         current_response,
         running,
+        lifecycle,
         openapi_spec,
         body_size_limit,
         ws_connection_count,
@@ -334,6 +386,7 @@ bolt_func!(bolt_listen, |p| {
         let server = &mut *ptr.cast::<HttpServer>();
         server.port = port;
         *server.running.lock() = true;
+        *server.lifecycle.lock() = ServerLifecycle::Running;
 
         let host = server.host.clone();
         let routes = server.routes.clone();
@@ -363,6 +416,7 @@ bolt_func!(bolt_listen, |p| {
         let current_request = Arc::clone(&server.current_request);
         let current_response = Arc::clone(&server.current_response);
         let running = Arc::clone(&server.running);
+        let lifecycle = Arc::clone(&server.lifecycle);
         let openapi_spec = if server.openapi_enabled {
             Some(super::openapi::generate_openapi_spec(
                 &routes,
@@ -447,6 +501,7 @@ bolt_func!(bolt_listen, |p| {
             current_request,
             current_response,
             running,
+            lifecycle,
             openapi_spec,
             body_size_limit,
             ws_connection_count,
@@ -506,6 +561,7 @@ bolt_func!(bolt_listen, |p| {
             current_request,
             current_response,
             running,
+            lifecycle,
             openapi_spec,
             body_size_limit,
             ip_whitelist,
@@ -641,6 +697,32 @@ fn should_run_error_handler(resp: &Option<PendingResponse>) -> bool {
     resp.is_none()
 }
 
+/// Drop a partial response when dispatch raised a VM error.
+///
+/// Headers or a body set before the error belong to a request that
+/// failed as a whole, so they are discarded rather than sent, and
+/// without a replacement the caller produces the 500. A response
+/// set while the error flag was active stands: Ring runs the error
+/// handler during the failing callback and then resumes the
+/// handler after the error line, so a response set by the error
+/// handler or by resumed handler code is a deliberate recovery
+/// response, not a partial one. Locked rejection responses also
+/// stand, as do all responses from a dispatch that finished
+/// without error, header-only ones included.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the single bool is the dispatch error outcome being applied"
+)]
+fn discard_response_on_vm_error(
+    vm_error: bool,
+    response: Option<PendingResponse>,
+) -> Option<PendingResponse> {
+    match response {
+        Some(r) if vm_error && !r.after_error && !r.locked => None,
+        other => other,
+    }
+}
+
 /// True while a VM thread owns the VM: a server is listening or a
 /// previous VM thread handle is still stored. `bolt_listen` checks
 /// this process-wide state before the per-server running flag so a
@@ -693,6 +775,7 @@ async fn run_server(
     current_request: Arc<Mutex<Option<RequestContext>>>,
     current_response: Arc<Mutex<Option<PendingResponse>>>,
     running: Arc<Mutex<bool>>,
+    lifecycle: Arc<Mutex<ServerLifecycle>>,
     openapi_spec: Option<String>,
     body_size_limit: Arc<std::sync::atomic::AtomicUsize>,
     ip_whitelist: Vec<IpNetwork>,
@@ -742,6 +825,7 @@ async fn run_server(
         Err(message) => {
             eprintln!("[bolt] {message}");
             *running.lock() = false;
+            *lifecycle.lock() = ServerLifecycle::Idle;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 message,
@@ -749,9 +833,15 @@ async fn run_server(
         }
     };
 
-    let (vm_tx, mut vm_rx) = tokio::sync::mpsc::channel::<VmWork>(VM_DRAIN_CAP);
+    // Separate bounded queues: HTTP requests never wait behind
+    // deferred WebSocket or job work, and each side meets its own
+    // channel bound under flood.
+    let (vm_http_tx, mut vm_http_rx) = tokio::sync::mpsc::channel::<VmWork>(VM_DRAIN_CAP);
+    let (vm_deferred_tx, mut vm_deferred_rx) = tokio::sync::mpsc::channel::<VmWork>(VM_DRAIN_CAP);
     // Dedicated sender for the teardown signal; outlives AppState.
-    let vm_tx_shutdown = vm_tx.clone();
+    // Shutdown rides the HTTP channel, which the VM drains fully
+    // every iteration, so it cannot be stuck behind deferred work.
+    let vm_tx_shutdown = vm_http_tx.clone();
     let vm_thread_handle = {
         let current_request = Arc::clone(&current_request);
         let current_response = Arc::clone(&current_response);
@@ -770,9 +860,11 @@ async fn run_server(
                 let mut ws_backlog: VecDeque<VmWork> = VecDeque::new();
 
                 'vm_loop: loop {
-                    let Some((http_batch, shutdown)) =
-                        collect_vm_work(&mut vm_rx, &mut ws_backlog)
-                    else {
+                    let Some((http_batch, shutdown)) = collect_vm_work(
+                        &mut vm_http_rx,
+                        &mut vm_deferred_rx,
+                        &mut ws_backlog,
+                    ) else {
                         break 'vm_loop;
                     };
 
@@ -816,11 +908,18 @@ async fn run_server(
                                     // Route metadata arrives with the work item:
                                     // no scan of all routes on the VM thread.
                                     let mut aborted = false;
+                                    // Set when any callback raised a VM
+                                    // error, as opposed to aborting by
+                                    // producing a response: an error
+                                    // discards the partial response
+                                    // below, a produced response stands.
+                                    let mut vm_error = false;
 
                                     for bh in &before_handlers {
                                         call_vm_function(vm_ptr, bh);
                                         if vm_error_active(vm_ptr) {
                                             aborted = true;
+                                            vm_error = true;
                                             break;
                                         }
                                         {
@@ -839,6 +938,7 @@ async fn run_server(
                                             call_vm_function(vm_ptr, bh);
                                             if vm_error_active(vm_ptr) {
                                                 aborted = true;
+                                                vm_error = true;
                                                 break;
                                             }
                                             {
@@ -857,6 +957,7 @@ async fn run_server(
                                         call_vm_function(vm_ptr, handler_name);
                                         if vm_error_active(vm_ptr) {
                                             aborted = true;
+                                            vm_error = true;
                                         }
                                     }
 
@@ -865,6 +966,7 @@ async fn run_server(
                                             call_vm_function(vm_ptr, ah);
                                             if vm_error_active(vm_ptr) {
                                                 aborted = true;
+                                                vm_error = true;
                                                 break;
                                             }
                                         }
@@ -872,15 +974,31 @@ async fn run_server(
                                             for ah in &after_handlers {
                                                 call_vm_function(vm_ptr, ah);
                                                 if vm_error_active(vm_ptr) {
+                                                    vm_error = true;
                                                     break;
                                                 }
                                             }
                                         }
                                     }
 
-                                    let mut response = current_response.lock().take();
+                                    let mut response = discard_response_on_vm_error(
+                                        vm_error,
+                                        current_response.lock().take(),
+                                    );
 
-                                    if should_run_error_handler(&response)
+                                    // When dispatch raised a VM error, Ring
+                                    // already ran the error handler during
+                                    // the failing callback (the VM calls
+                                    // ringvm_errorhandler, which invokes
+                                    // the registered handler and then
+                                    // resumes execution). Calling it again
+                                    // here would fire its side effects a
+                                    // second time for the same request, so
+                                    // this fallback only covers dispatches
+                                    // that produced no response and no
+                                    // error.
+                                    if !vm_error
+                                        && should_run_error_handler(&response)
                                         && let Some(ref eh) = error_handler_for_vm
                                     {
                                         call_vm_function(vm_ptr, eh);
@@ -903,6 +1021,8 @@ async fn run_server(
                                     cookies: Vec::new(),
                                     body: ResponseBody::Bytes(b"Internal Server Error".to_vec()),
                                     only_headers: false,
+                                    locked: false,
+                                    after_error: false,
                                 }));
                             }
                         }
@@ -1137,6 +1257,7 @@ async fn run_server(
                 // join. Restore the flags bolt_listen set so the
                 // caller can retry instead of seeing a stuck server.
                 *running.lock() = false;
+                *lifecycle.lock() = ServerLifecycle::Idle;
                 super::SERVER_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
                 return Err(e);
             }
@@ -1152,11 +1273,12 @@ async fn run_server(
         // Start timers for jobs registered before listen; jobs added at
         // runtime spawn through the stored handle and channel.
         let runtime_handle = tokio::runtime::Handle::current();
-        job_registry.attach(&runtime_handle, &vm_tx);
+        job_registry.attach(&runtime_handle, &vm_deferred_tx);
 
         let state = AppState {
             sse_broadcast_channels,
-            vm_tx,
+            vm_http_tx,
+            vm_deferred_tx,
             ws_broadcast_tx,
             ws_clients,
             ws_abort_signals,
@@ -1195,6 +1317,15 @@ async fn run_server(
                 for meta in limiters_clone.iter() {
                     if let Some(limiter) = meta.limiter.get() {
                         limiter.retain_recent();
+                        // Keep the tracked-key mirror in step with
+                        // the limiter sweep so pruned keys do not
+                        // hold cap slots in the mirror forever.
+                        if let Some((_, window_secs)) = meta.rate_limit {
+                            let window = Duration::from_secs(window_secs.max(1));
+                            let now = std::time::Instant::now();
+                            meta.limiter_keys
+                                .retain(|_, seen| now.duration_since(*seen) < window);
+                        }
                         if limiter.len() > MAX_LIMITER_KEYS {
                             eprintln!(
                                 "[bolt] Rate limiter for '{}' has {} keys (cap {}), consider tightening window",
@@ -1305,6 +1436,7 @@ async fn run_server(
         let addr = format!("{host}:{port}");
 
         let running_for_signal = Arc::clone(&running);
+        let lifecycle_for_signal = Arc::clone(&lifecycle);
 
         let shutdown_future = async move {
             #[cfg(unix)]
@@ -1332,6 +1464,9 @@ async fn run_server(
                 }
             }
             *running_for_signal.lock() = false;
+            // Teardown starts now but finishes later, after the
+            // VM thread join below; free stays blocked until then.
+            *lifecycle_for_signal.lock() = ServerLifecycle::Stopping;
         };
 
         if tls_config.enabled && (tls_config.cert_path.is_empty() || tls_config.key_path.is_empty())
@@ -1510,6 +1645,9 @@ async fn run_server(
         let _ = h.join();
     }
     *running.lock() = false;
+    // Teardown and the VM thread join are complete; the server
+    // object may be freed or listened on again from here.
+    *lifecycle.lock() = ServerLifecycle::Idle;
     serve_result
 }
 
@@ -1532,6 +1670,9 @@ bolt_func!(bolt_stop, |p| {
     unsafe {
         let server = &*(ptr.cast::<HttpServer>());
         *server.running.lock() = false;
+        // Shutdown is only requested here; teardown completes in
+        // run_server after the VM thread join, which clears this.
+        *server.lifecycle.lock() = ServerLifecycle::Stopping;
         let _ = server.server_shutdown_tx.send(());
     }
 
@@ -1592,6 +1733,68 @@ mod tests {
     }
 
     #[test]
+    fn test_lifecycle_allows_free_only_when_idle() {
+        assert!(lifecycle_allows_free(ServerLifecycle::Idle));
+        assert!(!lifecycle_allows_free(ServerLifecycle::Running));
+        // Stopping means teardown is still in flight; free must wait.
+        assert!(!lifecycle_allows_free(ServerLifecycle::Stopping));
+    }
+
+    #[test]
+    fn test_discard_response_on_vm_error() {
+        let header_only = PendingResponse {
+            status: 204,
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            body: ResponseBody::Bytes(Vec::new()),
+            only_headers: true,
+            locked: false,
+            after_error: false,
+        };
+        // Without a VM error the response stands, header-only included.
+        assert!(discard_response_on_vm_error(false, Some(header_only)).is_some());
+        assert!(discard_response_on_vm_error(false, None).is_none());
+        // With a VM error the partial response set before the error
+        // is dropped, so the caller produces the 500.
+        let with_body = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            body: ResponseBody::Bytes(b"ok".to_vec()),
+            only_headers: false,
+            locked: false,
+            after_error: false,
+        };
+        assert!(discard_response_on_vm_error(true, Some(with_body)).is_none());
+        assert!(discard_response_on_vm_error(true, None).is_none());
+        // A response set while the error flag was active (by the
+        // error handler, or by handler code resumed after the error
+        // was handled) is a deliberate recovery response and stands.
+        let recovered = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            body: ResponseBody::Bytes(b"recovered".to_vec()),
+            only_headers: false,
+            locked: false,
+            after_error: true,
+        };
+        assert!(discard_response_on_vm_error(true, Some(recovered)).is_some());
+        // A locked rejection response stands even when set before
+        // the error: it is a final framework answer, not a partial.
+        let locked = PendingResponse {
+            status: 400,
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            body: ResponseBody::Bytes(b"bad".to_vec()),
+            only_headers: false,
+            locked: true,
+            after_error: false,
+        };
+        assert!(discard_response_on_vm_error(true, Some(locked)).is_some());
+    }
+
+    #[test]
     fn test_should_run_error_handler() {
         assert!(should_run_error_handler(&None));
         assert!(!should_run_error_handler(&Some(PendingResponse {
@@ -1600,6 +1803,8 @@ mod tests {
             cookies: Vec::new(),
             body: ResponseBody::Bytes(Vec::new()),
             only_headers: true,
+            locked: false,
+            after_error: false,
         })));
     }
 
@@ -1648,6 +1853,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy a test port");
         let port = listener.local_addr().expect("listener addr").port();
         let running = Arc::new(Mutex::new(true));
+        let lifecycle = Arc::new(Mutex::new(ServerLifecycle::Running));
         let job_registry = Arc::new(JobRegistry::new());
         let job_id = job_registry
             .register(None, 60, "job".to_string())
@@ -1679,6 +1885,7 @@ mod tests {
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
             Arc::clone(&running),
+            Arc::clone(&lifecycle),
             None,
             Arc::new(std::sync::atomic::AtomicUsize::new(1024)),
             Vec::new(),
@@ -1709,6 +1916,10 @@ mod tests {
         assert!(result.is_err(), "bind on an occupied port must fail");
         assert!(!*running.lock(), "running flag must be cleared");
         assert!(
+            matches!(*lifecycle.lock(), ServerLifecycle::Idle),
+            "lifecycle must return to idle after teardown"
+        );
+        assert!(
             vm_thread_lock().is_none(),
             "VM thread must be stopped and joined after a bind failure"
         );
@@ -1723,6 +1934,7 @@ mod tests {
     fn test_collect_vm_work_caps_receives_per_iteration() {
         // Under load the drain must stop at the cap and dispatch
         // instead of refilling forever as workers free channel slots.
+        let (_http_tx, mut http_rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(512);
         for i in 0..300u64 {
             tx.try_send(VmWork::Job {
@@ -1733,15 +1945,17 @@ mod tests {
             .expect("test channel holds 300 items");
         }
         let mut backlog: VecDeque<VmWork> = VecDeque::new();
-        let (batch, shutdown) = collect_vm_work(&mut rx, &mut backlog).expect("channel open");
+        let (batch, shutdown) =
+            collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
         assert!(batch.is_empty(), "job work goes to the backlog");
         assert!(!shutdown);
-        assert_eq!(backlog.len(), VM_DRAIN_CAP);
+        assert_eq!(backlog.len(), WS_BACKLOG_CAP);
 
         // The backlog is at its bound, so the next iteration
         // leaves the rest in the channel instead of growing the
         // queue past the bound.
-        let (batch, shutdown) = collect_vm_work(&mut rx, &mut backlog).expect("channel open");
+        let (batch, shutdown) =
+            collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
         assert!(batch.is_empty());
         assert!(!shutdown);
         assert_eq!(backlog.len(), WS_BACKLOG_CAP);
@@ -1752,6 +1966,7 @@ mod tests {
         // Sustained job input must not pile up past the backlog
         // bound: items beyond it stay in the channel, and space
         // freed by dispatching is refilled on the next drain.
+        let (_http_tx, mut http_rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(512);
         for i in 0..300u64 {
             tx.try_send(VmWork::Job {
@@ -1762,7 +1977,7 @@ mod tests {
             .expect("test channel holds 300 items");
         }
         let mut backlog: VecDeque<VmWork> = VecDeque::new();
-        collect_vm_work(&mut rx, &mut backlog).expect("channel open");
+        collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
         assert_eq!(backlog.len(), WS_BACKLOG_CAP);
         // The remaining items are still in the channel, in order.
         assert!(
@@ -1776,12 +1991,74 @@ mod tests {
         for _ in 0..8 {
             backlog.pop_front().expect("backlog holds items");
         }
-        collect_vm_work(&mut rx, &mut backlog).expect("channel open");
+        collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
         assert_eq!(backlog.len(), WS_BACKLOG_CAP);
     }
 
     #[test]
+    fn test_collect_vm_work_http_flows_when_backlog_full() {
+        // A full deferred backlog must not delay HTTP collection:
+        // HTTP requests travel on their own channel and are
+        // collected every iteration.
+        let (http_tx, mut http_rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(512);
+        for i in 0..300u64 {
+            tx.try_send(VmWork::Job {
+                handler_name: "job".to_string(),
+                job_id: i + 1,
+                done_tx: None,
+            })
+            .expect("test channel holds 300 items");
+        }
+        let mut backlog: VecDeque<VmWork> = VecDeque::new();
+        collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
+        assert_eq!(backlog.len(), WS_BACKLOG_CAP, "backlog is full");
+
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        http_tx
+            .try_send(VmWork::Http {
+                ctx: RequestContext {
+                    id: 1,
+                    request_id: "req-1".to_string(),
+                    method: "GET".to_string(),
+                    path: "/".to_string(),
+                    uri: "/".to_string(),
+                    params: HashMap::new(),
+                    query: std::sync::OnceLock::new(),
+                    form: HashMap::new(),
+                    headers: actix_web::http::header::HeaderMap::new(),
+                    cookie_header: String::new(),
+                    body: Vec::new(),
+                    handler_name: "h".to_string(),
+                    files: Vec::new(),
+                    session_id: String::new(),
+                    peer_addr: "127.0.0.1".to_string(),
+                    client_ip: "127.0.0.1".to_string(),
+                },
+                meta: Arc::new(RouteMeta {
+                    handler_name: "h".to_string(),
+                    constraints: Vec::new(),
+                    rate_limit: None,
+                    before_middleware: Vec::new(),
+                    after_middleware: Vec::new(),
+                    limiter: std::sync::OnceLock::new(),
+                    limiter_keys: dashmap::DashMap::new(),
+                    body_validator: None,
+                    params_validator: None,
+                }),
+                response_tx,
+            })
+            .expect("send http");
+        let (batch, shutdown) =
+            collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
+        assert!(!shutdown);
+        assert_eq!(batch.len(), 1, "http is collected despite the full backlog");
+        assert_eq!(backlog.len(), WS_BACKLOG_CAP, "backlog stays at its bound");
+    }
+
+    #[test]
     fn test_collect_vm_work_reports_shutdown_and_stops_draining() {
+        let (_http_tx, mut http_rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         tx.try_send(VmWork::Job {
             handler_name: "job".to_string(),
@@ -1797,7 +2074,8 @@ mod tests {
         })
         .expect("send job after shutdown");
         let mut backlog: VecDeque<VmWork> = VecDeque::new();
-        let (batch, shutdown) = collect_vm_work(&mut rx, &mut backlog).expect("channel open");
+        let (batch, shutdown) =
+            collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
         assert!(batch.is_empty());
         assert!(shutdown, "shutdown must be reported to the loop");
         assert_eq!(backlog.len(), 1, "work after shutdown stays queued");
@@ -1809,14 +2087,17 @@ mod tests {
 
     #[test]
     fn test_collect_vm_work_closed_channel_returns_none() {
+        let (http_tx, mut http_rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        drop(http_tx);
         drop(tx);
         let mut backlog: VecDeque<VmWork> = VecDeque::new();
-        assert!(collect_vm_work(&mut rx, &mut backlog).is_none());
+        assert!(collect_vm_work(&mut http_rx, &mut rx, &mut backlog).is_none());
     }
 
     #[test]
     fn test_collect_vm_work_splits_http_batch_from_backlog() {
+        let (http_tx, mut http_rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
         let ctx = RequestContext {
@@ -1844,15 +2125,17 @@ mod tests {
             before_middleware: Vec::new(),
             after_middleware: Vec::new(),
             limiter: std::sync::OnceLock::new(),
+            limiter_keys: dashmap::DashMap::new(),
             body_validator: None,
             params_validator: None,
         });
-        tx.try_send(VmWork::Http {
-            ctx,
-            meta,
-            response_tx,
-        })
-        .expect("send http");
+        http_tx
+            .try_send(VmWork::Http {
+                ctx,
+                meta,
+                response_tx,
+            })
+            .expect("send http");
         tx.try_send(VmWork::Job {
             handler_name: "job".to_string(),
             job_id: 1,
@@ -1860,7 +2143,8 @@ mod tests {
         })
         .expect("send job");
         let mut backlog: VecDeque<VmWork> = VecDeque::new();
-        let (batch, shutdown) = collect_vm_work(&mut rx, &mut backlog).expect("channel open");
+        let (batch, shutdown) =
+            collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
         assert!(!shutdown);
         assert_eq!(batch.len(), 1, "http work forms the batch");
         assert_eq!(backlog.len(), 1, "job work waits in the backlog");

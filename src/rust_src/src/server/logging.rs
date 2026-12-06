@@ -36,6 +36,16 @@ fn log_level_num(level: &str) -> u8 {
 
 /// Redact common PII patterns from a log message
 fn redact_pii(msg: &str) -> String {
+    // Redact credentials embedded in a URL authority
+    // (`scheme://user:pass@host`, `scheme://token@host`). The
+    // userinfo part ends at the first `@` before any `/`, so a
+    // plain URL without userinfo never matches. This runs before
+    // the email pass, which would otherwise mangle
+    // `user:pass@host.example` into an email-shaped redaction
+    // and miss hosts without a dotted suffix entirely.
+    static URL_USERINFO_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^@\s/]+@").expect("valid regex")
+    });
     // Redact email addresses
     static EMAIL_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}").expect("valid regex")
@@ -54,9 +64,16 @@ fn redact_pii(msg: &str) -> String {
     // JSON form (`"password": "x"`, optional quote after the keyword),
     // spaces before the separator (`password : x`), and quoted values
     // containing spaces (matched whole, escapes included).
+    // The chained-scheme group must not consume a quote after its
+    // separator: for `bearer token: "two words"` the opening quote
+    // belongs to the value, and eating it here would leave the
+    // final matcher facing a bare first word and leak the rest of
+    // the quoted credential. Quote handling lives only in the
+    // final value matcher, which captures the enclosing quotes
+    // so the replacement can keep them in place.
     static TOKEN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?i)\b((?:access|refresh|id|auth)[_-]?token|token[_-]?id|client[_-]?secret|secret[_-]?key(?:[_-]?id)?|bearer|api[_-]?key|token|secret|password|authorization)\b["']?(?:\s*[:=]\s*|\s+)(?:(?:bearer|basic|digest|negotiate|api[_-]?key|token|secret|password|authorization)\b["']?(?:\s*[:=]\s*["']?|\s+))*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&]+)"#,
+            r#"(?i)\b((?:access|refresh|id|auth)[_-]?token|token[_-]?id|client[_-]?secret|secret[_-]?key(?:[_-]?id)?|bearer|api[_-]?key|token|secret|password|authorization)\b["']?(?:\s*[:=]\s*|\s+)(?:(?:bearer|basic|digest|negotiate|api[_-]?key|token|secret|password|authorization)\b["']?(?:\s*[:=]\s*|\s+))*(?:(")(?:\\.|[^"\\])*(")|(')(?:\\.|[^'\\])*(')|[^\s&]+)"#,
         )
         .expect("valid regex")
     });
@@ -66,18 +83,27 @@ fn redact_pii(msg: &str) -> String {
     // prose like "status code: 200" is never touched. A quoted
     // value is matched whole first: the bare-token alternative
     // would stop at the first space inside the quotes and leave
-    // the rest of the credential in the log.
+    // the rest of the credential in the log. Spaces around the
+    // `=` are allowed so a spaced quoted value (`?code= "x y"`)
+    // is still matched whole; keys such as `code` and `auth`
+    // have no second pass to catch them. The enclosing quotes
+    // are captured and re-emitted so the redacted value keeps
+    // its original boundaries.
     static QUERY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?i)([?&#](?:code|token|access_token|refresh_token|id_token|auth_token|token_id|api[_-]?key|client[_-]?secret|secret[_-]?key(?:[_-]?id)?|secret|password|auth)=)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^&\s#]+)"#,
+            r#"(?i)([?&#](?:code|token|access_token|refresh_token|id_token|auth_token|token_id|api[_-]?key|client[_-]?secret|secret[_-]?key(?:[_-]?id)?|secret|password|auth)\s*=\s*)(?:(")(?:\\.|[^"\\])*(")|(')(?:\\.|[^'\\])*(')|[^&\s#]+)"#,
         )
         .expect("valid regex")
     });
-    let result = EMAIL_RE.replace_all(msg, "[REDACTED_EMAIL]");
+    let result = URL_USERINFO_RE.replace_all(msg, "${1}[REDACTED]@");
+    let result = EMAIL_RE.replace_all(&result, "[REDACTED_EMAIL]");
     // Query secrets first: TOKEN_RE's \S+ would otherwise swallow the rest
     // of the query string (&next=param...) after an api_key=/token= match.
-    let result = QUERY_RE.replace_all(&result, "${1}[REDACTED]");
-    let result = TOKEN_RE.replace_all(&result, "${1}: [REDACTED]");
+    // Groups 2/4 and 3/5 are the opening and closing quotes of a
+    // quoted value (empty for a bare value), re-emitted around
+    // the replacement so quote boundaries survive both passes.
+    let result = QUERY_RE.replace_all(&result, "${1}${2}${4}[REDACTED]${3}${5}");
+    let result = TOKEN_RE.replace_all(&result, "${1}: ${2}${4}[REDACTED]${3}${5}");
     result.into_owned()
 }
 
@@ -339,5 +365,80 @@ mod tests {
         let out = redact_pii(r#"password: "a \"quoted\" tail" end"#);
         assert!(!out.contains("tail"), "got: {out}");
         assert!(out.contains("end"), "got: {out}");
+    }
+
+    #[test]
+    fn test_redact_chained_scheme_quoted_value() {
+        // A chained scheme or keyword in front of a quoted value
+        // must not eat the opening quote: the whole quoted
+        // credential goes, the text after it stays.
+        let cases = [
+            r#"Authorization: Bearer: "two words secret" end"#,
+            r#"bearer token: "my secret phrase" end"#,
+            r#"token: bearer: "alpha beta" end"#,
+            r#"api_key: token="alpha beta" end"#,
+        ];
+        for input in cases {
+            let out = redact_pii(input);
+            assert!(!out.contains("words"), "{input} leaked in {out:?}");
+            assert!(!out.contains("phrase"), "{input} leaked in {out:?}");
+            assert!(!out.contains("beta"), "{input} leaked in {out:?}");
+            assert!(!out.contains("alpha"), "{input} leaked in {out:?}");
+            assert!(out.contains("end"), "{input} lost its tail in {out:?}");
+        }
+    }
+
+    #[test]
+    fn test_redact_url_userinfo() {
+        // Credentials embedded in a raw URL authority are secrets
+        // even without a keyword nearby. Hosts without a dotted
+        // suffix and password-only userinfo count too.
+        let cases = [
+            "GET https://alice:hunter2@host/path HTTP/1.1",
+            "connect postgres://user:hunter2@db.internal:5432/app failed",
+            "redis://:hunter2@redis:6379/0",
+            "fetch https://tokenvalue@host/path done",
+        ];
+        for input in cases {
+            let out = redact_pii(input);
+            assert!(!out.contains("hunter2"), "{input} leaked in {out:?}");
+            assert!(!out.contains("tokenvalue"), "{input} leaked in {out:?}");
+        }
+        let out = redact_pii("connect postgres://user:hunter2@db.internal:5432/app failed");
+        assert!(out.contains("db.internal:5432/app"), "got: {out}");
+        // A URL without userinfo is left alone.
+        assert_eq!(
+            redact_pii("GET https://example.com/path?x=1 HTTP/1.1"),
+            "GET https://example.com/path?x=1 HTTP/1.1"
+        );
+    }
+
+    #[test]
+    fn test_redact_query_quoted_value_keeps_quotes() {
+        // The redacted query value keeps its enclosing quotes,
+        // and unrelated parameters survive untouched.
+        let out = redact_pii(r#"GET /cb?code="two words"&state=ok"#);
+        assert_eq!(out, r#"GET /cb?code="[REDACTED]"&state=ok"#);
+
+        let out = redact_pii(r#"GET /x?password="two words"&b=2"#);
+        assert!(!out.contains("two"), "got: {out}");
+        assert!(!out.contains("words"), "got: {out}");
+        assert!(out.contains(r#""[REDACTED]""#), "quotes lost: {out}");
+        assert!(out.contains("b=2"), "got: {out}");
+    }
+
+    #[test]
+    fn test_redact_query_spaced_equals_quoted_value() {
+        // Spaces around the `=` do not break the query match:
+        // keys without a second keyword pass (code, auth) still
+        // redact the whole quoted credential.
+        let out = redact_pii(r#"GET /cb?code= "two words"&state=ok"#);
+        assert!(!out.contains("two"), "got: {out}");
+        assert!(!out.contains("words"), "got: {out}");
+        assert!(out.contains("state=ok"), "got: {out}");
+
+        let out = redact_pii(r#"GET /x?auth= "two words"&b=2"#);
+        assert!(!out.contains("words"), "got: {out}");
+        assert!(out.contains("b=2"), "got: {out}");
     }
 }

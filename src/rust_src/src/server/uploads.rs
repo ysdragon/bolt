@@ -233,14 +233,19 @@ fn openat_nofollow_mode(
 
     let c_name = std::ffi::CString::new(name.as_bytes())
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // openat is variadic and C promotes narrow integer arguments
+    // to int, so the mode goes as c_int: on targets where mode_t
+    // is narrower than int (for example u16), passing mode_t or
+    // its same-width signed form directly would hand the callee a
+    // value of the wrong width. Permission bits are small
+    // non-negative values; anything wider than c_int falls back
+    // to the usual creation mode.
+    let mode_arg = libc::c_int::try_from(mode).unwrap_or(0o666);
     // SAFETY: c_name is a valid NUL-terminated string that lives for
     // the whole call, dir_fd is an open directory descriptor owned by
-    // the caller, and mode is the permission bits used only when
-    // flags requests creation. openat is variadic and C promotes
-    // narrow integer arguments to int, so the mode goes as c_int:
-    // on targets where mode_t is narrower than int, passing mode_t
-    // directly would hand the callee a value of the wrong width.
-    let fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags, mode.cast_signed()) };
+    // the caller, and mode_arg is the permission bits used only when
+    // flags requests creation.
+    let fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags, mode_arg) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }

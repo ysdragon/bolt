@@ -16,11 +16,10 @@
     reason = "ring_func! discards doc comments on its generated pub items"
 )]
 
-use aes_gcm::aead::generic_array::typenum::U12;
-use aes_gcm::aead::rand_core::RngCore;
-use aes_gcm::aead::{Aead, KeyInit, OsRng};
+use aes_gcm::aead::{Aead, Generate, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::Engine;
+use cipher::consts::U12;
 use hmac::Mac;
 // ring_func! expands to code that calls the crate's free functions; glob keeps every helper in scope.
 #[allow(
@@ -124,23 +123,22 @@ fn aes_encrypt_bytes(plaintext: &[u8], key_str: &str) -> Result<Vec<u8>, String>
     let mut salt_bytes = [0u8; ARGON2_SALT_LEN];
     let mut key_bytes = [0u8; 32];
     if salted {
-        OsRng.fill_bytes(&mut salt_bytes);
+        salt_bytes = <[u8; ARGON2_SALT_LEN] as Generate>::generate();
         key_bytes = derive_key_with_argon2(key_str, &salt_bytes)?;
     } else {
         key_bytes.copy_from_slice(kb);
     }
 
-    let key = <&Key<Aes256Gcm>>::from(&key_bytes);
-    let cipher = Aes256Gcm::new(key);
+    let key = Key::<Aes256Gcm>::from(key_bytes);
+    let cipher = Aes256Gcm::new(&key);
 
     // NOTE: Random 96-bit nonce. Birthday bound warns of collision at ~2^32 encryptions
     // under the same key. Rotate keys before reaching this limit.
-    let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = <&Nonce<U12>>::from(&nonce_bytes);
+    let nonce_bytes: [u8; 12] = <[u8; 12] as Generate>::generate();
+    let nonce = Nonce::<U12>::from(nonce_bytes);
 
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_ref())
+        .encrypt(&nonce, plaintext.as_ref())
         .map_err(|_| "AES encryption failed".to_string());
     // Drop the cipher now so its expanded round keys are wiped (the
     // AES stack is built with zeroize), then overwrite the local key
@@ -186,12 +184,13 @@ fn aes_decrypt_bytes(combined: &[u8], key_str: &str) -> Result<Vec<u8>, String> 
 
     let nonce_bytes = &combined[nonce_offset..nonce_offset + 12];
     let ciphertext = &combined[nonce_offset + 12..];
-    let key = <&Key<Aes256Gcm>>::from(&key_bytes);
-    let cipher = Aes256Gcm::new(key);
-    let nonce = <&Nonce<U12>>::from(nonce_bytes);
+    let key = Key::<Aes256Gcm>::from(key_bytes);
+    let cipher = Aes256Gcm::new(&key);
+    let nonce =
+        Nonce::<U12>::try_from(nonce_bytes).expect("nonce slice is 12 bytes by construction");
 
     let plaintext = cipher
-        .decrypt(nonce, ciphertext.as_ref())
+        .decrypt(&nonce, ciphertext.as_ref())
         .map_err(|_| "AES decryption failed (wrong key or corrupted data)".to_string());
     // Drop the cipher now so its expanded round keys are wiped (the
     // AES stack is built with zeroize), then overwrite the local key
@@ -273,7 +272,7 @@ bolt_func!(bolt_hmac_sha256, |p| {
     let message = ring_get_string!(p, 1);
     let key = ring_get_string!(p, 2);
 
-    let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(key.as_bytes()) else {
+    let Ok(mut mac) = <HmacSha256 as hmac::KeyInit>::new_from_slice(key.as_bytes()) else {
         ring_ret_string!(p, "");
         return;
     };
@@ -298,7 +297,7 @@ bolt_func!(bolt_hmac_verify, |p| {
         return;
     };
 
-    let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(key.as_bytes()) else {
+    let Ok(mut mac) = <HmacSha256 as hmac::KeyInit>::new_from_slice(key.as_bytes()) else {
         ring_ret_number!(p, 0.0);
         return;
     };

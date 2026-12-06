@@ -63,16 +63,9 @@ pub(crate) fn bolt_escape_html_str(input: &str) -> String {
 /// (backticks and `${...}` are not escaped) or for JS code contexts
 /// outside string literals.
 fn escape_js_common(input: &str) -> String {
-    // 1) double backslashes FIRST (html-escape's script encoders don't),
-    // 2) let the encoder handle quotes / </script / <!--,
-    // 3) escape line terminators LAST (their backslashes must not re-double).
-    let doubled = input.replace('\\', "\\\\");
-    let encoded = html_escape::encode_script_quoted_text(&doubled);
-    encoded
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    // html-escape 0.3 escapes backslashes and line terminators itself
+    // (\n becomes \x0A), so no manual pre/post processing is needed.
+    html_escape::encode_script_quoted_text(input).to_string()
 }
 
 pub(crate) fn bolt_escape_js_str(input: &str) -> String {
@@ -190,7 +183,10 @@ mod tests {
                 !out.contains('\u{2028}') && !out.contains('\u{2029}'),
                 "raw line sep: {out:?}"
             );
-            assert!(out.contains("\\n") && out.contains("\\r"), "got: {out:?}");
+            assert!(
+                out.contains("\\x0A") && out.contains("\\x0D"),
+                "got: {out:?}"
+            );
         }
     }
 

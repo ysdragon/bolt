@@ -465,7 +465,7 @@ pub(crate) async fn handle_websocket(
 
     if let Some(ref handler) = on_connect {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let vm_tx = state.vm_tx.clone();
+        let vm_tx = state.vm_deferred_tx.clone();
         let work = VmWork::WsEvent {
             handler_name: handler.clone(),
             ctx: WsEventContext {
@@ -481,14 +481,18 @@ pub(crate) async fn handle_websocket(
         };
         // One deadline covers both enqueue and completion, because the
         // VM channel is bounded and a full queue must not pin the
-        // handshake past the event timeout.
-        let timed_out = tokio::time::timeout(WS_EVENT_TIMEOUT, async move {
-            let _ = vm_tx.send(work).await;
-            let _ = done_rx.await;
+        // handshake past the event timeout. Enqueue failure and a
+        // closed completion channel are failures too, not silent
+        // successes: the guard below is disarmed only after the VM
+        // confirms the connect handler actually ran.
+        let connect_ok = tokio::time::timeout(WS_EVENT_TIMEOUT, async move {
+            if vm_tx.send(work).await.is_err() {
+                return false;
+            }
+            done_rx.await.is_ok()
         })
-        .await
-        .is_err();
-        if timed_out {
+        .await;
+        if !matches!(connect_ok, Ok(true)) {
             // slot_guard releases the slot and room membership on drop.
             return Ok(
                 HttpResponse::ServiceUnavailable().body("WebSocket connect handler timed out")
@@ -499,13 +503,29 @@ pub(crate) async fn handle_websocket(
 
     let mut session_clone = session.clone();
     actix_web::rt::spawn(async move {
-        loop {
+        // Every send below races the abort signal: a blocked send
+        // must not keep this task (and the socket) alive after the
+        // connection was told to stop.
+        let mut aborted = false;
+        'writer: loop {
             tokio::select! {
-                _ = writer_abort_rx.recv() => break,
+                biased;
+                _ = writer_abort_rx.recv() => {
+                    aborted = true;
+                    break;
+                }
                 result = broadcast_rx.recv() => {
                     match result {
                         Ok(msg) => {
-                            if session_clone.text(msg).await.is_err() {
+                            let sent = tokio::select! {
+                                biased;
+                                _ = writer_abort_rx.recv() => {
+                                    aborted = true;
+                                    break 'writer;
+                                }
+                                res = session_clone.text(msg) => res,
+                            };
+                            if sent.is_err() {
                                 break;
                             }
                         }
@@ -518,17 +538,41 @@ pub(crate) async fn handle_websocket(
                 result = client_rx.recv() => {
                     match result {
                         Some(WsOutMessage::Text(msg)) => {
-                            if session_clone.text(msg).await.is_err() {
+                            let sent = tokio::select! {
+                                biased;
+                                _ = writer_abort_rx.recv() => {
+                                    aborted = true;
+                                    break 'writer;
+                                }
+                                res = session_clone.text(msg) => res,
+                            };
+                            if sent.is_err() {
                                 break;
                             }
                         }
                         Some(WsOutMessage::Binary(data)) => {
-                            if session_clone.binary(data).await.is_err() {
+                            let sent = tokio::select! {
+                                biased;
+                                _ = writer_abort_rx.recv() => {
+                                    aborted = true;
+                                    break 'writer;
+                                }
+                                res = session_clone.binary(data) => res,
+                            };
+                            if sent.is_err() {
                                 break;
                             }
                         }
                         Some(WsOutMessage::Pong(data)) => {
-                            if session_clone.pong(&data).await.is_err() {
+                            let sent = tokio::select! {
+                                biased;
+                                _ = writer_abort_rx.recv() => {
+                                    aborted = true;
+                                    break 'writer;
+                                }
+                                res = session_clone.pong(&data) => res,
+                            };
+                            if sent.is_err() {
                                 break;
                             }
                         }
@@ -539,13 +583,25 @@ pub(crate) async fn handle_websocket(
                             });
                             // Clone: Session::close consumes the handle, and
                             // the loop-exit close below still needs one.
-                            let _ = session_clone.clone().close(close_reason).await;
+                            tokio::select! {
+                                biased;
+                                _ = writer_abort_rx.recv() => {
+                                    aborted = true;
+                                }
+                                _ = session_clone.clone().close(close_reason) => {}
+                            }
                             break;
                         }
                         None => {
                             // All senders dropped: still emit a Close frame so
                             // the peer sees a clean handshake.
-                            let _ = session_clone.clone().close(None).await;
+                            tokio::select! {
+                                biased;
+                                _ = writer_abort_rx.recv() => {
+                                    aborted = true;
+                                }
+                                _ = session_clone.clone().close(None) => {}
+                            }
                             break;
                         }
                     }
@@ -555,8 +611,22 @@ pub(crate) async fn handle_websocket(
         // Break paths other than Close/None (send error,
         // broadcast channel closed) used to drop the peer with a bare TCP
         // close. Best-effort Close on loop exit; a second close after the
-        // Close arm is a harmless error.
-        let _ = session_clone.close(None).await;
+        // Close arm is a harmless error. The close observes abort too:
+        // after an abort it gets only a short grace period, so a stuck
+        // close cannot pin the task or the socket.
+        if aborted {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                session_clone.close(None),
+            )
+            .await;
+        } else {
+            tokio::select! {
+                biased;
+                _ = writer_abort_rx.recv() => {}
+                _ = session_clone.close(None) => {}
+            }
+        }
     });
 
     let state_clone = state.clone();
@@ -583,7 +653,10 @@ pub(crate) async fn handle_websocket(
             // The abort signal ends the reader even when no message
             // arrives, so a forced close cannot leave this task
             // holding a channel sender that keeps the writer alive.
+            // Biased with abort first: when abort and a message are
+            // both ready, abort wins and nothing dispatches after it.
             let result = tokio::select! {
+                biased;
                 _ = reader_abort_rx.recv() => break,
                 result = msg_stream.recv() => match result {
                     Some(result) => result,
@@ -600,13 +673,17 @@ pub(crate) async fn handle_websocket(
                             // an abort: a message spaced by the
                             // limiter would otherwise dispatch
                             // after the connection was closed.
+                            // Biased with abort first, so a tick
+                            // ready at the same moment as abort
+                            // cannot dispatch after it.
                             tokio::select! {
+                                biased;
                                 _ = reader_abort_rx.recv() => break,
                                 _ = iv.tick() => {}
                             }
                         }
                         if let Some(ref handler) = on_message {
-                            match state_clone.vm_tx.try_send(VmWork::WsEvent {
+                            match state_clone.vm_deferred_tx.try_send(VmWork::WsEvent {
                                 handler_name: handler.clone(),
                                 ctx: WsEventContext {
                                     client_id: client_id_clone.clone(),
@@ -632,14 +709,16 @@ pub(crate) async fn handle_websocket(
                         if let Some(ref mut iv) = rate_interval {
                             // Same abort race as the text arm: the
                             // limiter wait must not dispatch after
-                            // the connection was closed.
+                            // the connection was closed. Biased
+                            // with abort first for the same reason.
                             tokio::select! {
+                                biased;
                                 _ = reader_abort_rx.recv() => break,
                                 _ = iv.tick() => {}
                             }
                         }
                         if let Some(ref handler) = on_message {
-                            match state_clone.vm_tx.try_send(VmWork::WsEvent {
+                            match state_clone.vm_deferred_tx.try_send(VmWork::WsEvent {
                                 handler_name: handler.clone(),
                                 ctx: WsEventContext {
                                     client_id: client_id_clone.clone(),
@@ -662,16 +741,39 @@ pub(crate) async fn handle_websocket(
                         }
                     }
                     actix_ws::AggregatedMessage::Close(_) => {
-                        let _ = reader_tx
-                            .send(WsOutMessage::Close {
+                        // Race the enqueue against abort: a full
+                        // writer queue must not stop this task
+                        // from reaching cleanup and releasing the
+                        // admission slot.
+                        tokio::select! {
+                            biased;
+                            _ = reader_abort_rx.recv() => {}
+                            _ = reader_tx.send(WsOutMessage::Close {
                                 code: None,
                                 reason: None,
-                            })
-                            .await;
+                            }) => {}
+                        }
                         break;
                     }
                     actix_ws::AggregatedMessage::Ping(bytes) => {
-                        let _ = reader_tx.send(WsOutMessage::Pong(bytes)).await;
+                        // Same race as the Close enqueue: a full
+                        // writer queue or a dead writer ends the
+                        // reader instead of blocking it forever.
+                        let mut stop = false;
+                        tokio::select! {
+                            biased;
+                            _ = reader_abort_rx.recv() => {
+                                stop = true;
+                            }
+                            res = reader_tx.send(WsOutMessage::Pong(bytes)) => {
+                                if res.is_err() {
+                                    stop = true;
+                                }
+                            }
+                        }
+                        if stop {
+                            break;
+                        }
                     }
                     actix_ws::AggregatedMessage::Pong(_) => {}
                 },
@@ -697,7 +799,7 @@ pub(crate) async fn handle_websocket(
         // client or inspect room membership.
         if let Some(ref handler) = on_disconnect {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-            let vm_tx = state_clone.vm_tx.clone();
+            let vm_tx = state_clone.vm_deferred_tx.clone();
             let work = VmWork::WsEvent {
                 handler_name: handler.clone(),
                 ctx: WsEventContext {
