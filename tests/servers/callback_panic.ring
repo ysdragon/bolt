@@ -11,6 +11,10 @@ new Bolt() {
 
     @get("/health", func { $bolt.send("ok") })
 
+    @get("/hook", func {
+        $bolt.json([:available = isfunction("bolt_test_panic")])
+    })
+
     @get("/panic-callback", func {
         try
             bolt_test_panic()

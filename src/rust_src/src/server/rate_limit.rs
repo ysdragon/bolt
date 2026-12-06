@@ -74,8 +74,9 @@ static RATE_LIMIT_ENABLED: AtomicBool = AtomicBool::new(false);
 static RATE_LIMIT_IP_MAP: std::sync::LazyLock<dashmap::DashMap<String, IpRateEntry>> =
     std::sync::LazyLock::new(dashmap::DashMap::new);
 static RATE_LIMIT_CAP_WARNED: AtomicBool = AtomicBool::new(false);
-/// Configurable hard cap on tracked IPs. At the cap the limiter
-/// FAILS CLOSED (denies) instead of letting new IPs through unlimited.
+/// Configurable hard cap on tracked IPs. At the cap, requests from
+/// IPs that are not tracked yet are denied instead of being let
+/// through unlimited; tracked IPs keep counting against their limit.
 static RATE_LIMIT_IP_MAP_CAP: AtomicU64 = AtomicU64::new(200_000);
 
 /// True when the per-IP rate limit map has reached its hard cap.
@@ -112,8 +113,14 @@ fn validate_rate_limit_args(max: f64, win: f64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Core limiter logic on an explicit map, VM-free for testability
-/// Fail-closed at the cap.
+/// Core limiter logic on an explicit map, VM-free for testability.
+///
+/// The cap bounds map growth, so it only gates inserting a new IP:
+/// a tracked IP keeps counting against its own limit at the cap,
+/// while an untracked IP is denied instead of being admitted
+/// unlimited. Two racing first requests can both pass the length
+/// check and overshoot the cap by the number of racers, which is
+/// harmless next to the cap itself.
 pub(crate) fn check_rate_limit_in(
     map: &dashmap::DashMap<String, IpRateEntry>,
     cap: u64,
@@ -122,6 +129,9 @@ pub(crate) fn check_rate_limit_in(
     window: u64,
     max: u64,
 ) -> bool {
+    if let Some(entry) = map.get(ip_key) {
+        return entry.check_and_count(now, window, max);
+    }
     if (map.len() as u64) >= cap {
         return false;
     }
@@ -129,6 +139,57 @@ pub(crate) fn check_rate_limit_in(
         .entry(ip_key.to_string())
         .or_insert_with(|| IpRateEntry::new(now));
     entry.check_and_count(now, window, max)
+}
+
+/// True when the global per-IP limiter admits this client now.
+/// Always true while the limiter is disabled. Admission paths that
+/// bypass the Ring-facing check (SSE subscriptions) call this with
+/// the resolved client IP so reconnect churn counts against the
+/// same limit as manual checks.
+pub(crate) fn global_rate_limit_allowed(client_ip: &str) -> bool {
+    if !RATE_LIMIT_ENABLED.load(Ordering::SeqCst) {
+        return true;
+    }
+    let ip_key = if client_ip.is_empty() {
+        "unknown".to_string()
+    } else {
+        rate_limit_key(client_ip).into_owned()
+    };
+    // Same fail-closed cap as the Ring-facing check: past the cap,
+    // untracked IPs are denied instead of admitted unlimited.
+    if !(*RATE_LIMIT_IP_MAP).contains_key(&ip_key) && map_over_cap((*RATE_LIMIT_IP_MAP).len()) {
+        if !RATE_LIMIT_CAP_WARNED.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "[bolt] rate limit map reached cap ({}); new IPs DENIED (fail-closed)",
+                RATE_LIMIT_IP_MAP_CAP.load(Ordering::SeqCst)
+            );
+        }
+        return false;
+    }
+    check_rate_limit_core(
+        &ip_key,
+        secs_since_epoch(),
+        RATE_LIMIT_WINDOW.load(Ordering::SeqCst),
+        RATE_LIMIT_MAX.load(Ordering::SeqCst),
+    )
+}
+
+/// Configure the global limiter for tests with a clean IP map.
+#[cfg(test)]
+pub(crate) fn configure_global_rate_limit_for_test(max: u64, window: u64) {
+    RATE_LIMIT_MAX.store(max, Ordering::SeqCst);
+    RATE_LIMIT_WINDOW.store(window, Ordering::SeqCst);
+    RATE_LIMIT_IP_MAP.clear();
+    RATE_LIMIT_CAP_WARNED.store(false, Ordering::SeqCst);
+    RATE_LIMIT_ENABLED.store(true, Ordering::SeqCst);
+}
+
+/// Disable the global limiter and clear its IP map after a test.
+#[cfg(test)]
+pub(crate) fn reset_global_rate_limit_for_test() {
+    RATE_LIMIT_ENABLED.store(false, Ordering::SeqCst);
+    RATE_LIMIT_IP_MAP.clear();
+    RATE_LIMIT_CAP_WARNED.store(false, Ordering::SeqCst);
 }
 
 /// Core limiter on the global map.
@@ -246,12 +307,14 @@ bolt_func!(bolt_check_rate_limit, |p| {
         rate_limit_key(&client_ip).into_owned()
     };
 
-    // Hard cap on map growth: past the cap, requests are DENIED
-    // (fail-closed under flood; used to fail open).
-    if map_over_cap((*RATE_LIMIT_IP_MAP).len()) {
+    // Hard cap on map growth: past the cap, requests from IPs that
+    // are not tracked yet are denied (fail-closed under flood;
+    // used to fail open). Tracked IPs fall through and keep
+    // counting against their own limit.
+    if !(*RATE_LIMIT_IP_MAP).contains_key(&ip_key) && map_over_cap((*RATE_LIMIT_IP_MAP).len()) {
         if !RATE_LIMIT_CAP_WARNED.swap(true, Ordering::SeqCst) {
             eprintln!(
-                "[bolt] rate limit map reached cap ({}); requests DENIED (fail-closed)",
+                "[bolt] rate limit map reached cap ({}); new IPs DENIED (fail-closed)",
                 RATE_LIMIT_IP_MAP_CAP.load(Ordering::SeqCst)
             );
         }
@@ -389,11 +452,19 @@ mod tests {
 
     #[test]
     fn test_cap_fails_closed() {
-        // At the cap, deny (local map - no global interference).
+        // At the cap, new IPs are denied (local map - no global
+        // interference), but IPs already tracked keep counting
+        // against their own limit instead of being denied outright.
         let map: dashmap::DashMap<String, IpRateEntry> = dashmap::DashMap::new();
-        assert!(check_rate_limit_in(&map, 2, "cap-a", 1000, 60, 100));
-        assert!(check_rate_limit_in(&map, 2, "cap-b", 1000, 60, 100));
-        assert!(!check_rate_limit_in(&map, 2, "cap-c", 1000, 60, 100));
+        assert!(check_rate_limit_in(&map, 2, "cap-a", 1000, 60, 2));
+        assert!(check_rate_limit_in(&map, 2, "cap-b", 1000, 60, 2));
+        // The map is now at the cap: a new IP is denied...
+        assert!(!check_rate_limit_in(&map, 2, "cap-c", 1000, 60, 2));
+        assert_eq!(map.len(), 2, "denied new IP must not be inserted");
+        // ...while a tracked IP still counts: second request in the
+        // window is allowed, the third hits its own limit.
+        assert!(check_rate_limit_in(&map, 2, "cap-a", 1000, 60, 2));
+        assert!(!check_rate_limit_in(&map, 2, "cap-a", 1000, 60, 2));
     }
 
     #[test]
@@ -462,6 +533,24 @@ mod tests {
         assert_eq!(rate_limit_key("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::/64");
         assert_eq!(rate_limit_key("2001:db8:1:2:ffff::1"), "2001:db8:1:2::/64");
         assert_eq!(rate_limit_key("not-an-ip"), "not-an-ip");
+    }
+
+    #[test]
+    fn test_global_rate_limit_allowed_counts_per_ip() {
+        configure_global_rate_limit_for_test(2, 60);
+        assert!(global_rate_limit_allowed("203.0.113.7"));
+        assert!(global_rate_limit_allowed("203.0.113.7"));
+        assert!(
+            !global_rate_limit_allowed("203.0.113.7"),
+            "third request in the window must be denied"
+        );
+        // A different IP has its own count.
+        assert!(global_rate_limit_allowed("203.0.113.8"));
+        reset_global_rate_limit_for_test();
+        assert!(
+            global_rate_limit_allowed("203.0.113.7"),
+            "disabled limiter admits everyone"
+        );
     }
 
     #[test]

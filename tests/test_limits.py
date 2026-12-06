@@ -88,6 +88,31 @@ def test_etag_conditional_304(client):
     assert r2.status_code == 304
 
 
+def test_etag_error_response_not_304(client):
+    # A 400 that carries an ETag must stay a 400 with its body when
+    # If-None-Match matches; only a 200 may collapse to 304.
+    r1 = client.get("/etag/error")
+    assert r1.status_code == 400
+    etag = r1.headers.get("etag")
+    assert etag is not None and etag != ""
+    r2 = client.get("/etag/error", headers={"If-None-Match": etag})
+    assert r2.status_code == 400
+    assert r2.headers.get("etag") == etag
+    assert "invalid input" in r2.text
+
+
+def test_etag_post_not_304(client):
+    # Conditional requests apply to GET and HEAD only; a POST with a
+    # matching If-None-Match still runs and returns its response.
+    r1 = client.post("/etag/post")
+    assert r1.status_code == 200
+    etag = r1.headers.get("etag")
+    assert etag is not None and etag != ""
+    r2 = client.post("/etag/post", headers={"If-None-Match": etag})
+    assert r2.status_code == 200
+    assert "cached" in r2.text
+
+
 def test_render_sends_response(client):
     r = client.get("/render")
     assert r.status_code == 200

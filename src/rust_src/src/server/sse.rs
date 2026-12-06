@@ -123,6 +123,14 @@ pub(crate) async fn handle_sse(
         return HttpResponse::Forbidden().body("Forbidden");
     }
 
+    // Admission counts against the global per-IP rate limit before
+    // a subscriber slot is reserved, so rapid reconnects cannot
+    // churn connections without bound. SSE routes carry no
+    // per-route limit, so the global limiter is the applicable one.
+    if !super::global_rate_limit_allowed(&client_ip) {
+        return HttpResponse::TooManyRequests().body("Too Many Requests");
+    }
+
     let mut current_count = state
         .sse_subscriber_counts
         .entry(path_str.clone())
@@ -225,10 +233,14 @@ pub(crate) async fn handle_sse(
                             event_str.push('\n');
                             return Poll::Ready(Some(Ok(actix_web::web::Bytes::from(event_str))));
                         }
-                        // A lagged receiver used to spin
-                        // the loop (empty arm, immediate re-poll). Fall
-                        // through to the interval poll instead.
-                        Poll::Ready(Some(Err(_))) | Poll::Pending => break,
+                        // A lag error is reported once and the cursor
+                        // advances past the dropped events, so falling
+                        // through to the next loop iteration polls again
+                        // and can deliver buffered events right away.
+                        // Parking here would wait for the keep-alive tick
+                        // because no wakeup is registered for this poll.
+                        Poll::Ready(Some(Err(_))) => {}
+                        Poll::Pending => break,
                         Poll::Ready(None) => {
                             self.done = true;
                             return Poll::Ready(None);
@@ -500,8 +512,40 @@ bolt_func!(bolt_sse_max_subscribers, |p| {
 
 #[cfg(test)]
 mod tests {
-    use super::{SseEvent, SseRouteDefinition, sse_data_lines};
+    use super::super::test_support::build_test_app_state;
+    use super::{SseEvent, SseRouteDefinition, handle_sse, sse_data_lines};
+    use actix_web::{App, test as aw_test, web};
     use std::collections::HashMap;
+
+    #[actix_web::test]
+    async fn test_sse_admission_rate_limited() {
+        // Successive SSE connections from one IP count against the
+        // global limiter: the subscriber cap alone does not bound
+        // reconnect churn.
+        super::super::rate_limit::configure_global_rate_limit_for_test(1, 60);
+        let state = build_test_app_state();
+        state
+            .sse_broadcast_channels
+            .lock()
+            .insert("/events".to_string(), tokio::sync::broadcast::channel(10).0);
+        let app = aw_test::init_service(
+            App::new()
+                .app_data(web::Data::new(state))
+                .route("/events", web::get().to(handle_sse)),
+        )
+        .await;
+
+        let req = aw_test::TestRequest::get().uri("/events").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "first subscription admitted");
+        drop(resp);
+
+        let req = aw_test::TestRequest::get().uri("/events").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 429, "second rapid subscription limited");
+
+        super::super::rate_limit::reset_global_rate_limit_for_test();
+    }
 
     #[test]
     fn test_sse_data_lines_bare_cr_split() {

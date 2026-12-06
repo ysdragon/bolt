@@ -159,6 +159,10 @@ pub(crate) fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
 /// subdomain from planting a plain-name cookie that secure mode would
 /// then honor, and keeps a cleared secure cookie from being revived by
 /// a leftover plain one.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "mirrors the secure_cookies config toggle fixed at listen time"
+)]
 pub(crate) fn session_cookie_name(secure_cookies: bool) -> &'static str {
     if secure_cookies {
         "__Host-BOLTSESSION"
@@ -172,6 +176,10 @@ pub(crate) fn session_cookie_name(secure_cookies: bool) -> &'static str {
 /// Only the mode-appropriate cookie name is read (see
 /// [`session_cookie_name`]). A missing or unverifiable cookie yields a
 /// fresh id, so a planted or forged value never becomes the session.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "mirrors the secure_cookies config toggle fixed at listen time"
+)]
 pub(crate) fn session_id_from_cookies(
     cookie_header: &str,
     secret: &str,
@@ -182,6 +190,21 @@ pub(crate) fn session_id_from_cookies(
             .unwrap_or_else(super::sessions::generate_session_id),
         None => super::sessions::generate_session_id(),
     }
+}
+
+/// True when a `Content-Type` header value carries the given media type.
+///
+/// Compares the type/subtype before the first `;`, trimmed and
+/// case-insensitively. Parameters (`boundary=`, `charset=`) never
+/// change the media type, and a longer subtype that merely starts with
+/// the expected name (`multipart/form-data-ish`) or a parameter value
+/// containing the name does not match, unlike a prefix check.
+pub(crate) fn media_type_is(content_type: &str, expected: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .map(str::trim)
+        .is_some_and(|media_type| media_type.eq_ignore_ascii_case(expected))
 }
 
 /// Minimal header access shared by request headers and the temporary maps
@@ -224,8 +247,7 @@ impl HeaderLookup for HashMap<String, String> {
     }
 
     fn header_joined(&self, name: &str) -> Option<Cow<'_, str>> {
-        self.get(name)
-            .map(|value| Cow::Borrowed(value.as_str()))
+        self.get(name).map(|value| Cow::Borrowed(value.as_str()))
     }
 }
 
@@ -322,8 +344,22 @@ static REQUEST_TAG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         .collect()
 });
 
-fn next_request_id() -> u64 {
+pub(crate) fn next_request_id() -> u64 {
     REQUEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Build the `X-Request-Id` value for one request.
+///
+/// The default is the process-tagged counter (cheap, monotonic, unique
+/// across restarts); `UUIDv4` is used only when the server opted in via
+/// `requestIdUuid()`. Shared by the real pipeline and the test handler
+/// so tests observe the same formats production emits.
+pub(crate) fn request_id_string(state: &AppState, counter: u64) -> String {
+    if state.request_id_uuid {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        format!("{}-{:x}", *REQUEST_TAG, counter)
+    }
 }
 
 // ========================================
@@ -368,11 +404,7 @@ pub(crate) async fn handle_request(
     // Request id: process-tagged counter by default (~50ns); UUIDv4 (~262ns)
     // only when explicitly opted in via requestIdUuid().
     let request_id = next_request_id();
-    let request_id_str = if state.request_id_uuid {
-        uuid::Uuid::new_v4().to_string()
-    } else {
-        format!("{}-{:x}", *REQUEST_TAG, request_id)
-    };
+    let request_id_str = request_id_string(&state, request_id);
 
     // Enforce IP allow/deny BEFORE buffering the body (cheap rejection).
     let peer_addr = req
@@ -460,8 +492,8 @@ pub(crate) async fn handle_request(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    let is_multipart = content_type.starts_with("multipart/form-data");
-    let is_form_urlencoded = content_type.starts_with("application/x-www-form-urlencoded");
+    let is_multipart = media_type_is(content_type, "multipart/form-data");
+    let is_form_urlencoded = media_type_is(content_type, "application/x-www-form-urlencoded");
 
     let (body_bytes, files, form) = if is_multipart {
         let mut files = Vec::new();
@@ -732,7 +764,15 @@ pub(crate) async fn handle_request(
         let cookies = response.cookies;
         let body = response.body;
 
-        if let Some(etag) = headers.get("ETag").or_else(|| headers.get("etag"))
+        // Only a successful GET or HEAD may collapse to 304; an
+        // error response that happens to carry an ETag must reach
+        // the client with its status and body intact.
+        if status == StatusCode::OK
+            && matches!(
+                req.method(),
+                &actix_web::http::Method::GET | &actix_web::http::Method::HEAD
+            )
+            && let Some(etag) = headers.get("ETag").or_else(|| headers.get("etag"))
             && req
                 .headers()
                 .get("if-none-match")
@@ -1193,7 +1233,9 @@ bolt_func!(bolt_req_cookie, |p| {
 #[cfg(test)]
 mod tests {
     use super::super::RouteDefinition;
-    use super::super::test_support::build_test_app;
+    use super::super::test_support::{
+        build_test_app, build_test_app_state, build_test_app_with_state,
+    };
     use super::*;
     use actix_web::test as aw_test;
 
@@ -1244,6 +1286,54 @@ mod tests {
         assert_eq!(session_id_from_cookies(&header, secret, true), id);
         // Plain mode reads only the bare name.
         assert_ne!(session_id_from_cookies(&header, secret, false), id);
+    }
+
+    #[test]
+    fn test_media_type_classification() {
+        // Exact type, with and without parameters.
+        assert!(media_type_is("multipart/form-data", "multipart/form-data"));
+        assert!(media_type_is(
+            "multipart/form-data; boundary=abc",
+            "multipart/form-data"
+        ));
+        assert!(media_type_is(
+            "multipart/form-data;charset=utf-8; boundary=abc",
+            "multipart/form-data"
+        ));
+        // Case and surrounding whitespace do not change the media type.
+        assert!(media_type_is(
+            "Multipart/Form-Data; boundary=abc",
+            "multipart/form-data"
+        ));
+        assert!(media_type_is(
+            " multipart/form-data ; boundary=abc",
+            "multipart/form-data"
+        ));
+        // A longer subtype that merely starts with the expected name is
+        // a different media type, with or without parameters.
+        assert!(!media_type_is(
+            "multipart/form-data-ish",
+            "multipart/form-data"
+        ));
+        assert!(!media_type_is(
+            "multipart/form-data-ish; boundary=abc",
+            "multipart/form-data"
+        ));
+        // The type name inside a parameter value is not the media type.
+        assert!(!media_type_is(
+            "text/plain; boundary=multipart/form-data",
+            "multipart/form-data"
+        ));
+        assert!(!media_type_is("", "multipart/form-data"));
+        // The urlencoded form type follows the same rule.
+        assert!(media_type_is(
+            "application/x-www-form-urlencoded; charset=UTF-8",
+            "application/x-www-form-urlencoded"
+        ));
+        assert!(!media_type_is(
+            "application/x-www-form-urlencoded-ish",
+            "application/x-www-form-urlencoded"
+        ));
     }
 
     #[test]
@@ -1363,8 +1453,48 @@ mod tests {
         assert!(request_id.is_some());
         let id_str = request_id.unwrap().to_str().unwrap();
         assert_ne!(id_str, "");
-        // Should be a valid UUID v4
-        assert!(uuid::Uuid::parse_str(id_str).is_ok());
+        // Default format is the process-tagged counter, not a UUID:
+        // a 12-hex-char tag, a dash, then the counter in hex.
+        assert!(uuid::Uuid::parse_str(id_str).is_err());
+        let (tag, counter) = id_str
+            .split_once('-')
+            .expect("tagged request id carries a dash");
+        assert_eq!(tag.len(), 12);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(u64::from_str_radix(counter, 16).is_ok());
+    }
+
+    #[actix_web::test]
+    async fn test_integration_x_request_id_uuid_header() {
+        let routes = vec![RouteDefinition {
+            method: "GET".into(),
+            path: "/api".into(),
+            handler_name: "api_handler".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
+        }];
+
+        let mut state = build_test_app_state();
+        state.request_id_uuid = true;
+        let app = aw_test::init_service(build_test_app_with_state(routes, state)).await;
+
+        let req = aw_test::TestRequest::get().uri("/api").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+
+        assert!(resp.status().is_success());
+        let request_id = resp.headers().get("x-request-id");
+        assert!(request_id.is_some());
+        let id_str = request_id.unwrap().to_str().unwrap();
+        // Opted-in format is a UUIDv4.
+        let parsed = uuid::Uuid::parse_str(id_str).expect("uuid request id parses");
+        assert_eq!(parsed.get_version_num(), 4);
     }
 
     #[test]

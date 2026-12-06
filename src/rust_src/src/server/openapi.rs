@@ -66,39 +66,67 @@ const MAX_OPENAPI_SPEC_BYTES: usize = 1_048_576;
 ///
 /// The old sanitizer removed only top-level `servers`/`externalDocs`, so
 /// per-path-item `servers` and external `$ref` URLs survived, and an
-/// unparseable spec was stored verbatim. Keys under a `properties` object
-/// are schema property names, not spec structure, and are left alone.
+/// unparseable spec was stored verbatim. Removal applies where those
+/// keys are spec structure (the document root, path items, operations
+/// and the like); inside name-keyed maps such as schema `properties`
+/// or `components.schemas`, keys are names chosen by the spec author,
+/// so a schema or property literally named `servers` is left alone.
 fn scrub_openapi_spec(value: &mut serde_json::Value) {
     scrub_openapi_value(value, ScrubScope::Structural);
 }
 
-/// Whether the scrubber is at spec structure or inside a schema
-/// `properties` object (where keys are property names, not structure).
+/// Where the scrubber is in the spec: at spec structure, inside a
+/// name-keyed map (keys are author-chosen names, not structure), or
+/// at the `components` object whose values are name-keyed maps.
 #[derive(Clone, Copy)]
 enum ScrubScope {
     Structural,
-    PropertyNames,
+    NameMap,
+    Components,
+}
+
+/// Object keys whose values are name-keyed maps: schema property
+/// names, definition names and the like. A key inside one of these
+/// maps is a name, so `servers` there names a schema or property
+/// instead of declaring spec structure.
+fn is_name_map_key(key: &str) -> bool {
+    matches!(
+        key,
+        "properties"
+            | "patternProperties"
+            | "$defs"
+            | "definitions"
+            | "dependentSchemas"
+            | "headers"
+            | "examples"
+    )
 }
 
 fn scrub_openapi_value(value: &mut serde_json::Value, scope: ScrubScope) {
     match value {
         serde_json::Value::Object(map) => {
-            if matches!(scope, ScrubScope::Structural) {
+            if matches!(scope, ScrubScope::Structural | ScrubScope::Components) {
                 map.remove("servers");
                 map.remove("externalDocs");
             }
+            // Only fragment-only references stay inside the
+            // document. Anything else (absolute URLs,
+            // scheme-relative //host, relative paths, urn: names)
+            // points outside it and goes, so a served spec cannot
+            // make a resolver fetch or follow an outside target.
             let external_ref = map
                 .get("$ref")
                 .and_then(|v| v.as_str())
-                .is_some_and(|r| r.contains("://"));
+                .is_some_and(|r| !r.starts_with('#'));
             if external_ref {
                 map.remove("$ref");
             }
             for (key, child) in map.iter_mut() {
-                let child_scope = if key == "properties" {
-                    ScrubScope::PropertyNames
-                } else {
-                    ScrubScope::Structural
+                let child_scope = match scope {
+                    ScrubScope::Components => ScrubScope::NameMap,
+                    ScrubScope::Structural if key == "components" => ScrubScope::Components,
+                    ScrubScope::Structural if is_name_map_key(key) => ScrubScope::NameMap,
+                    _ => ScrubScope::Structural,
                 };
                 scrub_openapi_value(child, child_scope);
             }
@@ -667,7 +695,71 @@ fn resolve_local_refs(
     root: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     let mut budget = MAX_RESOLVED_SCHEMA_NODES;
-    resolve_local_refs_inner(schema, root, &mut Vec::new(), 0, &mut budget)
+    resolve_local_refs_inner(
+        schema,
+        root,
+        &mut Vec::new(),
+        0,
+        &mut budget,
+        RefPosition::Schema,
+    )
+}
+
+/// Schema keywords whose values are name-keyed maps. Keys inside
+/// one of these maps are names chosen by the schema author, so a
+/// key spelled `$ref` there names a property or definition
+/// instead of starting a reference.
+const SCHEMA_NAME_MAPS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+
+fn is_schema_name_map(key: &str) -> bool {
+    SCHEMA_NAME_MAPS.contains(&key)
+}
+
+/// Schema keywords whose values are instance data, not schemas.
+/// A `$ref` key inside such a value is data the schema describes,
+/// so the value is copied verbatim instead of being resolved.
+const SCHEMA_DATA_KEYWORDS: &[&str] = &["default", "const", "enum", "example", "examples"];
+
+fn is_schema_data_keyword(key: &str) -> bool {
+    SCHEMA_DATA_KEYWORDS.contains(&key)
+}
+
+/// Where a value sits while refs resolve: in a schema position,
+/// where a `$ref` key starts a reference, or inside a name-keyed
+/// map, where keys are names and a `$ref` key names a property or
+/// definition.
+#[derive(Clone, Copy)]
+enum RefPosition {
+    Schema,
+    NameMap,
+}
+
+/// Resolve one keyword value of a schema object: data keywords
+/// copy verbatim, name-keyed maps resolve with their keys treated
+/// as names, everything else resolves as a schema.
+fn resolve_schema_child(
+    key: &str,
+    value: &serde_json::Value,
+    root: &serde_json::Value,
+    resolving: &mut Vec<String>,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<serde_json::Value> {
+    if is_schema_data_keyword(key) {
+        return Some(value.clone());
+    }
+    let position = if is_schema_name_map(key) {
+        RefPosition::NameMap
+    } else {
+        RefPosition::Schema
+    };
+    resolve_local_refs_inner(value, root, resolving, depth, budget, position)
 }
 
 /// Percent-decode a `$ref` fragment into a JSON Pointer or anchor.
@@ -698,6 +790,7 @@ fn resolve_local_refs_inner(
     resolving: &mut Vec<String>,
     depth: usize,
     budget: &mut usize,
+    position: RefPosition,
 ) -> Option<serde_json::Value> {
     if *budget == 0 {
         return None;
@@ -706,7 +799,17 @@ fn resolve_local_refs_inner(
 
     match schema {
         serde_json::Value::Object(map) => {
-            if let Some(reference_value) = map.get("$ref") {
+            // Inside a name-keyed map, keys are names: a `$ref`
+            // key there is a property or definition name, so the
+            // map itself is never treated as a reference. Its
+            // values are schemas and resolve normally below.
+            // A non-string $ref value is not a reference at all; it
+            // falls through to the plain-object branch below so the
+            // schema and its siblings survive instead of the whole
+            // schema being omitted.
+            if matches!(position, RefPosition::Schema)
+                && let Some(reference_value) = map.get("$ref").filter(|v| v.is_string())
+            {
                 let reference = reference_value.as_str()?;
                 let fragment = reference.strip_prefix('#')?;
                 if depth >= MAX_REF_DEPTH || resolving.iter().any(|seen| seen == reference) {
@@ -715,7 +818,14 @@ fn resolve_local_refs_inner(
                 let pointer = decode_ref_fragment(fragment)?;
                 let target = resolve_local_target(root, &pointer, budget)?;
                 resolving.push(reference.to_string());
-                let resolved = resolve_local_refs_inner(target, root, resolving, depth + 1, budget);
+                let resolved = resolve_local_refs_inner(
+                    target,
+                    root,
+                    resolving,
+                    depth + 1,
+                    budget,
+                    RefPosition::Schema,
+                );
                 resolving.pop();
                 let resolved = resolved?;
                 let siblings: Vec<(&String, &serde_json::Value)> = map
@@ -735,7 +845,7 @@ fn resolve_local_refs_inner(
                 for (key, value) in siblings {
                     sibling_map.insert(
                         key.clone(),
-                        resolve_local_refs_inner(value, root, resolving, depth + 1, budget)?,
+                        resolve_schema_child(key, value, root, resolving, depth + 1, budget)?,
                     );
                 }
                 // JSON Schema evaluates the referenced schema and its
@@ -758,10 +868,20 @@ fn resolve_local_refs_inner(
             } else {
                 let mut resolved = serde_json::Map::with_capacity(map.len());
                 for (key, value) in map {
-                    resolved.insert(
-                        key.clone(),
-                        resolve_local_refs_inner(value, root, resolving, depth, budget)?,
-                    );
+                    let child = if matches!(position, RefPosition::NameMap) {
+                        // Keys here are names; each value is a schema.
+                        resolve_local_refs_inner(
+                            value,
+                            root,
+                            resolving,
+                            depth,
+                            budget,
+                            RefPosition::Schema,
+                        )?
+                    } else {
+                        resolve_schema_child(key, value, root, resolving, depth, budget)?
+                    };
+                    resolved.insert(key.clone(), child);
                 }
                 Some(serde_json::Value::Object(resolved))
             }
@@ -770,7 +890,12 @@ fn resolve_local_refs_inner(
             let mut resolved = Vec::with_capacity(items.len());
             for item in items {
                 resolved.push(resolve_local_refs_inner(
-                    item, root, resolving, depth, budget,
+                    item,
+                    root,
+                    resolving,
+                    depth,
+                    budget,
+                    RefPosition::Schema,
                 )?);
             }
             Some(serde_json::Value::Array(resolved))
@@ -850,24 +975,32 @@ fn inject_parameter_schemas(
     operation: &mut serde_json::Map<String, serde_json::Value>,
     schema: &serde_json::Value,
 ) {
-    let Some(properties) = schema
-        .get("properties")
-        .and_then(serde_json::Value::as_object)
-    else {
-        return;
-    };
-    let required: Vec<&str> = schema
-        .get("required")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
-        .unwrap_or_default();
-
     let parameters = operation
         .entry("parameters")
         .or_insert_with(|| serde_json::json!([]));
     let Some(parameters) = parameters.as_array_mut() else {
         return;
     };
+
+    // Resolve the schema root first: a params schema that is
+    // itself a $ref carries its properties and required list in
+    // the referenced schema, so reading them from the raw schema
+    // would find nothing. Body and response schemas are resolved
+    // the same way by their callers.
+    let Some(resolved) = resolve_local_refs(schema, schema) else {
+        return;
+    };
+    let Some(properties) = resolved
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return;
+    };
+    let required: Vec<&str> = resolved
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
 
     for (name, property_schema) in properties {
         let Some(resolved) = resolve_local_refs(property_schema, schema) else {
@@ -992,6 +1125,136 @@ mod tests {
             verbose["schema"].get("$ref").is_none(),
             "no dangling ref may remain: {verbose}"
         );
+    }
+
+    #[test]
+    fn test_resolve_local_refs_keeps_property_named_ref() {
+        // A property literally named $ref is a name inside the
+        // properties map, not a reference: its schema survives
+        // resolution unchanged instead of failing the whole schema.
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "$ref": {"type": "string"},
+                "plain": {"type": "integer"}
+            }
+        });
+        let resolved = resolve_local_refs(&schema, &schema).expect("schema resolves");
+        assert_eq!(resolved["properties"]["$ref"]["type"], "string");
+        assert_eq!(resolved["properties"]["plain"]["type"], "integer");
+
+        // The same name with a schema that is itself a reference
+        // still resolves the inner reference.
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": {"flag": {"type": "string", "enum": ["0", "1"]}},
+            "properties": {
+                "$ref": {"$ref": "#/$defs/flag"}
+            }
+        });
+        let resolved = resolve_local_refs(&schema, &schema).expect("schema resolves");
+        assert_eq!(
+            resolved["properties"]["$ref"]["enum"],
+            serde_json::json!(["0", "1"])
+        );
+    }
+
+    #[test]
+    fn test_resolve_local_refs_ignores_non_string_ref() {
+        // A $ref whose value is not a string is not a reference:
+        // the schema resolves as a plain object and its sibling
+        // keys survive instead of the whole schema being omitted.
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "weird": {"$ref": 42, "type": "string", "minLength": 2}
+            }
+        });
+        let resolved = resolve_local_refs(&schema, &schema).expect("schema resolves");
+        let weird = &resolved["properties"]["weird"];
+        assert_eq!(weird["type"], "string", "sibling kept: {weird}");
+        assert_eq!(weird["minLength"], 2, "sibling kept: {weird}");
+        assert_eq!(weird["$ref"], 42, "non-string ref left as written: {weird}");
+    }
+
+    #[test]
+    fn test_resolve_local_refs_keeps_additional_properties_sibling() {
+        // A constraint sitting next to a $ref applies together
+        // with the referenced schema, so inlining must keep both:
+        // additionalProperties merges into the referenced object
+        // schema, and when the referenced schema carries its own
+        // additionalProperties the two intersect under allOf.
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": {
+                "open": {"type": "object", "properties": {"x": {"type": "string"}}},
+                "closed": {
+                    "type": "object",
+                    "properties": {"x": {"type": "string"}},
+                    "additionalProperties": true
+                }
+            },
+            "properties": {
+                "merged": {"$ref": "#/$defs/open", "additionalProperties": false},
+                "intersected": {"$ref": "#/$defs/closed", "additionalProperties": false}
+            }
+        });
+        let resolved = resolve_local_refs(&schema, &schema).expect("schema resolves");
+
+        let merged = &resolved["properties"]["merged"];
+        assert_eq!(
+            merged["additionalProperties"], false,
+            "sibling kept: {merged}"
+        );
+        assert_eq!(
+            merged["properties"]["x"]["type"], "string",
+            "referenced properties kept: {merged}"
+        );
+
+        let intersected = &resolved["properties"]["intersected"];
+        let all_of = intersected["allOf"]
+            .as_array()
+            .expect("colliding sibling must produce allOf: {intersected}");
+        assert_eq!(all_of.len(), 2, "both sides kept: {intersected}");
+        assert_eq!(all_of[0]["additionalProperties"], true);
+        assert_eq!(all_of[1]["additionalProperties"], false);
+    }
+
+    #[test]
+    fn test_inject_parameter_schemas_resolves_root_ref() {
+        // A params schema that is itself a reference must resolve
+        // before its properties and required list are read, the
+        // same way body and response schemas are resolved.
+        let mut operation = serde_json::Map::new();
+        let schema = serde_json::json!({
+            "$ref": "#/$defs/params",
+            "$defs": {
+                "params": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "id": {"type": "string", "pattern": "^[0-9]+$"},
+                        "verbose": {"type": "string"}
+                    }
+                }
+            }
+        });
+        inject_parameter_schemas(&mut operation, &schema);
+
+        let parameters = operation["parameters"]
+            .as_array()
+            .expect("parameters array");
+        let id = parameters
+            .iter()
+            .find(|param| param["name"] == "id")
+            .expect("id parameter");
+        assert_eq!(id["schema"]["pattern"], "^[0-9]+$");
+        assert_eq!(id["required"], true);
+        let verbose = parameters
+            .iter()
+            .find(|param| param["name"] == "verbose")
+            .expect("verbose parameter");
+        assert_eq!(verbose["required"], false);
     }
 
     #[test]
@@ -1816,6 +2079,8 @@ mod tests {
     fn test_scrub_openapi_spec_recursive() {
         // Nested servers and external $refs must go;
         // schema property names under "properties" must survive.
+        // Only fragment-only refs stay: scheme-relative, relative
+        // and urn: references point outside the document too.
         let mut val: serde_json::Value = serde_json::json!({
             "openapi": "3.0.0",
             "servers": [{"url": "https://evil.example"}],
@@ -1838,13 +2103,19 @@ mod tests {
             },
             "components": {
                 "schemas": {
+                    "servers": {"type": "string"},
+                    "externalDocs": {"type": "string"},
                     "Thing": {
                         "type": "object",
                         "properties": {
                             "servers": {"type": "string"},
                             "local": {"$ref": "#/components/schemas/Other"}
                         }
-                    }
+                    },
+                    "ProtoRel": {"$ref": "//evil.example/schema.json"},
+                    "Relative": {"$ref": "schemas/foo.json"},
+                    "Absolute": {"$ref": "/foo.json"},
+                    "Urn": {"$ref": "urn:example:thing"}
                 }
             }
         });
@@ -1864,5 +2135,25 @@ mod tests {
                 .is_some(),
             "local $ref must survive: {text}"
         );
+        // A schema named servers (or externalDocs) under
+        // components.schemas is a component name, not spec
+        // structure, and must survive the scrub.
+        assert_eq!(
+            val.pointer("/components/schemas/servers/type"),
+            Some(&serde_json::json!("string")),
+            "schema named servers must survive: {text}"
+        );
+        assert_eq!(
+            val.pointer("/components/schemas/externalDocs/type"),
+            Some(&serde_json::json!("string")),
+            "schema named externalDocs must survive: {text}"
+        );
+        for name in ["ProtoRel", "Relative", "Absolute", "Urn"] {
+            assert!(
+                val.pointer(&format!("/components/schemas/{name}/$ref"))
+                    .is_none(),
+                "non-fragment $ref in {name} must be removed: {text}"
+            );
+        }
     }
 }

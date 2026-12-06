@@ -42,7 +42,15 @@ actix-files = "0.6"
 actix-multipart = "0.7"
 actix-web = { version = "4.14", features = ["rustls-0_23", "macros"] }
 actix-ws = "0.4"
-aes-gcm = "0.10"
+# The zeroize features across the AES-GCM stack make dropping a cipher
+# wipe its expanded round keys. The direct aes/cipher/ctr/ghash entries
+# exist only to unify those features onto the versions aes-gcm already
+# pulls in; nothing here calls them directly.
+aes = { version = "0.8", features = ["zeroize"] }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+cipher = { version = "0.4", features = ["zeroize"] }
+ctr = { version = "0.9", features = ["zeroize"] }
+ghash = { version = "0.5", features = ["zeroize"] }
 ammonia = "4.1"
 argon2 = "0.5"
 base64 = "0.22"

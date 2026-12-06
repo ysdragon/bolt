@@ -25,6 +25,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_test_hooks_are_actually_loaded(client):
+    r = client.get("/hook")
+    assert r.status_code == 200
+    assert unwrap(r.json())["available"] == 1
+
+
 def test_callback_panic_becomes_ring_error(client):
     r = client.get("/panic-callback")
     assert r.status_code == 500

@@ -106,10 +106,13 @@ bolt_func!(bolt_verify_bcrypt, |p| {
 
     // non_truncating_verify matches non_truncating_hash - a
     // >72-byte password must fail, not verify against its 72-byte prefix.
-    // Log verify errors (malformed stored hash,
-    // truncation) distinctly from a plain wrong password.
+    // Truncation is a plain failed login (it fires before any bcrypt
+    // work), so it answers 0 silently; only stored-hash problems
+    // (malformed hash, disallowed cost) are logged, so operators can
+    // tell data corruption from failed logins.
     let ok = match bcrypt::non_truncating_verify(password, hash_str) {
         Ok(matches) => matches,
+        Err(bcrypt::BcryptError::Truncation(_)) => false,
         Err(e) => {
             eprintln!("[bolt] verify_bcrypt: verify error: {e}");
             false

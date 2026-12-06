@@ -425,6 +425,10 @@ impl HttpServer {
 
 // Actix Web application state
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "fields mirror independent server config toggles fixed at listen time"
+)]
 pub(crate) struct AppState {
     sse_broadcast_channels: Arc<Mutex<HashMap<String, tokio::sync::broadcast::Sender<SseEvent>>>>,
     vm_tx: tokio::sync::mpsc::Sender<VmWork>,
@@ -477,8 +481,8 @@ pub static SERVER_STARTED: std::sync::atomic::AtomicBool =
 pub(crate) mod test_support {
     use super::{
         AppState, Arc, DashMap, HashMap, Mutex, RouteDefinition, RouteMeta, VmWork,
-        build_route_metas, check_route_constraints, is_ip_allowed, parse_client_ip,
-        validate_route_schemas,
+        build_route_metas, check_route_constraints, is_ip_allowed, next_request_id,
+        parse_client_ip, request_id_string, validate_route_schemas,
     };
     use actix_web::{App, web};
     use std::sync::OnceLock;
@@ -597,8 +601,9 @@ pub(crate) mod test_support {
             })
             .unwrap_or_default();
 
-        let request_id_str = uuid::Uuid::new_v4().to_string();
-        let req_id_header = request_id_str;
+        // Same request-id formats as the real pipeline: tagged
+        // counter by default, UUIDv4 only when opted in.
+        let req_id_header = request_id_string(&state, next_request_id());
 
         // Check IP filtering if configured
         let client_ip_str = req
@@ -680,10 +685,6 @@ pub(crate) mod test_support {
         }
     }
 
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "test helper consumes a fresh route vector at each call site"
-    )]
     pub(crate) fn build_test_app(
         routes: Vec<RouteDefinition>,
     ) -> App<
@@ -695,7 +696,25 @@ pub(crate) mod test_support {
             InitError = (),
         >,
     > {
-        let state = build_test_app_state();
+        build_test_app_with_state(routes, build_test_app_state())
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "test helper consumes a fresh route vector at each call site"
+    )]
+    pub(crate) fn build_test_app_with_state(
+        routes: Vec<RouteDefinition>,
+        state: AppState,
+    ) -> App<
+        impl actix_web::dev::ServiceFactory<
+            actix_web::dev::ServiceRequest,
+            Config = (),
+            Response = actix_web::dev::ServiceResponse<impl actix_web::body::MessageBody>,
+            Error = actix_web::Error,
+            InitError = (),
+        >,
+    > {
         let state_data = web::Data::new(state);
         let route_metas = build_route_metas(&routes).expect("test routes have valid schemas");
 

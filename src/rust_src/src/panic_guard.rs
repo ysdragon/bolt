@@ -39,12 +39,12 @@ where
 }
 
 /// Logs a caught panic to stderr, with its message when it carries one.
-#[expect(
-    clippy::print_stderr,
-    reason = "the crate has no logging dependency; stderr is the diagnostics channel"
-)]
 pub(crate) fn report_panic(context: &str, payload: &(dyn std::any::Any + Send)) {
-    eprintln!(
+    use std::io::Write;
+    // Best-effort: this runs while handling a panic, so a failed
+    // stderr write must never panic in turn (eprintln! would).
+    let _ = writeln!(
+        std::io::stderr(),
         "[bolt] internal error in {context}: {}",
         panic_message(payload)
     );

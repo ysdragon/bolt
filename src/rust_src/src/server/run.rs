@@ -907,8 +907,12 @@ async fn run_server(
                                 done_tx,
                             } => {
                                 // A job cancelled or replaced after its
-                                // tick was queued must not run.
-                                if job_registry_for_vm.contains(job_id) {
+                                // tick was queued must not run. begin_run
+                                // checks registration and counts the run
+                                // as in flight under one lock hold, so
+                                // cancel_all either waits for this run
+                                // or the run never starts.
+                                if job_registry_for_vm.begin_run(job_id) {
                                     let handler_name_clone = handler_name.clone();
                                     // Effective because the release profile
                                     // uses panic=unwind; the error flag is
@@ -953,6 +957,7 @@ async fn run_server(
                                             );
                                         }
                                     }
+                                    job_registry_for_vm.end_run();
                                 }
                                 if let Some(done_tx) = done_tx {
                                     let _ = done_tx.send(());
@@ -1612,6 +1617,10 @@ mod tests {
     }
 
     #[actix_web::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "test-only lock serializing VM thread slot tests across the awaited server run; no other task takes it"
+    )]
     async fn test_bind_failure_joins_vm_thread_and_clears_running() {
         let _guard = VM_THREAD_TEST_LOCK
             .lock()
@@ -1816,6 +1825,41 @@ mod tests {
         let taken = take_previous_vm_thread(&mut slot);
         assert!(taken.is_some());
         assert!(take_previous_vm_thread(&mut slot).is_none());
+    }
+
+    #[actix_web::test]
+    async fn test_sse_wildcard_route_matches_nested_path() {
+        // SSE routes store the converted actix pattern, like HTTP
+        // routes. Registering must use it as-is: converting again
+        // mangles {tail:.*} into a pattern that matches nothing.
+        let pattern = "/events/{tail:.*}".to_string();
+        let mut state = build_test_app_state();
+        state.sse_routes = vec![SseRouteDefinition {
+            path: pattern.clone(),
+            handler_name: "sse".into(),
+            filter_params: false,
+        }];
+        state
+            .sse_broadcast_channels
+            .lock()
+            .insert(pattern.clone(), tokio::sync::broadcast::channel(10).0);
+        let sse_routes = state.sse_routes.clone();
+        let app = aw_test::init_service(build_route_app(
+            App::new().app_data(web::Data::new(state)),
+            &[],
+            &[],
+            &[],
+            &sse_routes,
+            &[],
+            &None,
+        ))
+        .await;
+
+        let req = aw_test::TestRequest::get()
+            .uri("/events/foo/bar")
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "wildcard SSE route must match");
     }
 
     #[actix_web::test]

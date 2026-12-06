@@ -77,6 +77,18 @@ new Bolt() {
         }
     })
 
+    @get("/etag/error", func {
+        content = $bolt.jsonEncode([:data = "cached"])
+        $bolt.setHeader("ETag", $bolt.etag(content))
+        $bolt.badRequest("invalid input")
+    })
+
+    @post("/etag/post", func {
+        content = $bolt.jsonEncode([:data = "cached"])
+        $bolt.setHeader("ETag", $bolt.etag(content))
+        $bolt.send(content)
+    })
+
     @get("/render", func {
         $bolt.render("<h1>Hello {{ name }}!</h1>", [:name = "Render"])
     })

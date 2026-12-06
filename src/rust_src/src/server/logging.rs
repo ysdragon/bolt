@@ -49,12 +49,14 @@ fn redact_pii(msg: &str) -> String {
     // of the log line (and subsequent lines) whenever a message merely
     // contains the word "token"/"password"/etc.
     //
-    // Also covers auth_token/token_id, JSON form
-    // (`"password": "x"` — optional quote after the keyword and around the
-    // separator), and spaces before the separator (`password : x`).
+    // Also covers auth_token/token_id, secret_key (with an optional
+    // _id suffix; bare \bsecret\b misses it because _ is a word char),
+    // JSON form (`"password": "x"`, optional quote after the keyword),
+    // spaces before the separator (`password : x`), and quoted values
+    // containing spaces (matched whole, escapes included).
     static TOKEN_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?i)\b((?:access|refresh|id|auth)[_-]?token|token[_-]?id|client[_-]?secret|bearer|api[_-]?key|token|secret|password|authorization)\b["']?(?:\s*[:=]\s*["']?|\s+)(?:(?:bearer|basic|digest|negotiate|api[_-]?key|token|secret|password|authorization)\b["']?(?:\s*[:=]\s*["']?|\s+))*[^\s&]+"#,
+            r#"(?i)\b((?:access|refresh|id|auth)[_-]?token|token[_-]?id|client[_-]?secret|secret[_-]?key(?:[_-]?id)?|bearer|api[_-]?key|token|secret|password|authorization)\b["']?(?:\s*[:=]\s*|\s+)(?:(?:bearer|basic|digest|negotiate|api[_-]?key|token|secret|password|authorization)\b["']?(?:\s*[:=]\s*["']?|\s+))*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&]+)"#,
         )
         .expect("valid regex")
     });
@@ -64,7 +66,7 @@ fn redact_pii(msg: &str) -> String {
     // prose like "status code: 200" is never touched.
     static QUERY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)([?&#](?:code|token|access_token|refresh_token|id_token|auth_token|token_id|api[_-]?key|client[_-]?secret|secret|password|auth)=)[^&\s#]+",
+            r"(?i)([?&#](?:code|token|access_token|refresh_token|id_token|auth_token|token_id|api[_-]?key|client[_-]?secret|secret[_-]?key(?:[_-]?id)?|secret|password|auth)=)[^&\s#]+",
         )
         .expect("valid regex")
     });
@@ -268,5 +270,45 @@ mod tests {
         // Surrounding data survives the fragment and JSON forms.
         let out = redact_pii("GET /cb#access_token=fragsecret&state=ok");
         assert!(out.contains("state=ok"), "got: {out}");
+    }
+
+    #[test]
+    fn test_redact_secret_key_shapes() {
+        // \bsecret\b alone misses secret_key (underscore is a word
+        // char), so the compound name needs its own alternative.
+        let cases = [
+            ("secret_key=sk123value", "sk123value"),
+            ("secret-key: sk456value", "sk456value"),
+            ("secretKey=sk789value", "sk789value"),
+            ("secret_key_id=idsecretvalue", "idsecretvalue"),
+            (r#"{"secret_key": "jsonskvalue"}"#, "jsonskvalue"),
+            ("GET /x?secret_key=qsecretvalue&b=2", "qsecretvalue"),
+            ("GET /x?secret_key_id=qidvalue&b=2", "qidvalue"),
+        ];
+        for (input, secret) in cases {
+            let out = redact_pii(input);
+            assert!(!out.contains(secret), "{secret} leaked in {out:?}");
+        }
+        // Surrounding query parameters survive.
+        let out = redact_pii("GET /x?secret_key=qsecretvalue&b=2");
+        assert!(out.contains("b=2"), "got: {out}");
+    }
+
+    #[test]
+    fn test_redact_quoted_value_with_spaces() {
+        // A quoted value is one secret even when it contains spaces;
+        // only the first word used to be redacted.
+        let out = redact_pii(r#"password: "my secret phrase" end"#);
+        assert!(!out.contains("phrase"), "got: {out}");
+        assert!(!out.contains("my secret"), "got: {out}");
+        assert!(out.contains("end"), "got: {out}");
+
+        let out = redact_pii(r#"{"password": "two words"}"#);
+        assert!(!out.contains("words"), "got: {out}");
+
+        // Escaped quotes inside the value do not end it early.
+        let out = redact_pii(r#"password: "a \"quoted\" tail" end"#);
+        assert!(!out.contains("tail"), "got: {out}");
+        assert!(out.contains("end"), "got: {out}");
     }
 }

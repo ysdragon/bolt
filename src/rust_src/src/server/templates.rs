@@ -100,12 +100,32 @@ fn include_components(name: &str) -> Option<Vec<std::ffi::OsString>> {
 /// An empty base (a bare template filename) means the current
 /// directory. Returns `None` when the directory cannot be opened, in
 /// which case includes are disabled rather than allowed.
+///
+/// The base is only ever used as an `openat` anchor, never read, so on
+/// Linux it is opened with `O_PATH`: a directory granting search
+/// (execute) but not read permission can still serve includes by
+/// name, where a plain `O_RDONLY` open of the base would fail.
+/// `O_PATH` is Linux-specific; other Unix platforms keep the
+/// `O_RDONLY` open.
 #[cfg(unix)]
 fn open_include_base(dir: &std::path::Path) -> Option<std::fs::File> {
-    if dir.as_os_str().is_empty() {
-        std::fs::File::open(".").ok()
+    let path = if dir.as_os_str().is_empty() {
+        std::path::Path::new(".")
     } else {
-        std::fs::File::open(dir).ok()
+        dir
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(path)
+            .ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::fs::File::open(path).ok()
     }
 }
 
@@ -194,6 +214,31 @@ mod tests {
         // A bare filename has an empty parent dir; the base must open
         // as the current directory instead of disabling includes.
         assert!(open_include_base(Path::new("")).is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_include_base_search_only_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("bolt-template-searchonly-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("partial.html"), "x").unwrap();
+        // Search (execute) without read: the base cannot be opened
+        // O_RDONLY, but known files inside can still be opened by
+        // name relative to an O_PATH handle. (As root the permission
+        // bits are bypassed and this only exercises the O_PATH path.)
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let base = open_include_base(&dir);
+        let content = base
+            .as_ref()
+            .and_then(|base| read_confined_include(base, "partial.html"));
+        // Restore permissions before asserting so cleanup works even
+        // when the assertion fails.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(content.as_deref(), Some("x"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(unix)]

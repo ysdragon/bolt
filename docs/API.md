@@ -1390,7 +1390,7 @@ ok
 ```
 
 ### $bolt.validateJsonErrors(cJson, cSchema)
-Get validation errors as a decoded list.
+Get validation errors as a decoded list (at most 20 errors, the same cap as route schema details).
 
 ```ring
 errors = $bolt.validateJsonErrors($bolt.body(), schema)

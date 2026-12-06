@@ -48,11 +48,9 @@ bolt_func!(bolt_set_error_handler, |p| {
         return;
     }
 
-    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
-    unsafe {
-        let server = &mut *ptr.cast::<HttpServer>();
-        server.error_handler = Some(handler_name.to_string());
-    }
+    // Own the name before running Ring code below, since that code
+    // can re-enter and the borrowed string may not stay valid.
+    let handler_name_owned = handler_name.to_string();
 
     // Define ringvm_errorhandler() in Ring so the VM calls it on
     // unhandled errors instead of calling ring_vm_shutdown (exit).
@@ -61,7 +59,7 @@ bolt_func!(bolt_set_error_handler, |p| {
     // NOTE: the handler MUST be called with parentheses — a bare name is
     // parsed as a variable reference (R24), not a call.
     let vm = p as RingVM;
-    let code = format!("func ringvm_errorhandler\n{handler_name}()\nringvm_passerror()\n");
+    let code = format!("func ringvm_errorhandler\n{handler_name_owned}()\nringvm_passerror()\n");
     // ring_vm_runcode returns void, so a
     // failed definition was invisible. Clear the error flag, run the
     // definition, and check the flag via the shim; on failure, clear
@@ -76,6 +74,15 @@ bolt_func!(bolt_set_error_handler, |p| {
         unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
         ring_error!(p, "set error handler: failed to define ringvm_errorhandler");
         return;
+    }
+
+    // Store the handler only after its definition succeeded, so a
+    // failed definition does not leave a handler name behind that
+    // would make listen skip installing the default handler.
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
+    unsafe {
+        let server = &mut *ptr.cast::<HttpServer>();
+        server.error_handler = Some(handler_name_owned);
     }
 
     ring_ret_number!(p, 1.0);

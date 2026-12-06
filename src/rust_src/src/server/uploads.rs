@@ -297,7 +297,7 @@ fn write_upload_confined(
             // Linux instead of ELOOP. Both mean the component is not
             // a real directory the walk may descend into, so both
             // refuse as a symlink escape.
-            if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+            if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
                 UploadWriteError::Symlink
             } else {
                 UploadWriteError::Io
@@ -736,8 +736,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn test_write_upload_confined_refuses_ancestor_symlink() {
-        let dir =
-            std::env::temp_dir().join(format!("bolt-upload-ancestor-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bolt-upload-ancestor-{}", std::process::id()));
         let outside = dir.join("outside");
         let base_dir = dir.join("base");
         std::fs::create_dir_all(&outside).unwrap();

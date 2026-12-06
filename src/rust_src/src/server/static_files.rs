@@ -12,13 +12,13 @@
     reason = "ring_func! generated FFI wrappers are documented at the macro call site"
 )]
 
+use super::{AppState, HttpServer, parse_client_ip, resolve_client_ip};
+use crate::HTTP_SERVER_TYPE;
 use actix_web::{HttpRequest, HttpResponse, web};
 use ring_lang_rs::{
     ring_api_getcpointer, ring_check_cpointer, ring_check_paracount, ring_check_string, ring_error,
     ring_get_string, ring_ret_number,
 };
-use super::{AppState, HttpServer, parse_client_ip, resolve_client_ip};
-use crate::HTTP_SERVER_TYPE;
 
 /// Static file route
 #[derive(Debug, Clone)]

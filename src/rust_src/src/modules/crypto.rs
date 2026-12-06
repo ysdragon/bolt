@@ -142,8 +142,12 @@ fn aes_encrypt_bytes(plaintext: &[u8], key_str: &str) -> Result<Vec<u8>, String>
     let ciphertext = cipher
         .encrypt(nonce, plaintext.as_ref())
         .map_err(|_| "AES encryption failed".to_string());
-    // Overwrite the local key copy once the cipher is done
-    // with it (the cache keeps its own copy until TTL/eviction).
+    // Drop the cipher now so its expanded round keys are wiped (the
+    // AES stack is built with zeroize), then overwrite the local key
+    // array. Scope of the wipe: the GHASH state inside the cipher is
+    // not wiped, and the KDF cache keeps its own copy of derived keys
+    // until TTL or eviction by design.
+    drop(cipher);
     key_bytes.fill(0);
     std::hint::black_box(&key_bytes);
     let ciphertext = ciphertext?;
@@ -189,7 +193,12 @@ fn aes_decrypt_bytes(combined: &[u8], key_str: &str) -> Result<Vec<u8>, String> 
     let plaintext = cipher
         .decrypt(nonce, ciphertext.as_ref())
         .map_err(|_| "AES decryption failed (wrong key or corrupted data)".to_string());
-    // Overwrite the local key copy after use.
+    // Drop the cipher now so its expanded round keys are wiped (the
+    // AES stack is built with zeroize), then overwrite the local key
+    // array. Scope of the wipe: the GHASH state inside the cipher is
+    // not wiped, and the KDF cache keeps its own copy of derived keys
+    // until TTL or eviction by design.
+    drop(cipher);
     key_bytes.fill(0);
     std::hint::black_box(&key_bytes);
     plaintext

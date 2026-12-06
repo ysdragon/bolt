@@ -871,12 +871,12 @@ mod tests {
         registry.cancel_timers();
         assert_eq!(registry.len(), 1, "job definition kept for retry");
 
-        let (vm_tx2, mut vm_rx2) = mpsc::channel::<VmWork>(64);
-        registry.attach(runtime.handle(), &vm_tx2);
+        let (retry_sender, mut retry_receiver) = mpsc::channel::<VmWork>(64);
+        registry.attach(runtime.handle(), &retry_sender);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut ticked = false;
         while std::time::Instant::now() < deadline {
-            match vm_rx2.try_recv() {
+            match retry_receiver.try_recv() {
                 Ok(VmWork::Job {
                     job_id, done_tx, ..
                 }) => {
@@ -899,8 +899,7 @@ mod tests {
         assert!(
             matches!(
                 vm_rx.try_recv(),
-                Err(mpsc::error::TryRecvError::Empty)
-                    | Err(mpsc::error::TryRecvError::Disconnected)
+                Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected)
             ),
             "stopped timer ticked on the old channel"
         );

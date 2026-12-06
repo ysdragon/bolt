@@ -119,3 +119,19 @@ def test_html_with_status(client):
     assert r.status_code == 201
     assert "text/html" in r.headers.get("content-type", "")
     assert "<h1>Created</h1>" in r.text
+
+
+def test_bad_redirect_400_drops_content_encoding(client):
+    # The 400 replaces the body with plain text, so an encoding set
+    # for the replaced response must not survive on it.
+    r = client.get("/encoding/redirect-bad")
+    assert r.status_code == 400
+    assert "content-encoding" not in r.headers
+    assert "invalid URL" in r.text
+
+
+def test_bad_header_400_drops_content_encoding(client):
+    r = client.get("/encoding/header-bad")
+    assert r.status_code == 400
+    assert "content-encoding" not in r.headers
+    assert "invalid name or value" in r.text

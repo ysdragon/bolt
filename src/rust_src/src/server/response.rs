@@ -14,6 +14,7 @@
     clippy::cast_sign_loss,
     reason = "HTTP status from Ring f64 is validated before conversion to u16"
 )]
+use actix_web::http::header::HeaderValue;
 use base64::Engine;
 
 use cookie::{Cookie, CookieJar};
@@ -114,6 +115,23 @@ pub(crate) fn valid_header_value(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
+}
+
+/// True when cookie attribute options carry no control characters.
+///
+/// Options are caller-supplied (via `setCookieEx`); a control character
+/// would make the built cookie unemittable as a header value, so it is
+/// rejected up front like cookie names and values instead of being
+/// queued and silently dropped at send time.
+pub(crate) fn cookie_options_valid(options: &str) -> bool {
+    !options.chars().any(char::is_control)
+}
+
+/// True when a fully built cookie string can be emitted as a header
+/// value. Final gate before queueing: an unemittable cookie is a
+/// caller error, not something to drop silently at send time.
+pub(crate) fn cookie_is_emittable(cookie: &str) -> bool {
+    HeaderValue::from_str(cookie).is_ok()
 }
 
 /// True when `name` is a valid RFC 9110 header field name (`tchar`+).
@@ -355,6 +373,9 @@ bolt_func!(bolt_respond_redirect, |p| {
         unsafe {
             let server = &*(ptr as *const HttpServer);
             let (mut headers, cookies) = PendingResponse::take_existing(&server.current_response);
+            // The body is replaced with plain text; an encoding copied
+            // from the replaced response would make it unreadable.
+            headers.retain(|name, _| !name.eq_ignore_ascii_case("content-encoding"));
             headers.insert(
                 "content-type".to_string(),
                 "text/plain; charset=utf-8".to_string(),
@@ -574,6 +595,14 @@ bolt_func!(bolt_set_cookie, |p| {
         return;
     }
 
+    // Options get the same control-character rejection: they are
+    // caller-supplied and used to be queued unchecked, then silently
+    // dropped at emission when the header value failed to build.
+    if !cookie_options_valid(&options) {
+        ring_error!(p, "Invalid cookie options: contains control characters");
+        return;
+    }
+
     // TLS (or forceSecureCookies) implies the Secure flag
     // unless the caller explicitly set it; setCookieEx is the opt-out path.
     // SAFETY: ptr is a live HttpServer cpointer (null-checked above); this
@@ -596,6 +625,14 @@ bolt_func!(bolt_set_cookie, |p| {
     let cookie_str = format!("{name}={value}; {options}");
     let cookie = cookie::Cookie::parse(cookie_str)
         .map_or_else(|_| format!("{name}={value}; {options}"), |c| c.to_string());
+
+    // Final gate before queueing: never store a cookie string that
+    // cannot be emitted as a header value. The caller gets an error
+    // instead of a cookie that silently never reaches the client.
+    if !cookie_is_emittable(&cookie) {
+        ring_error!(p, "Invalid cookie: cannot be emitted as a header value");
+        return;
+    }
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
@@ -707,6 +744,9 @@ bolt_func!(bolt_set_header, |p| {
         unsafe {
             let server = &*(ptr.cast::<HttpServer>());
             let (mut headers, cookies) = PendingResponse::take_existing(&server.current_response);
+            // The body is replaced with plain text; an encoding copied
+            // from the replaced response would make it unreadable.
+            headers.retain(|name, _| !name.eq_ignore_ascii_case("content-encoding"));
             headers.insert(
                 "content-type".to_string(),
                 "text/plain; charset=utf-8".to_string(),
@@ -809,6 +849,22 @@ mod tests {
         assert!(!valid_header_name("Bad:Name"));
         assert!(!valid_header_name("Bad(Name)"));
         assert!(!valid_header_name("Bad Name"));
+    }
+
+    #[test]
+    fn test_cookie_options_validation() {
+        assert!(cookie_options_valid("Path=/; HttpOnly"));
+        assert!(cookie_options_valid("Max-Age=3600; SameSite=Lax"));
+        assert!(!cookie_options_valid("Path=/\r\nInjected: x"));
+        assert!(!cookie_options_valid("Path=/\n"));
+        assert!(!cookie_options_valid("Path=/\0"));
+    }
+
+    #[test]
+    fn test_cookie_emittable_gate() {
+        assert!(cookie_is_emittable("session=abc; Path=/; HttpOnly"));
+        assert!(!cookie_is_emittable("session=abc\r\nInjected: x"));
+        assert!(!cookie_is_emittable("session=a\0b"));
     }
 
     #[test]

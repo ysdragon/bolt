@@ -723,16 +723,21 @@ where
     let mut catch_all_sse: Vec<&SseRouteDefinition> = Vec::new();
     let mut deferred_sse: Vec<&SseRouteDefinition> = Vec::new();
     for sse_route in sse_routes {
-        let path = convert_path_params(&sse_route.path);
-        if is_catch_all_path(&path) {
+        // SSE routes store the converted actix pattern at
+        // registration, like HTTP routes, so use it as-is.
+        // Converting again mangles wildcards such as {tail:.*}
+        // into a pattern that matches nothing. WebSocket routes
+        // store the raw path instead and still convert here.
+        let path = &sse_route.path;
+        if is_catch_all_path(path) {
             catch_all_sse.push(sse_route);
             continue;
         }
-        if is_deferred_path(&path) {
+        if is_deferred_path(path) {
             deferred_sse.push(sse_route);
             continue;
         }
-        app = register_sse_route(app, &path);
+        app = register_sse_route(app, path);
     }
 
     for static_route in static_routes {
@@ -864,8 +869,7 @@ where
     }
 
     for sse_route in deferred_sse {
-        let path = convert_path_params(&sse_route.path);
-        app = register_sse_route(app, &path);
+        app = register_sse_route(app, &sse_route.path);
     }
 
     // Catch-all routes are registered last so they do not shadow
@@ -880,8 +884,7 @@ where
     }
 
     for sse_route in catch_all_sse {
-        let path = convert_path_params(&sse_route.path);
-        app = register_sse_route(app, &path);
+        app = register_sse_route(app, &sse_route.path);
     }
 
     app

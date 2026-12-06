@@ -213,8 +213,10 @@ fn ring_list_to_json_inner(list: RingList, depth: usize) -> Result<Value, String
         return Ok(Value::Array(vec![]));
     }
 
-    // Check if it's a hash-like list (list of [key, value] pairs where key is string starting with :)
-    // or an object-like list with :key = value syntax
+    // Object form is a list of nested [key, value] pairs only, the
+    // shape Ring hash literals and the decoder both produce. A flat
+    // list of scalars is always an array, even when a string item
+    // starts with ':'.
     let mut is_object = true;
     let mut items: Vec<(String, Value)> = Vec::new();
 
@@ -234,18 +236,6 @@ fn ring_list_to_json_inner(list: RingList, depth: usize) -> Result<Value, String
                 let val = get_list_item_as_json(inner, 2, depth + 1)?;
                 items.push((clean_key, val));
                 i += 1;
-            } else {
-                is_object = false;
-                break;
-            }
-        } else if ring_list_isstring(list, idx) {
-            // Flat `:key, value, :key, value` object form.
-            let s = ring_list_getstring_str(list, idx);
-            if s.starts_with(':') && i < size {
-                let key = s.strip_prefix(':').unwrap_or(&s).to_string();
-                let val = get_list_item_as_json(list, i + 1, depth + 1)?;
-                items.push((key, val));
-                i += 2;
             } else {
                 is_object = false;
                 break;
@@ -408,6 +398,27 @@ mod tests {
         let list = ring_list_new(0);
         json_to_ring_list(list, &value, 0).unwrap();
         list
+    }
+
+    #[test]
+    fn test_flat_colon_strings_encode_as_array() {
+        // A flat list of strings is an array even when an item starts
+        // with ':'; only nested [key, value] pairs form an object.
+        let list = ring_list_new(0);
+        ring_list_addstring_str(list, ":red");
+        ring_list_addstring_str(list, "blue");
+        assert_eq!(encode(list), r#"[":red","blue"]"#);
+    }
+
+    #[test]
+    fn test_nested_pairs_encode_as_object() {
+        // The nested [key, value] pair form (Ring hash literals and
+        // the decoder output) still encodes as an object.
+        let list = ring_list_new(0);
+        let pair = ring_list_newlist(list);
+        ring_list_addstring_str(pair, "color");
+        ring_list_addstring_str(pair, "red");
+        assert_eq!(encode(list), r#"{"color":"red"}"#);
     }
 
     #[test]

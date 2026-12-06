@@ -9,7 +9,7 @@
     reason = "ring_func! generated FFI wrappers are documented at the macro call site"
 )]
 
-use super::HttpServer;
+use super::{HttpServer, MAX_VALIDATION_DETAILS};
 use crate::HTTP_SERVER_TYPE;
 use ring_lang_rs::{
     ring_api_getcpointer, ring_check_cpointer, ring_check_paracount, ring_check_string,
@@ -17,40 +17,77 @@ use ring_lang_rs::{
 };
 use std::collections::HashMap;
 
-/// Maximum number of user-supplied patterns kept in the runtime regex cache.
-/// Patterns can come from request data in `validateRegex`/`validateParam`, so
-/// an unbounded cache would be a memory-growth vector.
-const MAX_RUNTIME_REGEX_CACHE: usize = 1_024;
+/// Most pattern text, in bytes, kept in the runtime regex cache.
+///
+/// Patterns can come from request data in `validateRegex`/`validateParam`,
+/// so an unbounded cache would be a memory-growth vector: the pattern
+/// strings themselves are stored as keys, and each compiled form adds
+/// more. The regex crate exposes no compiled-size accessor, so the
+/// budget counts pattern bytes as a proxy; compiled size tracks
+/// pattern length for ordinary patterns, and each single pattern is
+/// separately capped by the builder size limits below. One MiB of
+/// pattern text is the same order as one maximum-size compiled
+/// pattern, while still holding thousands of ordinary patterns.
+const MAX_RUNTIME_REGEX_CACHE_BYTES: usize = 1_048_576;
 
-static VALIDATE_REGEX_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, regex::Regex>>> =
+/// Runtime regex cache: compiled patterns by source text, plus the
+/// total pattern bytes held. A `None` value records a pattern that
+/// failed to compile, so invalid or oversized patterns are not
+/// recompiled on every call.
+struct RegexCache {
+    entries: HashMap<String, Option<regex::Regex>>,
+    pattern_bytes: usize,
+}
+
+static VALIDATE_REGEX_CACHE: std::sync::OnceLock<std::sync::Mutex<RegexCache>> =
     std::sync::OnceLock::new();
 
 /// Compile and cache a user-supplied regex with size limits.
 ///
-/// Returns `None` for an invalid or too-large pattern (callers fail closed).
+/// Returns `None` for an invalid or too-large pattern (callers fail
+/// closed). Failures are cached too: a pattern that cannot compile
+/// keeps returning `None` without another compile attempt, until the
+/// cache clears at its byte budget.
 fn compile_cached_regex(pattern: &str) -> Option<regex::Regex> {
-    let cache = VALIDATE_REGEX_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let cache = VALIDATE_REGEX_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(RegexCache {
+            entries: HashMap::new(),
+            pattern_bytes: 0,
+        })
+    });
     {
         // On poison, fail closed instead of silently
         // continuing with a possibly inconsistent cache.
         let guard = cache.lock().ok()?;
-        if let Some(cached) = guard.get(pattern) {
-            return Some(cached.clone());
+        if let Some(cached) = guard.entries.get(pattern) {
+            return cached.clone();
         }
     }
     let compiled = regex::RegexBuilder::new(pattern)
         .size_limit(1_000_000)
         .dfa_size_limit(1_000_000)
         .build()
-        .ok()?;
+        .ok();
     let mut guard = cache.lock().ok()?;
-    // Clear at the cap instead of pinning the first
-    // MAX_RUNTIME_REGEX_CACHE patterns for the life of the process.
-    if guard.len() >= MAX_RUNTIME_REGEX_CACHE {
-        guard.clear();
+    // Another thread may have cached this pattern while this one
+    // compiled; keep the existing entry and its byte accounting.
+    if let Some(cached) = guard.entries.get(pattern) {
+        return cached.clone();
     }
-    guard.insert(pattern.to_string(), compiled.clone());
-    Some(compiled)
+    // A single pattern larger than the whole budget is never
+    // cached; it recompiles per call, which beats evicting the
+    // entire cache for one pattern.
+    if pattern.len() <= MAX_RUNTIME_REGEX_CACHE_BYTES {
+        // Clear at the budget instead of pinning the earliest
+        // patterns for the life of the process.
+        if guard.pattern_bytes + pattern.len() > MAX_RUNTIME_REGEX_CACHE_BYTES {
+            guard.entries.clear();
+            guard.pattern_bytes = 0;
+        }
+        guard.pattern_bytes += pattern.len();
+        guard.entries.insert(pattern.to_string(), compiled.clone());
+    }
+    compiled
 }
 
 // ========================================
@@ -111,6 +148,22 @@ bolt_func!(bolt_validate_json, |p| {
     }
 });
 
+/// Collect validation error messages for one instance.
+///
+/// Capped at [`MAX_VALIDATION_DETAILS`], the same bound the route
+/// schema path applies, so a schema with many failing rules cannot
+/// produce an unbounded error list here either.
+fn validation_error_messages(
+    validator: &jsonschema::Validator,
+    instance: &serde_json::Value,
+) -> Vec<String> {
+    validator
+        .iter_errors(instance)
+        .take(MAX_VALIDATION_DETAILS)
+        .map(|e| e.to_string())
+        .collect()
+}
+
 /// bolt_validate_json_errors(json_str, schema_str) → JSON array of errors
 bolt_func!(bolt_validate_json_errors, |p| {
     ring_check_paracount!(p, 2);
@@ -126,10 +179,7 @@ bolt_func!(bolt_validate_json_errors, |p| {
     match (json_value, schema_value) {
         (Ok(json), Ok(schema)) => match jsonschema::validator_for(&schema) {
             Ok(validator) => {
-                let errors: Vec<String> = validator
-                    .iter_errors(&json)
-                    .map(|e| e.to_string())
-                    .collect();
+                let errors = validation_error_messages(&validator, &json);
                 let json = serde_json::to_string(&errors).unwrap_or_else(|_| "[]".to_string());
                 ring_ret_string!(p, &json);
             }
@@ -218,81 +268,120 @@ bolt_func!(bolt_validate_regex, |p| {
 
 #[cfg(test)]
 mod tests {
-    use parking_lot::Mutex;
-    use std::collections::HashMap;
-    use std::sync::Arc;
+    use super::*;
+
+    /// The cache under test is process-global, so cache tests run
+    /// one at a time; each also uses pattern strings unique to
+    /// itself so entries left by an earlier test cannot satisfy a
+    /// later test's assertions by accident.
+    static CACHE_TEST_LOCK: std::sync::LazyLock<parking_lot::Mutex<()>> =
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new(()));
 
     #[test]
     fn test_regex_cache_concurrent_reads() {
-        let cache = Arc::new(Mutex::new(HashMap::new()));
-        let patterns = vec![r"^\d+$", r"^[a-z]+$", r"^[A-Z]+$", r"^\w+$", r"^\S+$"];
+        let _guard = CACHE_TEST_LOCK.lock();
+        let patterns: Vec<String> = (0..5).map(|i| format!(r"^f4reads{i}\d+$")).collect();
 
-        let handles: Vec<_> = (0..10)
-            .map(|_| {
-                let cache = Arc::clone(&cache);
-                let patterns = patterns.clone();
-                std::thread::spawn(move || {
-                    for pattern in &patterns {
-                        let mut guard = cache.lock();
-                        let re = guard
-                            .entry(pattern.to_string())
-                            .or_insert_with(|| regex::Regex::new(pattern).unwrap())
-                            .clone();
-                        drop(guard);
-                        // Use inputs that match each pattern
-                        #[expect(
-                            clippy::match_same_arms,
-                            reason = "test inputs intentionally overlap for equivalent regexes"
-                        )]
-                        let test_input = match *pattern {
-                            r"^\d+$" => "12345",
-                            r"^[a-z]+$" => "test",
-                            r"^[A-Z]+$" => "TEST",
-                            r"^\w+$" => "test123",
-                            r"^\S+$" => "test123",
-                            _ => "test",
-                        };
+        std::thread::scope(|scope| {
+            for _ in 0..10 {
+                scope.spawn(|| {
+                    for (i, pattern) in patterns.iter().enumerate() {
+                        let re = compile_cached_regex(pattern).expect("valid pattern compiles");
                         assert!(
-                            re.is_match(test_input),
-                            "Pattern '{pattern}' failed on '{test_input}'"
+                            re.is_match(&format!("f4reads{i}123")),
+                            "Pattern '{pattern}' failed to match"
                         );
                     }
-                })
-            })
-            .collect();
-
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        let final_cache = cache.lock();
-        assert_eq!(final_cache.len(), patterns.len());
+                });
+            }
+        });
     }
 
     #[test]
     fn test_regex_cache_concurrent_compilation() {
-        let cache = Arc::new(Mutex::new(HashMap::new()));
-        let handles: Vec<_> = (0..20)
-            .map(|i| {
-                let cache = Arc::clone(&cache);
-                std::thread::spawn(move || {
-                    let pattern = format!(r"^test{i}$");
-                    let mut guard = cache.lock();
-                    let re = guard
-                        .entry(pattern.clone())
-                        .or_insert_with(|| regex::Regex::new(&pattern).unwrap())
-                        .clone();
-                    drop(guard);
-                    assert!(re.is_match(&format!("test{i}")));
-                })
-            })
-            .collect();
+        let _guard = CACHE_TEST_LOCK.lock();
 
-        for handle in handles {
-            handle.join().unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..20 {
+                scope.spawn(move || {
+                    let pattern = format!(r"^f4comp{i}$");
+                    let re = compile_cached_regex(&pattern).expect("valid pattern compiles");
+                    assert!(re.is_match(&format!("f4comp{i}")));
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn test_regex_cache_caches_failures() {
+        let _guard = CACHE_TEST_LOCK.lock();
+
+        // An invalid pattern fails closed and the failure is
+        // cached, so repeat calls return None without recompiling.
+        let invalid = "^[f4invalid($";
+        assert!(compile_cached_regex(invalid).is_none());
+        assert!(compile_cached_regex(invalid).is_none());
+
+        // A pattern whose compiled form exceeds the builder size
+        // limit is cached as a failure the same way.
+        let oversized = "x".repeat(500_000);
+        assert!(compile_cached_regex(&oversized).is_none());
+        assert!(compile_cached_regex(&oversized).is_none());
+
+        let cache = VALIDATE_REGEX_CACHE.get().expect("cache initialized");
+        let guard = cache.lock().expect("cache lock");
+        assert!(
+            matches!(guard.entries.get(invalid), Some(None)),
+            "invalid pattern must be cached as a failure"
+        );
+        assert!(
+            matches!(guard.entries.get(&oversized), Some(None)),
+            "oversized pattern must be cached as a failure"
+        );
+    }
+
+    #[test]
+    fn test_validation_error_messages_are_capped() {
+        // One failing rule per array item would produce a hundred
+        // errors; the collected list stops at the same cap the
+        // route schema path uses.
+        let validator = compile_json_schema(r#"{"type":"array","items":{"type":"string"}}"#)
+            .expect("schema compiles");
+        let instance = serde_json::json!((0..100).collect::<Vec<i32>>());
+        let errors = validation_error_messages(&validator, &instance);
+        assert_eq!(errors.len(), MAX_VALIDATION_DETAILS);
+
+        let valid = serde_json::json!(["a", "b"]);
+        assert_eq!(
+            validation_error_messages(&validator, &valid),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn test_regex_cache_clears_at_byte_budget() {
+        let _guard = CACHE_TEST_LOCK.lock();
+
+        // Distinct long patterns: each is about 4 KiB of pattern
+        // text, so a few hundred of them exceed the byte budget
+        // and force the clear-at-budget eviction.
+        let long_pattern = |i: usize| format!("^{}{}$", "x".repeat(4096), i);
+        let first = long_pattern(0);
+        assert!(compile_cached_regex(&first).is_some());
+        for i in 1..400 {
+            assert!(compile_cached_regex(&long_pattern(i)).is_some());
         }
 
-        let final_cache = cache.lock();
-        assert_eq!(final_cache.len(), 20);
+        let cache = VALIDATE_REGEX_CACHE.get().expect("cache initialized");
+        let guard = cache.lock().expect("cache lock");
+        assert!(
+            guard.pattern_bytes <= MAX_RUNTIME_REGEX_CACHE_BYTES,
+            "pattern bytes {} exceed the budget",
+            guard.pattern_bytes
+        );
+        assert!(
+            !guard.entries.contains_key(&first),
+            "earliest pattern must be evicted when the cache clears at the budget"
+        );
     }
 }
