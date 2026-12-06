@@ -106,7 +106,10 @@ aPackageInfo = [
 
 		// Rust - Config
 		"src/rust_src/Cargo.toml",
+		"src/rust_src/build.rs",
+		"src/rust_src/shim/bolt_vm_shim.c",
 		"src/rust_src/src/lib.rs",
+		"src/rust_src/src/panic_guard.rs",
 
 		// Rust - Modules
 		"src/rust_src/src/modules/mod.rs",
@@ -123,15 +126,23 @@ aPackageInfo = [
 		"src/rust_src/src/server/mod.rs",
 		"src/rust_src/src/server/auth.rs",
 		"src/rust_src/src/server/cache.rs",
+		"src/rust_src/src/server/config.rs",
+		"src/rust_src/src/server/cron.rs",
 		"src/rust_src/src/server/logging.rs",
 		"src/rust_src/src/server/middleware.rs",
 		"src/rust_src/src/server/openapi.rs",
 		"src/rust_src/src/server/rate_limit.rs",
+		"src/rust_src/src/server/request.rs",
 		"src/rust_src/src/server/response.rs",
+		"src/rust_src/src/server/routing.rs",
+		"src/rust_src/src/server/run.rs",
 		"src/rust_src/src/server/sessions.rs",
 		"src/rust_src/src/server/sse.rs",
+		"src/rust_src/src/server/static_files.rs",
 		"src/rust_src/src/server/templates.rs",
 		"src/rust_src/src/server/uploads.rs",
+		"src/rust_src/src/server/util.rs",
+		"src/rust_src/src/server/validation.rs",
 		"src/rust_src/src/server/websocket.rs"
 	],
 	:ringfolderfiles = 	[
