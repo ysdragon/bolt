@@ -38,13 +38,16 @@ fn log_level_num(level: &str) -> u8 {
 fn redact_pii(msg: &str) -> String {
     // Redact credentials embedded in a URL authority
     // (`scheme://user:pass@host`, `scheme://token@host`). The
-    // userinfo part ends at the first `@` before any `/`, so a
-    // plain URL without userinfo never matches. This runs before
+    // userinfo part ends at the first `@` before any `/`, `?`
+    // or `#`, so an `@` inside a query value or a fragment
+    // never matches and the query key in front of it stays
+    // available for the later redaction passes. A plain URL
+    // without userinfo never matches. This runs before
     // the email pass, which would otherwise mangle
     // `user:pass@host.example` into an email-shaped redaction
     // and miss hosts without a dotted suffix entirely.
     static URL_USERINFO_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^@\s/]+@").expect("valid regex")
+        regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^@\s/?#]+@").expect("valid regex")
     });
     // Redact email addresses
     static EMAIL_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -411,6 +414,29 @@ mod tests {
             redact_pii("GET https://example.com/path?x=1 HTTP/1.1"),
             "GET https://example.com/path?x=1 HTTP/1.1"
         );
+    }
+
+    #[test]
+    fn test_redact_url_userinfo_query_at_sign() {
+        // An `@` in a query value is not userinfo: the host part
+        // ends at the `?`, so the email key survives for the
+        // later passes and the password value is still redacted.
+        let out = redact_pii("GET https://example.com?email=a@b.com&password=secret123 HTTP/1.1");
+        assert!(out.contains("email="), "got: {out}");
+        assert!(!out.contains("secret123"), "got: {out}");
+        assert!(out.contains("password:"), "got: {out}");
+        // The same holds at a fragment boundary.
+        let out = redact_pii("GET https://example.com#email=a@b.com&password=fragsecret HTTP/1.1");
+        assert!(out.contains("email="), "got: {out}");
+        assert!(!out.contains("fragsecret"), "got: {out}");
+        assert!(out.contains("password:"), "got: {out}");
+        // Relative URL control: no scheme, so no userinfo
+        // match at all; the password is still redacted and
+        // the email key is untouched.
+        let out = redact_pii("GET /path?email=a@b.com&password=x HTTP/1.1");
+        assert!(out.contains("email="), "got: {out}");
+        assert!(!out.contains("password=x"), "got: {out}");
+        assert!(out.contains("password:"), "got: {out}");
     }
 
     #[test]

@@ -310,6 +310,36 @@ impl Drop for WsSlotGuard<'_> {
     }
 }
 
+/// Next item for the WebSocket writer task.
+#[derive(Debug)]
+enum WriterEvent {
+    Broadcast(Result<String, tokio::sync::broadcast::error::RecvError>),
+    Client(Option<WsOutMessage>),
+}
+
+/// Wait for the next writer event, giving abort priority over queued work.
+///
+/// Broadcast and per-client messages compete fairly, so a broadcast
+/// flood cannot starve a queued client message such as Close.
+/// Returns None when abort fires first. Both receive futures are
+/// cancel safe, so dropping the losing side loses no message.
+async fn next_writer_event(
+    abort_rx: &mut tokio::sync::broadcast::Receiver<()>,
+    broadcast_rx: &mut tokio::sync::broadcast::Receiver<String>,
+    client_rx: &mut tokio::sync::mpsc::Receiver<WsOutMessage>,
+) -> Option<WriterEvent> {
+    tokio::select! {
+        biased;
+        _ = abort_rx.recv() => None,
+        event = async {
+            tokio::select! {
+                result = broadcast_rx.recv() => WriterEvent::Broadcast(result),
+                result = client_rx.recv() => WriterEvent::Client(result),
+            }
+        } => Some(event),
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single cohesive WebSocket connection loop; splitting would obscure lifecycle ordering"
@@ -489,14 +519,17 @@ pub(crate) async fn handle_websocket(
             if vm_tx.send(work).await.is_err() {
                 return false;
             }
+            super::run::notify_vm_work();
             done_rx.await.is_ok()
         })
         .await;
         if !matches!(connect_ok, Ok(true)) {
             // slot_guard releases the slot and room membership on drop.
-            return Ok(
-                HttpResponse::ServiceUnavailable().body("WebSocket connect handler timed out")
-            );
+            // The body stays neutral because this branch covers a
+            // failed enqueue, a closed completion channel, and a
+            // deadline expiry, not only a timeout.
+            return Ok(HttpResponse::ServiceUnavailable()
+                .body("WebSocket connect handler failed or timed out"));
         }
     }
     slot_guard.armed = false;
@@ -508,34 +541,36 @@ pub(crate) async fn handle_websocket(
         // connection was told to stop.
         let mut aborted = false;
         'writer: loop {
-            tokio::select! {
-                biased;
-                _ = writer_abort_rx.recv() => {
-                    aborted = true;
-                    break;
-                }
-                result = broadcast_rx.recv() => {
-                    match result {
-                        Ok(msg) => {
-                            let sent = tokio::select! {
-                                biased;
-                                _ = writer_abort_rx.recv() => {
-                                    aborted = true;
-                                    break 'writer;
-                                }
-                                res = session_clone.text(msg) => res,
-                            };
-                            if sent.is_err() {
-                                break;
+            // Abort wins over queued work. Broadcast and per-client
+            // messages compete fairly inside the helper, so a
+            // broadcast flood cannot starve a queued Close.
+            let Some(event) =
+                next_writer_event(&mut writer_abort_rx, &mut broadcast_rx, &mut client_rx).await
+            else {
+                aborted = true;
+                break;
+            };
+            match event {
+                WriterEvent::Broadcast(result) => match result {
+                    Ok(msg) => {
+                        let sent = tokio::select! {
+                            biased;
+                            _ = writer_abort_rx.recv() => {
+                                aborted = true;
+                                break 'writer;
                             }
+                            res = session_clone.text(msg) => res,
+                        };
+                        if sent.is_err() {
+                            break;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            eprintln!("[WS] Client lagged, skipped {n} messages");
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                }
-                result = client_rx.recv() => {
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        eprintln!("[WS] Client lagged, skipped {n} messages");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                WriterEvent::Client(result) => {
                     match result {
                         Some(WsOutMessage::Text(msg)) => {
                             let sent = tokio::select! {
@@ -696,7 +731,7 @@ pub(crate) async fn handle_websocket(
                                 },
                                 done_tx: None,
                             }) {
-                                Ok(()) => {}
+                                Ok(()) => super::run::notify_vm_work(),
                                 Err(_) => {
                                     state_clone
                                         .ws_dropped_count
@@ -731,7 +766,7 @@ pub(crate) async fn handle_websocket(
                                 },
                                 done_tx: None,
                             }) {
-                                Ok(()) => {}
+                                Ok(()) => super::run::notify_vm_work(),
                                 Err(_) => {
                                     state_clone
                                         .ws_dropped_count
@@ -817,7 +852,9 @@ pub(crate) async fn handle_websocket(
             // the VM channel is bounded. A stuck disconnect handler or
             // a full queue must not block slot cleanup below.
             let _ = tokio::time::timeout(WS_EVENT_TIMEOUT, async move {
-                let _ = vm_tx.send(work).await;
+                if vm_tx.send(work).await.is_ok() {
+                    super::run::notify_vm_work();
+                }
                 let _ = done_rx.await;
             })
             .await;
@@ -1610,9 +1647,9 @@ bolt_func!(bolt_ws_dropped_count, |p| {
 #[cfg(test)]
 mod tests {
     use super::{
-        HashMap, SchemeFamily, WsEventContext, WsOutMessage, effective_request_scheme,
-        origin_allowed, release_ws_admission, release_ws_client, remove_client_from_rooms,
-        signal_ws_abort,
+        HashMap, SchemeFamily, WriterEvent, WsEventContext, WsOutMessage, effective_request_scheme,
+        next_writer_event, origin_allowed, release_ws_admission, release_ws_client,
+        remove_client_from_rooms, signal_ws_abort,
     };
 
     #[test]
@@ -2025,5 +2062,87 @@ mod tests {
         assert!(!ctx.is_binary);
         assert_eq!(ctx.binary_data, [] as [u8; 0]);
         assert!(ctx.params.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_next_writer_event_returns_ready_source() {
+        let (_abort_tx, mut abort_rx) = tokio::sync::broadcast::channel::<()>(1);
+        let (broadcast_tx, mut broadcast_rx) = tokio::sync::broadcast::channel::<String>(8);
+        let (client_tx, mut client_rx) = tokio::sync::mpsc::channel::<WsOutMessage>(8);
+
+        broadcast_tx
+            .send("hello".to_string())
+            .expect("broadcast send with live receiver");
+        match next_writer_event(&mut abort_rx, &mut broadcast_rx, &mut client_rx).await {
+            Some(WriterEvent::Broadcast(Ok(msg))) => assert_eq!(msg, "hello"),
+            other => panic!("expected broadcast event, got {other:?}"),
+        }
+
+        client_tx
+            .send(WsOutMessage::Text("hi".to_string()))
+            .await
+            .expect("client send with live receiver");
+        match next_writer_event(&mut abort_rx, &mut broadcast_rx, &mut client_rx).await {
+            Some(WriterEvent::Client(Some(WsOutMessage::Text(msg)))) => {
+                assert_eq!(msg, "hi");
+            }
+            other => panic!("expected client event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_next_writer_event_abort_wins_over_queued_work() {
+        let (abort_tx, mut abort_rx) = tokio::sync::broadcast::channel::<()>(1);
+        let (broadcast_tx, mut broadcast_rx) = tokio::sync::broadcast::channel::<String>(8);
+        let (client_tx, mut client_rx) = tokio::sync::mpsc::channel::<WsOutMessage>(8);
+
+        broadcast_tx
+            .send("hello".to_string())
+            .expect("broadcast send with live receiver");
+        client_tx
+            .send(WsOutMessage::Text("hi".to_string()))
+            .await
+            .expect("client send with live receiver");
+        abort_tx.send(()).expect("abort send with live receiver");
+
+        let event = next_writer_event(&mut abort_rx, &mut broadcast_rx, &mut client_rx).await;
+        assert!(
+            event.is_none(),
+            "abort must win over queued broadcast and client work"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_next_writer_event_broadcast_flood_does_not_starve_close() {
+        let (_abort_tx, mut abort_rx) = tokio::sync::broadcast::channel::<()>(1);
+        let (broadcast_tx, mut broadcast_rx) = tokio::sync::broadcast::channel::<String>(64);
+        let (client_tx, mut client_rx) = tokio::sync::mpsc::channel::<WsOutMessage>(8);
+
+        client_tx
+            .send(WsOutMessage::Close {
+                code: None,
+                reason: None,
+            })
+            .await
+            .expect("close queued with live receiver");
+
+        // Keep the broadcast side ready on every poll, like a flood.
+        // A biased choice toward broadcast would never return the
+        // queued Close here. Fair choice returns it quickly.
+        let mut saw_close = false;
+        for _ in 0..200 {
+            broadcast_tx
+                .send("flood".to_string())
+                .expect("broadcast send with live receiver");
+            match next_writer_event(&mut abort_rx, &mut broadcast_rx, &mut client_rx).await {
+                Some(WriterEvent::Client(Some(WsOutMessage::Close { .. }))) => {
+                    saw_close = true;
+                    break;
+                }
+                Some(WriterEvent::Broadcast(Ok(_))) => {}
+                other => panic!("unexpected writer event: {other:?}"),
+            }
+        }
+        assert!(saw_close, "queued Close starved by broadcast flood");
     }
 }

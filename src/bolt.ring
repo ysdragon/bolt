@@ -14,6 +14,10 @@ $bolt_handler_counter = 0
 $bolt_route_prefix = ""
 $bolt_cookie_secret = ""
 $bolt_last_route = ""
+$bolt_last_route_method = ""
+$bolt_last_route_path = ""
+$bolt_last_route_handler = ""
+$bolt_last_route_is_app = 0
 
 /// @class Bolt
 /// @brief Main HTTP server class for the Bolt framework.
@@ -153,16 +157,25 @@ class Bolt {
         // Apply route prefix if set
         cFullPath = $bolt_route_prefix + cPath
 
-        // Register route with Rust
-        aRoutes + [
-            :method = cMethod,
-            :path = cFullPath,
-            :handlerName = cHandlerName
-        ]
-        bolt_route(pHandle, cMethod, cFullPath, cHandlerName)
+        // Register route with Rust first: only a successful
+        // registration is recorded and becomes the target of
+        // the route modifiers below. A failed registration
+        // raises and leaves the tracking untouched.
+        nRouteOk = bolt_route(pHandle, cMethod, cFullPath, cHandlerName)
+        if (!isNull(nRouteOk) && nRouteOk = 1) {
+            aRoutes + [
+                :method = cMethod,
+                :path = cFullPath,
+                :handlerName = cHandlerName
+            ]
 
-        // Store last route for .where() chaining
-        $bolt_last_route = cHandlerName
+            // Store last route for .where() chaining
+            $bolt_last_route = cHandlerName
+            $bolt_last_route_method = cMethod
+            $bolt_last_route_path = cFullPath
+            $bolt_last_route_handler = cHandlerName
+            $bolt_last_route_is_app = 1
+        }
         return self
     }
 
@@ -246,9 +259,8 @@ class Bolt {
     /// describe("Get all users")
     /// @endcode
     func describe(cDescription) {
-        if (!isNull($bolt_last_route) && len(aRoutes) > 0) {
-            aLastRoute = aRoutes[len(aRoutes)]
-            bolt_route_describe(pHandle, aLastRoute[:method], aLastRoute[:path], cDescription)
+        if ($bolt_last_route_is_app = 1 && $bolt_last_route_handler = $bolt_last_route) {
+            bolt_route_describe(pHandle, $bolt_last_route_method, $bolt_last_route_path, cDescription)
         }
         return self
     }
@@ -261,9 +273,8 @@ class Bolt {
     /// tag("Users")
     /// @endcode
     func tag(cTag) {
-        if (!isNull($bolt_last_route) && len(aRoutes) > 0) {
-            aLastRoute = aRoutes[len(aRoutes)]
-            bolt_route_tag(pHandle, aLastRoute[:method], aLastRoute[:path], cTag)
+        if ($bolt_last_route_is_app = 1 && $bolt_last_route_handler = $bolt_last_route) {
+            bolt_route_tag(pHandle, $bolt_last_route_method, $bolt_last_route_path, cTag)
         }
         return self
     }
@@ -281,9 +292,8 @@ class Bolt {
     /// schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
     /// @endcode
     func schema(cJson) {
-        if (!isNull($bolt_last_route) && len(aRoutes) > 0) {
-            aLastRoute = aRoutes[len(aRoutes)]
-            bolt_route_body_schema(pHandle, aLastRoute[:method], aLastRoute[:path], cJson)
+        if ($bolt_last_route_is_app = 1 && $bolt_last_route_handler = $bolt_last_route) {
+            bolt_route_body_schema(pHandle, $bolt_last_route_method, $bolt_last_route_path, cJson)
         }
         return self
     }
@@ -303,9 +313,8 @@ class Bolt {
     /// schemaParams('{"type":"object","properties":{"id":{"type":"string","pattern":"^[0-9]+$"},"verbose":{"type":"string","enum":["0","1"]}}}')
     /// @endcode
     func schemaParams(cJson) {
-        if (!isNull($bolt_last_route) && len(aRoutes) > 0) {
-            aLastRoute = aRoutes[len(aRoutes)]
-            bolt_route_params_schema(pHandle, aLastRoute[:method], aLastRoute[:path], cJson)
+        if ($bolt_last_route_is_app = 1 && $bolt_last_route_handler = $bolt_last_route) {
+            bolt_route_params_schema(pHandle, $bolt_last_route_method, $bolt_last_route_path, cJson)
         }
         return self
     }
@@ -323,9 +332,8 @@ class Bolt {
     /// schemaResponse(201, '{"type":"object","properties":{"id":{"type":"integer"}}}')
     /// @endcode
     func schemaResponse(nStatus, cJson) {
-        if (!isNull($bolt_last_route) && len(aRoutes) > 0) {
-            aLastRoute = aRoutes[len(aRoutes)]
-            bolt_route_response_schema(pHandle, aLastRoute[:method], aLastRoute[:path], nStatus, cJson)
+        if ($bolt_last_route_is_app = 1 && $bolt_last_route_handler = $bolt_last_route) {
+            bolt_route_response_schema(pHandle, $bolt_last_route_method, $bolt_last_route_path, nStatus, cJson)
         }
         return self
     }
@@ -471,6 +479,10 @@ class Bolt {
         }
 
         bolt_ws_route(pHandle, cPath, cConnect, cMessage, cDisconnect)
+        // A WebSocket registration is not an HTTP app route,
+        // so it must not leave a schema modifier pointing at
+        // the previous HTTP route.
+        $bolt_last_route_is_app = 0
         if cMessage != "" { $bolt_last_route = cMessage }
         return self
     }
@@ -1483,6 +1495,9 @@ class Bolt {
             :path = "/docs",
             :handlerName = "bolt_openapi_docs"
         ]
+        // The docs entry is generated, not an application
+        // route, so it must never become a schema target.
+        $bolt_last_route_is_app = 0
         return self
     }
 

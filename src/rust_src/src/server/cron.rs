@@ -451,6 +451,7 @@ async fn run_job_timer(
                 match send_result {
                     None => break,
                     Some(Ok(())) => {
+                        super::run::notify_vm_work();
                         // Wait for the VM to finish this run before
                         // the next tick can queue another one.
                         // Without the wait, a handler slower than
@@ -941,8 +942,8 @@ mod tests {
         let joined =
             runtime.block_on(async { tokio::time::timeout(Duration::from_secs(10), timer).await });
         assert!(
-            joined.is_ok(),
-            "gated timer did not exit after its tick reached the closed gate"
+            matches!(joined, Ok(Ok(()))),
+            "gated timer did not exit cleanly after its tick reached the closed gate: {joined:?}"
         );
         assert!(
             matches!(

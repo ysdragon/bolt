@@ -43,6 +43,10 @@ pub enum ResponseBody {
 }
 
 /// Pending response (set by Ring handler)
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent response flags: header-only, locked, body and metadata recovery"
+)]
 pub struct PendingResponse {
     /// Status.
     pub status: u16,
@@ -59,12 +63,21 @@ pub struct PendingResponse {
     /// handler that ignores the failure cannot overwrite the 400
     /// with a normal body.
     pub locked: bool,
-    /// True when this response was last set or touched while the VM
-    /// error flag was active: by the error handler during an error,
-    /// or by handler code that resumed after the error was handled.
-    /// Dispatch uses it to tell a deliberate recovery response from
-    /// a partial response set before the error, which is discarded.
-    pub after_error: bool,
+    /// True when the status and body were produced or replaced
+    /// while the VM error flag was active: by the error handler
+    /// during an error, or by handler code that resumed after the
+    /// error was handled. Dispatch keeps such a response as a
+    /// deliberate recovery answer. Header and cookie touches do
+    /// not set this flag, so adding a header to a body set before
+    /// the error cannot turn that stale body into a recovery
+    /// answer.
+    pub body_after_error: bool,
+    /// True when headers or cookies were set while the VM error
+    /// flag was active. Dispatch discards a body set before the
+    /// error but keeps these recovery headers and cookies on the
+    /// fallback error response, so an error handler that only
+    /// adds a header still has that header sent.
+    pub meta_after_error: bool,
 }
 
 /// Point copied response headers at a plain-text error body.
@@ -74,7 +87,7 @@ pub struct PendingResponse {
 /// under a different casing would survive next to the new one:
 /// header names in this map are case-sensitive keys, so both are
 /// removed case-insensitively before the plain-text type is set.
-fn set_plain_text_error_headers(headers: &mut HashMap<String, String>) {
+pub(crate) fn set_plain_text_error_headers(headers: &mut HashMap<String, String>) {
     headers.retain(|name, _| {
         !name.eq_ignore_ascii_case("content-encoding") && !name.eq_ignore_ascii_case("content-type")
     });
@@ -90,15 +103,32 @@ fn pending_response_locked(response: &Arc<Mutex<Option<PendingResponse>>>) -> bo
     response.lock().as_ref().is_some_and(|r| r.locked)
 }
 
+/// True when a queued cookie string carries a session id.
+///
+/// Session cookies record server-side state that is already
+/// committed when the cookie is queued: a stored value, a
+/// rotated id, or an invalidated id. Dispatch carries them onto
+/// the fallback error response even when the handler then fails,
+/// so the client never keeps an id the server has dropped.
+pub(crate) fn is_session_cookie(cookie: &str) -> bool {
+    cookie.starts_with("BOLTSESSION=") || cookie.starts_with("__Host-BOLTSESSION=")
+}
+
 impl PendingResponse {
-    /// Take existing.
+    /// Copy the headers, cookies, and recovery-metadata flag from
+    /// the pending response, if any.
+    ///
+    /// Body-setting calls copy headers and cookies into the
+    /// replacement response. The metadata flag travels with them
+    /// so recovery headers set before the body call still count
+    /// as recovery metadata if dispatch later discards the body.
     pub fn take_existing(
         response: &Arc<Mutex<Option<PendingResponse>>>,
-    ) -> (HashMap<String, String>, Vec<String>) {
+    ) -> (HashMap<String, String>, Vec<String>, bool) {
         let guard = response.lock();
         match guard.as_ref() {
-            Some(r) => (r.headers.clone(), r.cookies.clone()),
-            None => (HashMap::new(), Vec::new()),
+            Some(r) => (r.headers.clone(), r.cookies.clone(), r.meta_after_error),
+            None => (HashMap::new(), Vec::new(), false),
         }
     }
 }
@@ -130,7 +160,8 @@ impl std::fmt::Debug for PendingResponse {
             .field("body", &self.body)
             .field("only_headers", &self.only_headers)
             .field("locked", &self.locked)
-            .field("after_error", &self.after_error)
+            .field("body_after_error", &self.body_after_error)
+            .field("meta_after_error", &self.meta_after_error)
             .finish()
     }
 }
@@ -266,7 +297,7 @@ bolt_func!(bolt_respond, |p| {
     unsafe {
         let server = &*(ptr as *const HttpServer);
 
-        let (mut existing_headers, existing_cookies) =
+        let (mut existing_headers, existing_cookies, existing_meta) =
             PendingResponse::take_existing(&server.current_response);
 
         existing_headers
@@ -279,7 +310,8 @@ bolt_func!(bolt_respond, |p| {
             cookies: existing_cookies,
             only_headers: false,
             locked: false,
-            after_error: super::vm_error_now(p),
+            body_after_error: super::vm_error_now(p),
+            meta_after_error: existing_meta,
             body: ResponseBody::Bytes(body),
         });
     }
@@ -339,7 +371,7 @@ bolt_func!(bolt_respond_json, |p| {
     unsafe {
         let server = &*(ptr as *const HttpServer);
 
-        let (mut existing_headers, existing_cookies) =
+        let (mut existing_headers, existing_cookies, existing_meta) =
             PendingResponse::take_existing(&server.current_response);
 
         existing_headers.insert("Content-Type".to_string(), "application/json".to_string());
@@ -350,7 +382,8 @@ bolt_func!(bolt_respond_json, |p| {
             cookies: existing_cookies,
             only_headers: false,
             locked: false,
-            after_error: super::vm_error_now(p),
+            body_after_error: super::vm_error_now(p),
+            meta_after_error: existing_meta,
             body: ResponseBody::Bytes(json_body.as_bytes().to_vec()),
         });
     }
@@ -435,15 +468,9 @@ bolt_func!(bolt_respond_file, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
         let server = &*(ptr as *const HttpServer);
-        let (mut headers, _) = PendingResponse::take_existing(&server.current_response);
+        let (mut headers, existing_cookies, existing_meta) =
+            PendingResponse::take_existing(&server.current_response);
         headers.insert("Content-Type".to_string(), content_type);
-
-        let existing_cookies = server
-            .current_response
-            .lock()
-            .as_ref()
-            .map(|r| r.cookies.clone())
-            .unwrap_or_default();
 
         *server.current_response.lock() = Some(PendingResponse {
             status: 200,
@@ -451,7 +478,8 @@ bolt_func!(bolt_respond_file, |p| {
             cookies: existing_cookies,
             only_headers: false,
             locked: false,
-            after_error: super::vm_error_now(p),
+            body_after_error: super::vm_error_now(p),
+            meta_after_error: existing_meta,
             body: ResponseBody::File(file_path.to_string()),
         });
     }
@@ -491,13 +519,16 @@ bolt_func!(bolt_respond_redirect, |p| {
     // redirect URLs (header injection via Location) with the shared
     // header-value check. Answers 400 directly; returns 0 so callers can
     // branch. Headers/cookies set earlier in the
-    // handler survive the 400.
+    // handler survive the 400. The rejection is locked, like the
+    // invalid-header rejection, so a handler that ignores the 0
+    // return cannot replace the 400 with a normal body.
     if !valid_header_value(url) {
         // SAFETY: ptr is a live HttpServer cpointer (checked above); no lock
         // guards or &mut aliases are live across this block.
         unsafe {
             let server = &*(ptr as *const HttpServer);
-            let (mut headers, cookies) = PendingResponse::take_existing(&server.current_response);
+            let (mut headers, cookies, existing_meta) =
+                PendingResponse::take_existing(&server.current_response);
             set_plain_text_error_headers(&mut headers);
             *server.current_response.lock() = Some(PendingResponse {
                 status: 400,
@@ -507,8 +538,9 @@ bolt_func!(bolt_respond_redirect, |p| {
                     b"redirect: invalid URL (control characters rejected)".to_vec(),
                 ),
                 only_headers: false,
-                locked: false,
-                after_error: super::vm_error_now(p),
+                locked: true,
+                body_after_error: super::vm_error_now(p),
+                meta_after_error: existing_meta,
             });
         }
         ring_ret_number!(p, 0.0);
@@ -526,16 +558,9 @@ bolt_func!(bolt_respond_redirect, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
         let server = &*(ptr as *const HttpServer);
-        let (mut headers, _) = PendingResponse::take_existing(&server.current_response);
+        let (mut headers, existing_cookies, existing_meta) =
+            PendingResponse::take_existing(&server.current_response);
         headers.insert("Location".to_string(), url.to_string());
-
-        // Preserve existing cookies
-        let existing_cookies = server
-            .current_response
-            .lock()
-            .as_ref()
-            .map(|r| r.cookies.clone())
-            .unwrap_or_default();
 
         *server.current_response.lock() = Some(PendingResponse {
             status,
@@ -543,7 +568,8 @@ bolt_func!(bolt_respond_redirect, |p| {
             cookies: existing_cookies,
             only_headers: false,
             locked: false,
-            after_error: super::vm_error_now(p),
+            body_after_error: super::vm_error_now(p),
+            meta_after_error: existing_meta,
             body: ResponseBody::Bytes(Vec::new()),
         });
     }
@@ -589,20 +615,8 @@ bolt_func!(bolt_respond_status, |p| {
     unsafe {
         let server = &*(ptr as *const HttpServer);
 
-        // Preserve existing cookies
-        let existing_cookies = server
-            .current_response
-            .lock()
-            .as_ref()
-            .map(|r| r.cookies.clone())
-            .unwrap_or_default();
-
-        let existing_headers = server
-            .current_response
-            .lock()
-            .as_ref()
-            .map(|r| r.headers.clone())
-            .unwrap_or_default();
+        let (existing_headers, existing_cookies, existing_meta) =
+            PendingResponse::take_existing(&server.current_response);
 
         *server.current_response.lock() = Some(PendingResponse {
             status,
@@ -610,7 +624,8 @@ bolt_func!(bolt_respond_status, |p| {
             cookies: existing_cookies,
             only_headers: false,
             locked: false,
-            after_error: super::vm_error_now(p),
+            body_after_error: super::vm_error_now(p),
+            meta_after_error: existing_meta,
             body: ResponseBody::Bytes(Vec::new()),
         });
     }
@@ -670,7 +685,7 @@ bolt_func!(bolt_respond_binary, |p| {
     unsafe {
         let server = &*(ptr as *const HttpServer);
 
-        let (mut existing_headers, existing_cookies) =
+        let (mut existing_headers, existing_cookies, existing_meta) =
             PendingResponse::take_existing(&server.current_response);
 
         existing_headers.insert("Content-Type".to_string(), content_type);
@@ -681,7 +696,8 @@ bolt_func!(bolt_respond_binary, |p| {
             cookies: existing_cookies,
             only_headers: false,
             locked: false,
-            after_error: super::vm_error_now(p),
+            body_after_error: super::vm_error_now(p),
+            meta_after_error: existing_meta,
             body: ResponseBody::Bytes(body),
         });
     }
@@ -791,7 +807,11 @@ bolt_func!(bolt_set_cookie, |p| {
         let mut guard = server.current_response.lock();
         if let Some(ref mut res) = *guard {
             res.cookies.push(cookie);
-            res.after_error = super::vm_error_now(p);
+            // A cookie alone is metadata, not a recovery body: it
+            // must not bless a body set before the error. Record
+            // only that recovery metadata exists, and keep it
+            // sticky so a later touch cannot clear it.
+            res.meta_after_error |= super::vm_error_now(p);
         } else {
             *guard = Some(PendingResponse {
                 status: 200,
@@ -800,7 +820,8 @@ bolt_func!(bolt_set_cookie, |p| {
                 body: ResponseBody::Bytes(Vec::new()),
                 only_headers: true,
                 locked: false,
-                after_error: super::vm_error_now(p),
+                body_after_error: false,
+                meta_after_error: super::vm_error_now(p),
             });
         }
     }
@@ -899,7 +920,8 @@ bolt_func!(bolt_set_header, |p| {
         // guards or &mut aliases are live across this block.
         unsafe {
             let server = &*(ptr.cast::<HttpServer>());
-            let (mut headers, cookies) = PendingResponse::take_existing(&server.current_response);
+            let (mut headers, cookies, existing_meta) =
+                PendingResponse::take_existing(&server.current_response);
             set_plain_text_error_headers(&mut headers);
             *server.current_response.lock() = Some(PendingResponse {
                 status: 400,
@@ -910,7 +932,8 @@ bolt_func!(bolt_set_header, |p| {
                 ),
                 only_headers: false,
                 locked: true,
-                after_error: super::vm_error_now(p),
+                body_after_error: super::vm_error_now(p),
+                meta_after_error: existing_meta,
             });
         }
         ring_ret_number!(p, 0.0);
@@ -923,7 +946,11 @@ bolt_func!(bolt_set_header, |p| {
         let mut guard = server.current_response.lock();
         if let Some(ref mut res) = *guard {
             res.headers.insert(name.to_string(), value.to_string());
-            res.after_error = super::vm_error_now(p);
+            // A header alone is metadata, not a recovery body: it
+            // must not bless a body set before the error. Record
+            // only that recovery metadata exists, and keep it
+            // sticky so a later touch cannot clear it.
+            res.meta_after_error |= super::vm_error_now(p);
         } else {
             let mut headers = HashMap::new();
             headers.insert(name.to_string(), value.to_string());
@@ -934,7 +961,8 @@ bolt_func!(bolt_set_header, |p| {
                 body: ResponseBody::Bytes(Vec::new()),
                 only_headers: true,
                 locked: false,
-                after_error: super::vm_error_now(p),
+                body_after_error: false,
+                meta_after_error: super::vm_error_now(p),
             });
         }
     }
@@ -1056,7 +1084,8 @@ mod tests {
             body: ResponseBody::Bytes(Vec::new()),
             only_headers: false,
             locked: false,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         })));
         assert!(!pending_response_locked(&open));
         let locked = Arc::new(Mutex::new(Some(PendingResponse {
@@ -1066,7 +1095,8 @@ mod tests {
             body: ResponseBody::Bytes(b"rejected".to_vec()),
             only_headers: false,
             locked: true,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         })));
         assert!(pending_response_locked(&locked));
     }
@@ -1103,9 +1133,10 @@ mod tests {
     #[test]
     fn test_pending_response_take_existing_none() {
         let response = Arc::new(Mutex::new(None));
-        let (headers, cookies) = PendingResponse::take_existing(&response);
+        let (headers, cookies, meta_after_error) = PendingResponse::take_existing(&response);
         assert!(headers.is_empty());
         assert_eq!(cookies, [] as [std::string::String; 0]);
+        assert!(!meta_after_error);
     }
 
     #[test]
@@ -1121,13 +1152,52 @@ mod tests {
             body: ResponseBody::Bytes(b"hello".to_vec()),
             only_headers: false,
             locked: false,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         };
 
         let response = Arc::new(Mutex::new(Some(pending)));
-        let (returned_headers, returned_cookies) = PendingResponse::take_existing(&response);
+        let (returned_headers, returned_cookies, returned_meta) =
+            PendingResponse::take_existing(&response);
         assert_eq!(returned_headers, headers);
         assert_eq!(returned_cookies, cookies);
+        assert!(!returned_meta);
+    }
+
+    #[test]
+    fn test_pending_response_take_existing_carries_meta_flag() {
+        // Recovery headers copied into a replacement response
+        // must keep counting as recovery metadata, so the flag
+        // travels with the copied headers and cookies.
+        let pending = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            body: ResponseBody::Bytes(Vec::new()),
+            only_headers: true,
+            locked: false,
+            body_after_error: false,
+            meta_after_error: true,
+        };
+        let response = Arc::new(Mutex::new(Some(pending)));
+        let (_, _, returned_meta) = PendingResponse::take_existing(&response);
+        assert!(returned_meta);
+    }
+
+    #[test]
+    fn test_is_session_cookie() {
+        assert!(is_session_cookie(
+            "BOLTSESSION=abc.def; Path=/; HttpOnly; SameSite=Lax"
+        ));
+        assert!(is_session_cookie(
+            "__Host-BOLTSESSION=abc.def; Path=/; HttpOnly; SameSite=Lax; Secure"
+        ));
+        assert!(is_session_cookie(
+            "BOLTSESSION=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        ));
+        assert!(!is_session_cookie("session=abc; Path=/"));
+        assert!(!is_session_cookie("token=xyz; Path=/"));
+        assert!(!is_session_cookie(""));
     }
 
     #[test]
@@ -1139,7 +1209,8 @@ mod tests {
             body: ResponseBody::Bytes(vec![]),
             only_headers: true,
             locked: false,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         };
         assert!(pending.only_headers);
 
@@ -1150,7 +1221,8 @@ mod tests {
             body: ResponseBody::Bytes(vec![]),
             only_headers: false,
             locked: false,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         };
         assert!(!pending.only_headers);
     }
@@ -1186,14 +1258,15 @@ mod tests {
             body: ResponseBody::Bytes(b"body".to_vec()),
             only_headers: false,
             locked: false,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         })));
 
         let handles: Vec<_> = (0..20)
             .map(|_| {
                 let response = Arc::clone(&response);
                 std::thread::spawn(move || {
-                    let (headers, cookies) = PendingResponse::take_existing(&response);
+                    let (headers, cookies, _) = PendingResponse::take_existing(&response);
                     assert!(headers.contains_key("X-Test"));
                     assert_eq!(cookies, vec!["session=abc"]);
                 })
@@ -1214,7 +1287,8 @@ mod tests {
             body: ResponseBody::Bytes(vec![]),
             only_headers: false,
             locked: false,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         };
         assert_eq!(pending.status, 200);
         assert!(pending.headers.is_empty());
@@ -1234,7 +1308,8 @@ mod tests {
             body: ResponseBody::File("/tmp/this_file_does_not_exist_99999.txt".into()),
             only_headers: false,
             locked: false,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         };
         match pending.body {
             ResponseBody::File(path) => {

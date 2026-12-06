@@ -36,7 +36,7 @@ use std::time::Duration;
 use super::{
     AppState, HttpServer, MAX_LIMITER_KEYS, PendingResponse, ResponseBody, RouteLimiterCheck,
     RouteMeta, UploadedFile, VmWork, build_route_limiter, check_route_constraints, is_ip_allowed,
-    rate_limit_key, route_limiter_check, validate_route_schemas,
+    rate_limit_key, validate_route_schemas,
 };
 use crate::HTTP_SERVER_TYPE;
 
@@ -360,10 +360,6 @@ pub(crate) fn parse_client_ip(client_ip_str: &str) -> std::net::IpAddr {
 
 static REQUEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Amortizes the per-route limiter stale-key sweep across requests
-/// (see the rate-limit step in `handle_request`).
-static LIMITER_SWEEP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Hex chars taken from the high 64 bits of a `UUIDv4` (48 bits of entropy;
 /// the version nibble sits at hex index 12, so all 12 chars are random).
 const REQUEST_TAG_HEX_CHARS: usize = 12;
@@ -493,23 +489,12 @@ pub(crate) async fn handle_request(
             .limiter
             .get_or_init(|| build_route_limiter(max_req, window_secs));
         let key = rate_limit_key(&client_ip_str);
-        // The stale-key sweep is an O(n) scan over every key;
-        // amortize it so a flood of new keys at the cap cannot
-        // force a full scan per request.
-        let allow_sweep = LIMITER_SWEEP_COUNTER
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .is_multiple_of(64);
         // The cap rejects only keys the limiter does not track
         // yet; tracked clients keep their quota check at the cap
-        // instead of being denied outright.
-        match route_limiter_check(
-            limiter,
-            &meta.limiter_keys,
-            &key,
-            MAX_LIMITER_KEYS,
-            window_secs,
-            allow_sweep,
-        ) {
+        // instead of being denied outright. The stale-key sweep
+        // is amortized by the limiter's own counter, so a busy
+        // route cannot spend another route's sweep opportunities.
+        match limiter.check(&key, MAX_LIMITER_KEYS) {
             RouteLimiterCheck::Allowed => {}
             RouteLimiterCheck::QuotaExceeded => {
                 return HttpResponse::TooManyRequests()
@@ -785,6 +770,7 @@ pub(crate) async fn handle_request(
         if state.vm_http_tx.send(vm_req).await.is_err() {
             return VmOutcome::ChannelDown;
         }
+        super::run::notify_vm_work();
         VmOutcome::Done(response_rx.await.unwrap_or(None))
     })
     .await;

@@ -369,10 +369,15 @@ impl HttpServer {
         });
     }
 
-    /// Set route description.
+    /// Set route description on the most recently registered
+    /// route with this method and path. Route modifiers are
+    /// always called right after the route they describe is
+    /// registered, so when two routes share a method and
+    /// normalized path the later one is the intended target
+    /// and the earlier one is left alone.
     pub fn set_route_description(&mut self, method: &str, path: &str, description: &str) {
         let actix_path = convert_path_params(path);
-        for route in &mut self.routes {
+        for route in self.routes.iter_mut().rev() {
             if route.method == method.to_uppercase() && route.path == actix_path {
                 route.description = Some(description.to_string());
                 break;
@@ -380,10 +385,13 @@ impl HttpServer {
         }
     }
 
-    /// Add route tag.
+    /// Add route tag to the most recently registered route
+    /// with this method and path, for the same reason as
+    /// the description setter: a later duplicate must not
+    /// retag the earlier route.
     pub fn add_route_tag(&mut self, method: &str, path: &str, tag: &str) {
         let actix_path = convert_path_params(path);
-        for route in &mut self.routes {
+        for route in self.routes.iter_mut().rev() {
             if route.method == method.to_uppercase() && route.path == actix_path {
                 if !route.tags.contains(&tag.to_string()) {
                     route.tags.push(tag.to_string());
@@ -407,14 +415,17 @@ impl HttpServer {
         found
     }
 
-    /// Set the request body schema on the route with this method and
-    /// path. The route is identified the same way descriptions and
-    /// tags identify it, so a handler reused across routes only
-    /// changes the one route the caller named. Returns true when a
-    /// route matched.
+    /// Set the request body schema on the most recently
+    /// registered route with this method and path. The route
+    /// is identified the same way descriptions and tags
+    /// identify it, so a handler reused across routes only
+    /// changes the one route the caller named. When two
+    /// routes share a method and normalized path, the later
+    /// registration wins and the earlier route is untouched.
+    /// Returns true when a route matched.
     pub fn set_route_body_schema(&mut self, method: &str, path: &str, schema_text: &str) -> bool {
         let actix_path = convert_path_params(path);
-        for route in &mut self.routes {
+        for route in self.routes.iter_mut().rev() {
             if route.method == method.to_uppercase() && route.path == actix_path {
                 route.body_schema = Some(schema_text.to_string());
                 return true;
@@ -423,11 +434,13 @@ impl HttpServer {
         false
     }
 
-    /// Set the params schema on the route with this method and path.
-    /// Returns true when a route matched.
+    /// Set the params schema on the most recently registered
+    /// route with this method and path, so a later duplicate
+    /// registration is the one configured, not the earlier
+    /// route. Returns true when a route matched.
     pub fn set_route_params_schema(&mut self, method: &str, path: &str, schema_text: &str) -> bool {
         let actix_path = convert_path_params(path);
-        for route in &mut self.routes {
+        for route in self.routes.iter_mut().rev() {
             if route.method == method.to_uppercase() && route.path == actix_path {
                 route.params_schema = Some(schema_text.to_string());
                 return true;
@@ -436,9 +449,12 @@ impl HttpServer {
         false
     }
 
-    /// Add a response schema for one status code on the route with
-    /// this method and path, replacing an earlier schema for the
-    /// same status. Returns true when a route matched.
+    /// Add a response schema for one status code on the most
+    /// recently registered route with this method and path,
+    /// replacing an earlier schema for the same status on
+    /// that route. A later duplicate registration wins; the
+    /// earlier route is untouched. Returns true when a route
+    /// matched.
     pub fn add_route_response_schema(
         &mut self,
         method: &str,
@@ -447,7 +463,7 @@ impl HttpServer {
         schema_text: &str,
     ) -> bool {
         let actix_path = convert_path_params(path);
-        for route in &mut self.routes {
+        for route in self.routes.iter_mut().rev() {
             if route.method == method.to_uppercase() && route.path == actix_path {
                 if let Some(existing) = route
                     .response_schemas
@@ -530,7 +546,7 @@ pub(crate) mod test_support {
         AppState, Arc, DashMap, HashMap, MAX_LIMITER_KEYS, Mutex, PendingResponse, ResponseBody,
         RouteDefinition, RouteLimiterCheck, RouteMeta, VmWork, build_route_limiter,
         build_route_metas, check_route_constraints, handle_request, is_ip_allowed, next_request_id,
-        parse_client_ip, rate_limit_key, request_id_string, route_limiter_check,
+        parse_client_ip, rate_limit_key, request_id_string,
     };
     use actix_web::{App, web};
     use std::sync::OnceLock;
@@ -550,7 +566,6 @@ pub(crate) mod test_support {
             before_middleware: Vec::new(),
             after_middleware: Vec::new(),
             limiter: OnceLock::new(),
-            limiter_keys: dashmap::DashMap::new(),
             body_validator: None,
             params_validator: None,
         })
@@ -606,14 +621,7 @@ pub(crate) mod test_support {
                 .limiter
                 .get_or_init(|| build_route_limiter(max_req, window_secs));
             let key = rate_limit_key(&peer);
-            match route_limiter_check(
-                limiter,
-                &meta.limiter_keys,
-                &key,
-                MAX_LIMITER_KEYS,
-                window_secs,
-                true,
-            ) {
+            match limiter.check(&key, MAX_LIMITER_KEYS) {
                 RouteLimiterCheck::Allowed => {}
                 RouteLimiterCheck::QuotaExceeded | RouteLimiterCheck::CapacityExceeded => {
                     return actix_web::HttpResponse::TooManyRequests().body("Too Many Requests");
@@ -841,7 +849,8 @@ pub(crate) mod test_support {
                         body: ResponseBody::Bytes(b"ok".to_vec()),
                         only_headers: false,
                         locked: false,
-                        after_error: false,
+                        body_after_error: false,
+                        meta_after_error: false,
                     }));
                 }
             }
@@ -1017,6 +1026,98 @@ mod tests {
             Some("{\"type\":\"object\"}")
         );
         assert_eq!(second.response_schemas.len(), 1);
+    }
+
+    #[test]
+    fn test_route_setters_target_last_duplicate_not_first() {
+        // Two routes share a method and normalized path with
+        // different handlers. A setter called after the second
+        // registration must configure the second route only;
+        // the earlier route stays untouched.
+        let mut server = HttpServer::new(std::ptr::null_mut());
+        server.add_route("POST", "/dup", "first_handler");
+        server.add_route("POST", "/dup", "second_handler");
+        server.add_route("POST", "/other", "other_handler");
+
+        assert!(server.set_route_body_schema("POST", "/dup", "{\"type\":\"object\"}"));
+        assert!(server.set_route_params_schema("POST", "/dup", "{\"type\":\"object\"}"));
+        assert!(server.add_route_response_schema("POST", "/dup", 200, "{\"type\":\"object\"}"));
+        server.set_route_description("POST", "/dup", "second route");
+        server.add_route_tag("POST", "/dup", "second");
+
+        let first = &server.routes[0];
+        assert!(first.body_schema.is_none(), "earlier route got body schema");
+        assert!(
+            first.params_schema.is_none(),
+            "earlier route got params schema"
+        );
+        assert!(
+            first.response_schemas.is_empty(),
+            "earlier route got response schema"
+        );
+        assert!(first.description.is_none(), "earlier route got description");
+        assert!(first.tags.is_empty(), "earlier route got tag");
+
+        let second = &server.routes[1];
+        assert_eq!(second.body_schema.as_deref(), Some("{\"type\":\"object\"}"));
+        assert_eq!(
+            second.params_schema.as_deref(),
+            Some("{\"type\":\"object\"}")
+        );
+        assert_eq!(second.response_schemas.len(), 1);
+        assert_eq!(second.description.as_deref(), Some("second route"));
+        assert_eq!(second.tags, vec!["second"]);
+
+        // A distinct path stays independently configurable.
+        assert!(server.set_route_body_schema("POST", "/other", "{\"type\":\"array\"}"));
+        assert_eq!(
+            server.routes[2].body_schema.as_deref(),
+            Some("{\"type\":\"array\"}")
+        );
+        assert_eq!(
+            server.routes[1].body_schema.as_deref(),
+            Some("{\"type\":\"object\"}")
+        );
+    }
+
+    #[test]
+    fn test_route_setters_follow_each_registration_in_sequence() {
+        // A setter after the first of two colliding routes
+        // configures that first route; a setter after the
+        // second configures the second, leaving the first
+        // schema in place.
+        let mut server = HttpServer::new(std::ptr::null_mut());
+        server.add_route("POST", "/seq", "first_handler");
+        assert!(server.set_route_body_schema("POST", "/seq", "{\"type\":\"object\"}"));
+        server.add_route("POST", "/seq", "second_handler");
+        assert!(server.set_route_body_schema("POST", "/seq", "{\"type\":\"array\"}"));
+
+        assert_eq!(
+            server.routes[0].body_schema.as_deref(),
+            Some("{\"type\":\"object\"}"),
+            "first route schema was overwritten"
+        );
+        assert_eq!(
+            server.routes[1].body_schema.as_deref(),
+            Some("{\"type\":\"array\"}")
+        );
+    }
+
+    #[test]
+    fn test_route_setters_collide_after_normalization() {
+        // "/users/:id" and "/users/{id}" normalize to the
+        // same actix path, so the later registration is the
+        // setter target.
+        let mut server = HttpServer::new(std::ptr::null_mut());
+        server.add_route("GET", "/users/:id", "first_handler");
+        server.add_route("GET", "/users/{id}", "second_handler");
+
+        assert!(server.set_route_params_schema("GET", "/users/:id", "{\"type\":\"object\"}"));
+        assert!(server.routes[0].params_schema.is_none());
+        assert_eq!(
+            server.routes[1].params_schema.as_deref(),
+            Some("{\"type\":\"object\"}")
+        );
     }
 
     #[test]
@@ -1355,7 +1456,8 @@ mod tests {
             body: ResponseBody::Bytes(b"body-secret".to_vec()),
             only_headers: false,
             locked: false,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         };
         let out = format!("{res:?}");
         assert!(!out.contains("signed-secret"), "cookie leaked: {out}");

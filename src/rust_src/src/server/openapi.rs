@@ -725,15 +725,18 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
 /// before lookup; a slash-free fragment is treated as a JSON Schema
 /// anchor (`$anchor` or an `$id` fragment). Keywords sitting next to
 /// a `$ref` are kept: JSON Schema evaluates the referenced schema
-/// and its siblings as an intersection, so the siblings stay in
-/// their own schema object next to the referenced schema under
-/// `allOf` instead of being merged flat into it. A flat merge
-/// would lose the boundary between the two sides whenever both
-/// constrain the same aspect through different keywords.
+/// and its siblings as an intersection, so the referenced schema
+/// sits alone under `allOf` and the siblings stay on the enclosing
+/// schema object, where keywords that look at adjacent applicators
+/// see the referenced schema. A flat merge into the referenced
+/// schema would lose the boundary between the two sides whenever
+/// both constrain the same aspect through different keywords. A
+/// boolean target intersects directly: `true` leaves just the
+/// siblings, `false` leaves `false`.
 ///
 /// Returns `None` when the schema cannot be inlined safely: an
-/// external/missing/cyclic reference, a boolean target with sibling
-/// keywords, or an expansion past [`MAX_RESOLVED_SCHEMA_NODES`] or
+/// external/missing/cyclic reference, a non-schema target, or an
+/// expansion past [`MAX_RESOLVED_SCHEMA_NODES`] or
 /// [`MAX_RESOLVED_SCHEMA_BYTES`]. Callers omit the affected
 /// `OpenAPI` schema rather than emitting a reference the document
 /// cannot resolve.
@@ -789,16 +792,32 @@ enum RefPosition {
     NameMap,
 }
 
+/// Length of a string as serialized inside JSON quotes: the
+/// escape expansion `serde_json` applies. A quote or backslash
+/// takes two bytes, the control characters with a short escape
+/// take two, and the remaining control characters take six
+/// (`\u00XX`); every other character keeps its UTF-8 length.
+fn escaped_json_len(text: &str) -> usize {
+    text.chars().fold(0usize, |total, ch| {
+        let escaped = match ch {
+            '"' | '\\' | '\u{0008}' | '\u{000C}' | '\n' | '\r' | '\t' => 2,
+            ch if (ch as u32) < 0x20 => 6,
+            ch => ch.len_utf8(),
+        };
+        total.saturating_add(escaped)
+    })
+}
+
 /// Approximate serialized size of a JSON value, used to charge
-/// cloned output against the byte budget. Counts string and key
-/// bytes plus a small allowance per node, saturating instead of
-/// overflowing on pathological input.
+/// cloned output against the byte budget. Counts escaped string
+/// and key bytes plus a small allowance per node, saturating
+/// instead of overflowing on pathological input.
 fn value_byte_size(value: &serde_json::Value) -> usize {
     match value {
         serde_json::Value::Null => 4,
         serde_json::Value::Bool(_) => 5,
         serde_json::Value::Number(number) => number.to_string().len(),
-        serde_json::Value::String(text) => text.len().saturating_add(2),
+        serde_json::Value::String(text) => escaped_json_len(text).saturating_add(2),
         serde_json::Value::Array(items) => items.iter().fold(2usize, |total, item| {
             total
                 .saturating_add(value_byte_size(item))
@@ -806,7 +825,7 @@ fn value_byte_size(value: &serde_json::Value) -> usize {
         }),
         serde_json::Value::Object(map) => map.iter().fold(2usize, |total, (key, item)| {
             total
-                .saturating_add(key.len())
+                .saturating_add(escaped_json_len(key))
                 .saturating_add(3)
                 .saturating_add(value_byte_size(item))
         }),
@@ -936,15 +955,9 @@ fn resolve_local_refs_inner(
                 if siblings.is_empty() {
                     return Some(resolved);
                 }
-                let serde_json::Value::Object(base) = resolved else {
-                    // A non-object target (a boolean schema) cannot
-                    // carry sibling keywords; omitting the schema is
-                    // safer than emitting the unresolved ref.
-                    return None;
-                };
                 let mut sibling_map = serde_json::Map::with_capacity(siblings.len());
                 for (key, value) in siblings {
-                    charge_byte_budget(byte_budget, key.len())?;
+                    charge_byte_budget(byte_budget, escaped_json_len(key).saturating_add(2))?;
                     sibling_map.insert(
                         key.clone(),
                         resolve_schema_child(
@@ -958,20 +971,7 @@ fn resolve_local_refs_inner(
                         )?,
                     );
                 }
-                // JSON Schema evaluates the referenced schema and its
-                // siblings as an intersection: both apply. Keep the
-                // siblings in their own schema object next to the
-                // referenced schema under allOf. Merging distinct
-                // keyword names flat into the base would still drop
-                // one side whenever the two sides constrain the
-                // same aspect through different keywords, and it
-                // would hide which side each constraint came from.
-                Some(serde_json::json!({
-                    "allOf": [
-                        serde_json::Value::Object(base),
-                        serde_json::Value::Object(sibling_map),
-                    ]
-                }))
+                merge_ref_siblings(resolved, sibling_map)
             } else {
                 resolve_object_entries(map, root, resolving, depth, budget, byte_budget, position)
             }
@@ -1002,6 +1002,58 @@ fn resolve_local_refs_inner(
     }
 }
 
+/// Combine a resolved `$ref` target with the siblings that
+/// appeared next to the reference. JSON Schema evaluates both as
+/// an intersection: both apply.
+fn merge_ref_siblings(
+    resolved: serde_json::Value,
+    sibling_map: serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Value> {
+    match resolved {
+        // A boolean target is a valid schema: `true` accepts
+        // everything, so the intersection is just the siblings;
+        // `false` accepts nothing, so the intersection is `false`
+        // itself.
+        serde_json::Value::Bool(true) => Some(serde_json::Value::Object(sibling_map)),
+        serde_json::Value::Bool(false) => Some(serde_json::Value::Bool(false)),
+        serde_json::Value::Object(base) => {
+            // Keep the referenced schema alone inside allOf and
+            // the siblings on the enclosing object, where keywords
+            // that look at adjacent applicators, such as
+            // unevaluatedProperties and additionalProperties, see
+            // the referenced schema. Inside their own allOf member
+            // they would see none of it. A sibling allOf folds in
+            // beside the referenced schema instead of colliding
+            // with it.
+            let mut enclosing = sibling_map;
+            match enclosing.get_mut("allOf") {
+                Some(serde_json::Value::Array(members)) => {
+                    members.insert(0, serde_json::Value::Object(base));
+                }
+                Some(_) => {
+                    return Some(serde_json::json!({
+                        "allOf": [
+                            serde_json::Value::Object(base),
+                            serde_json::Value::Object(enclosing),
+                        ]
+                    }));
+                }
+                None => {
+                    enclosing.insert(
+                        "allOf".to_string(),
+                        serde_json::Value::Array(vec![serde_json::Value::Object(base)]),
+                    );
+                }
+            }
+            Some(serde_json::Value::Object(enclosing))
+        }
+        // A non-object, non-boolean target is not a schema at
+        // all; omitting is safer than emitting an unresolved
+        // reference.
+        _ => None,
+    }
+}
+
 /// Resolve every entry of a plain (non-reference) schema object.
 /// Inside a name-keyed map the keys are names and each value is
 /// a schema; everywhere else each key is a schema keyword whose
@@ -1017,7 +1069,7 @@ fn resolve_object_entries(
 ) -> Option<serde_json::Value> {
     let mut resolved = serde_json::Map::with_capacity(map.len());
     for (key, value) in map {
-        charge_byte_budget(byte_budget, key.len())?;
+        charge_byte_budget(byte_budget, escaped_json_len(key).saturating_add(2))?;
         let child = if matches!(position, RefPosition::NameMap) {
             resolve_local_refs_inner(
                 value,
@@ -1413,8 +1465,9 @@ mod tests {
     fn test_resolve_local_refs_keeps_additional_properties_sibling() {
         // A constraint sitting next to a $ref applies together
         // with the referenced schema, so inlining must keep both
-        // sides: the siblings stay in their own schema object
-        // next to the referenced schema under allOf, whether or
+        // sides: the referenced schema sits alone under allOf
+        // and the sibling stays on the enclosing schema object,
+        // where it sees the referenced properties, whether or
         // not the two sides use the same keyword names.
         let schema = serde_json::json!({
             "type": "object",
@@ -1436,24 +1489,32 @@ mod tests {
         let merged = &resolved["properties"]["merged"];
         let merged_all_of = merged["allOf"]
             .as_array()
-            .expect("sibling must stay beside the reference under allOf: {merged}");
-        assert_eq!(merged_all_of.len(), 2, "both sides kept: {merged}");
+            .expect("referenced schema under allOf: {merged}");
+        assert_eq!(
+            merged_all_of.len(),
+            1,
+            "only the target inside allOf: {merged}"
+        );
         assert_eq!(
             merged_all_of[0]["properties"]["x"]["type"], "string",
             "referenced properties kept: {merged}"
         );
         assert_eq!(
-            merged_all_of[1]["additionalProperties"], false,
-            "sibling kept in its own schema object: {merged}"
+            merged["additionalProperties"], false,
+            "sibling kept on the enclosing schema: {merged}"
         );
 
         let intersected = &resolved["properties"]["intersected"];
         let all_of = intersected["allOf"]
             .as_array()
-            .expect("colliding sibling must produce allOf: {intersected}");
-        assert_eq!(all_of.len(), 2, "both sides kept: {intersected}");
+            .expect("referenced schema under allOf: {intersected}");
+        assert_eq!(
+            all_of.len(),
+            1,
+            "only the target inside allOf: {intersected}"
+        );
         assert_eq!(all_of[0]["additionalProperties"], true);
-        assert_eq!(all_of[1]["additionalProperties"], false);
+        assert_eq!(intersected["additionalProperties"], false);
     }
 
     #[test]
@@ -1700,9 +1761,9 @@ mod tests {
 
     #[test]
     fn test_inject_parameter_schemas_keeps_ref_siblings() {
-        // Keywords sitting next to a $ref survive inlining in
-        // their own schema object beside the referenced schema
-        // under allOf, not merged flat into it.
+        // Keywords sitting next to a $ref survive inlining on
+        // the enclosing schema object beside the referenced
+        // schema under allOf, not merged flat into it.
         let mut operation = serde_json::Map::new();
         let schema = serde_json::json!({
             "type": "object",
@@ -1722,10 +1783,10 @@ mod tests {
             .expect("verbose parameter");
         let all_of = verbose["schema"]["allOf"]
             .as_array()
-            .expect("sibling must stay beside the reference under allOf: {verbose}");
-        assert_eq!(all_of.len(), 2, "both sides kept: {verbose}");
+            .expect("referenced schema under allOf: {verbose}");
+        assert_eq!(all_of.len(), 1, "only the target inside allOf: {verbose}");
         assert_eq!(all_of[0]["enum"], serde_json::json!(["0", "1"]));
-        assert_eq!(all_of[1]["description"], "verbosity");
+        assert_eq!(verbose["schema"]["description"], "verbosity");
     }
 
     #[test]
@@ -1753,14 +1814,14 @@ mod tests {
         let all_of = payload["schema"]["allOf"]
             .as_array()
             .expect("collision must produce allOf: {payload}");
-        assert_eq!(all_of.len(), 2, "both sides kept: {payload}");
+        assert_eq!(all_of.len(), 1, "only the target inside allOf: {payload}");
         assert_eq!(
             all_of[0]["properties"]["x"]["type"], "string",
             "referenced properties kept: {payload}"
         );
         assert_eq!(
-            all_of[1]["properties"]["y"]["type"], "integer",
-            "sibling properties kept: {payload}"
+            payload["schema"]["properties"]["y"]["type"], "integer",
+            "sibling properties kept on the enclosing schema: {payload}"
         );
     }
 
@@ -1989,6 +2050,141 @@ mod tests {
         assert!(
             resolve_local_refs(&annotated, &annotated).is_none(),
             "two clones of a 400 KB description exceed the byte budget"
+        );
+    }
+
+    #[test]
+    fn test_resolve_local_refs_boolean_true_target_with_siblings() {
+        // A boolean schema is a valid reference target: `true`
+        // accepts everything, so intersecting it with sibling
+        // keywords leaves just the siblings. The schema must not
+        // be omitted merely because the target is not an object.
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": {"anything": true},
+            "properties": {
+                "free": {"$ref": "#/$defs/anything", "type": "string", "description": "any text"}
+            }
+        });
+        let resolved = resolve_local_refs(&schema, &schema).expect("schema resolves");
+        let free = &resolved["properties"]["free"];
+        assert_eq!(free["type"], "string", "siblings kept: {free}");
+        assert_eq!(free["description"], "any text", "siblings kept: {free}");
+    }
+
+    #[test]
+    fn test_resolve_local_refs_boolean_false_target_with_siblings() {
+        // `false` accepts nothing, so intersecting it with any
+        // sibling keywords still accepts nothing: the resolved
+        // schema is `false` itself, not an omitted schema.
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": {"nothing": false},
+            "properties": {
+                "never": {"$ref": "#/$defs/nothing", "description": "unreachable"}
+            }
+        });
+        let resolved = resolve_local_refs(&schema, &schema).expect("schema resolves");
+        assert_eq!(
+            resolved["properties"]["never"],
+            serde_json::Value::Bool(false),
+            "false target dominates its siblings"
+        );
+    }
+
+    #[test]
+    fn test_resolve_local_refs_unevaluated_properties_stays_on_enclosing_schema() {
+        // unevaluatedProperties only sees properties evaluated by
+        // applicators in the same schema object, so it must stay
+        // next to the allOf that carries the referenced schema.
+        // Inside its own allOf member it would see none of the
+        // referenced properties and reject them all.
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": {
+                "obj": {"type": "object", "properties": {"x": {"type": "string"}}}
+            },
+            "properties": {
+                "closed": {"$ref": "#/$defs/obj", "unevaluatedProperties": false}
+            }
+        });
+        let resolved = resolve_local_refs(&schema, &schema).expect("schema resolves");
+        let closed = &resolved["properties"]["closed"];
+        assert_eq!(
+            closed["unevaluatedProperties"], false,
+            "sibling stays on the enclosing schema: {closed}"
+        );
+        let all_of = closed["allOf"]
+            .as_array()
+            .expect("referenced schema under allOf: {closed}");
+        assert_eq!(all_of.len(), 1, "only the target inside allOf: {closed}");
+        assert_eq!(
+            all_of[0]["properties"]["x"]["type"], "string",
+            "referenced properties kept: {closed}"
+        );
+        assert!(
+            all_of[0].get("unevaluatedProperties").is_none(),
+            "sibling must not move inside the allOf member: {closed}"
+        );
+    }
+
+    #[test]
+    fn test_value_byte_size_counts_json_escapes() {
+        // The byte budget bounds serialized output, so a string
+        // must be charged at its escaped JSON length: a quote or
+        // backslash takes two bytes, a control character without
+        // a short escape takes six.
+        assert_eq!(value_byte_size(&serde_json::json!("abc")), 5);
+        assert_eq!(value_byte_size(&serde_json::json!("\"")), 4);
+        assert_eq!(value_byte_size(&serde_json::json!("\\")), 4);
+        assert_eq!(value_byte_size(&serde_json::json!("\n")), 4);
+        assert_eq!(value_byte_size(&serde_json::json!("\u{0001}")), 8);
+        assert_eq!(
+            value_byte_size(&serde_json::json!({"a\"b": 1})),
+            2 + (4 + 3) + 1,
+            "object keys are charged escaped too"
+        );
+    }
+
+    #[test]
+    fn test_resolve_local_refs_escape_heavy_value_is_byte_budgeted() {
+        // A default of 200k quote characters is 200k bytes raw
+        // but 400k bytes once serialized, since every quote is
+        // escaped. Charging the raw length would let two clones
+        // plus the definition pass the 1 MiB budget while the
+        // emitted document grows well past it.
+        let quote_default = "\"".repeat(200_000);
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": {
+                "quoted": {"type": "string", "default": quote_default}
+            },
+            "properties": {
+                "first": {"$ref": "#/$defs/quoted"},
+                "second": {"$ref": "#/$defs/quoted"}
+            }
+        });
+        assert!(
+            resolve_local_refs(&schema, &schema).is_none(),
+            "escaped size of two clones exceeds the byte budget"
+        );
+
+        let single = serde_json::json!({
+            "type": "object",
+            "$defs": {
+                "quoted": {"type": "string", "default": quote_default}
+            },
+            "properties": {
+                "first": {"$ref": "#/$defs/quoted"}
+            }
+        });
+        let resolved = resolve_local_refs(&single, &single).expect("single reference resolves");
+        assert_eq!(
+            resolved["properties"]["first"]["default"]
+                .as_str()
+                .map(str::len),
+            Some(200_000),
+            "single escape-heavy default kept whole"
         );
     }
 

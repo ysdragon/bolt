@@ -278,7 +278,10 @@ bolt_func!(bolt_csrf_token, |p| {
                     .any(|c| c.starts_with("BOLTSESSION=") || c.starts_with("__Host-BOLTSESSION="))
                 {
                     res.cookies.push(cookie_val);
-                    res.after_error = super::vm_error_now(p);
+                    // A session cookie is metadata, not a recovery
+                    // body: it must not bless a body set before
+                    // the error.
+                    res.meta_after_error |= super::vm_error_now(p);
                 }
             } else {
                 *response = Some(PendingResponse {
@@ -288,7 +291,8 @@ bolt_func!(bolt_csrf_token, |p| {
                     body: ResponseBody::Bytes(Vec::new()),
                     only_headers: true,
                     locked: false,
-                    after_error: super::vm_error_now(p),
+                    body_after_error: false,
+                    meta_after_error: super::vm_error_now(p),
                 });
             }
         }

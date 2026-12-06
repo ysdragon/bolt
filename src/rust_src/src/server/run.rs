@@ -52,8 +52,8 @@ use super::{
     AppState, BoltCacheExpiry, CorsConfig, HttpServer, JobRegistry, MAX_LIMITER_KEYS,
     PendingResponse, RequestContext, ResponseBody, RouteDefinition, RouteMeta, ServerLifecycle,
     SseEvent, SseRouteDefinition, StaticRoute, TlsConfig, VmPtr, WsEventContext, WsOutMessage,
-    WsRouteDefinition, build_route_app, build_route_metas, docs_ip_guard, parse_proxy_networks,
-    valid_port,
+    WsRouteDefinition, build_route_app, build_route_metas, docs_ip_guard, is_session_cookie,
+    parse_proxy_networks, set_plain_text_error_headers, valid_port,
 };
 use crate::HTTP_SERVER_TYPE;
 use ipnetwork::IpNetwork;
@@ -118,22 +118,115 @@ const VM_DRAIN_CAP: usize = 256;
 /// own channel, so a full backlog can never delay collecting it.
 const WS_BACKLOG_CAP: usize = 256;
 
+/// Longest the idle VM thread blocks waiting for work before it
+/// re-checks the channels anyway. Senders wake it immediately on
+/// enqueue (see `notify_vm_work`), so this timeout is only a safety
+/// net: it bounds the delay if a sender ever misses its wakeup, and
+/// it bounds how long a closed channel goes unnoticed when the last
+/// sender drops without sending. At 100ms the idle thread wakes at
+/// most 10 times per second with no work, instead of polling every
+/// millisecond.
+const VM_IDLE_WAIT: Duration = Duration::from_millis(100);
+
+/// Total time the VM thread may spend delivering already-queued
+/// deferred work after a shutdown signal. Matches the WebSocket
+/// event deadline: connect and disconnect waiters give up after
+/// that long, so delivering later would run callbacks nobody is
+/// waiting for (and the dispatch path skips events whose waiter
+/// already left). The deadline is checked between dispatches, so
+/// one handler that never returns still blocks shutdown, exactly
+/// like a handler already running when shutdown starts.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most deferred items the shutdown drain dispatches. One full
+/// backlog plus one full deferred channel is everything that can
+/// be queued at the moment shutdown starts; anything beyond that
+/// arrived during the drain itself and is left behind so a busy
+/// queue cannot stretch shutdown past the drain deadline by count
+/// alone.
+const SHUTDOWN_DRAIN_CAP: usize = WS_BACKLOG_CAP + VM_DRAIN_CAP;
+
+/// Short grace the shutdown drain waits for deferred work that is
+/// still being enqueued as shutdown starts (a WebSocket reader
+/// task queueing its disconnect event while sockets close). Once
+/// the backlog and the deferred channel both read empty, the drain
+/// waits this long for a late enqueue before giving up, so an idle
+/// shutdown pays at most this much extra time.
+const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_millis(50);
+
+/// Wakeup shared by every sender of VM work and the VM thread.
+///
+/// The VM thread is a plain OS thread, not an async task, so it
+/// cannot await a tokio `Notify`. This condvar pair is the blocking
+/// equivalent: senders set the flag and notify after a successful
+/// enqueue, and the VM thread blocks on it instead of polling both
+/// channels every millisecond. The flag is checked under the lock,
+/// so a notify that lands between the channel check and the wait
+/// is never lost.
+///
+/// Process-global, like `SERVER_STARTED` and the VM thread slot:
+/// the architecture has exactly one VM thread per process, and a
+/// later listen reuses the same wakeup after the previous VM thread
+/// was joined.
+struct VmWakeup {
+    pending: Mutex<bool>,
+    condvar: parking_lot::Condvar,
+}
+
+impl VmWakeup {
+    const fn new() -> Self {
+        Self {
+            pending: Mutex::new(false),
+            condvar: parking_lot::Condvar::new(),
+        }
+    }
+
+    /// Mark work as pending and wake the VM thread. Cheap enough to
+    /// call after every successful enqueue.
+    fn notify(&self) {
+        *self.pending.lock() = true;
+        self.condvar.notify_all();
+    }
+
+    /// Block until work is marked pending or `timeout` passes, then
+    /// clear the flag. Returns at once when the flag is already set.
+    fn wait(&self, timeout: Duration) {
+        let mut pending = self.pending.lock();
+        if !*pending {
+            self.condvar.wait_for(&mut pending, timeout);
+        }
+        *pending = false;
+    }
+}
+
+static VM_WAKEUP: VmWakeup = VmWakeup::new();
+
+/// Wake the VM thread after enqueueing work for it. Every producer
+/// of `VmWork` calls this after a successful send so the idle VM
+/// thread reacts at once instead of on its next timed re-check.
+pub(crate) fn notify_vm_work() {
+    VM_WAKEUP.notify();
+}
+
 /// Collect one batch of VM work from the two bounded channels: HTTP
 /// items form the batch, WebSocket and job items wait in
 /// `ws_backlog` for their per-iteration budget. The HTTP channel is
 /// drained every iteration regardless of backlog state, so deferred
 /// work can never queue ahead of HTTP requests. When both channels
-/// are empty and the backlog is empty, this waits (polling briefly,
-/// since a blocking receive can only wait on one channel) until
-/// work arrives, a shutdown signal lands, or both channels close.
-/// Returns `None` when both channels are closed and nothing was
-/// collected. The boolean reports a shutdown signal: draining stops
-/// there, the caller still dispatches what was collected, and then
-/// exits its loop.
+/// are empty and the backlog is empty, this blocks on `wakeup`
+/// (senders notify after every enqueue, since a blocking receive
+/// can only wait on one channel) until work arrives, a shutdown
+/// signal lands, or both channels close. The wait carries a timeout
+/// fallback so a missed wakeup or a sender dropping without
+/// notifying is noticed within `VM_IDLE_WAIT`. Returns `None` when
+/// both channels are closed and nothing was collected. The boolean
+/// reports a shutdown signal: draining stops there, the caller
+/// still dispatches what was collected, and then exits its loop.
 fn collect_vm_work(
     http_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
     deferred_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
     ws_backlog: &mut VecDeque<VmWork>,
+    wakeup: &VmWakeup,
 ) -> Option<(Vec<VmWork>, bool)> {
     use tokio::sync::mpsc::error::TryRecvError;
 
@@ -189,11 +282,79 @@ fn collect_vm_work(
         if http_closed && deferred_closed {
             return None;
         }
-        // Nothing to do yet: wait briefly and poll again. A
-        // blocking receive can only wait on a single channel, and
+        // Nothing to do yet: block until a sender notifies or the
+        // fallback timeout passes, then check both channels again.
+        // A blocking receive can only wait on a single channel, and
         // work may arrive on either one.
-        std::thread::sleep(Duration::from_millis(1));
+        wakeup.wait(VM_IDLE_WAIT);
     }
+}
+
+/// Deliver deferred work that was already accepted when shutdown
+/// started, instead of abandoning everything past the normal
+/// per-iteration budget. Dispatches from `ws_backlog` first, then
+/// keeps pulling the deferred channel, until the queue is empty,
+/// `cap` items were dispatched, or `deadline` passes, whichever
+/// comes first. The deadline and cap are checked between
+/// dispatches: a handler that never returns blocks the drain the
+/// same way it blocks normal dispatch, so shutdown stays bounded
+/// by one in-flight handler, never by the queue length. When the
+/// queue reads empty, the drain waits one short grace period for
+/// work still being enqueued as shutdown starts (a WebSocket
+/// reader task queueing its disconnect event while sockets close);
+/// a closed channel ends the drain at once because nothing more
+/// can arrive. Returns how many items were dispatched.
+fn drain_deferred_on_shutdown(
+    deferred_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
+    ws_backlog: &mut VecDeque<VmWork>,
+    wakeup: &VmWakeup,
+    deadline: std::time::Instant,
+    cap: usize,
+    dispatch: &mut impl FnMut(VmWork),
+) -> usize {
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    let mut dispatched = 0;
+    let mut grace_used = false;
+    loop {
+        // Refill the backlog from the deferred channel. A second
+        // shutdown signal carries no work; skip it.
+        let mut disconnected = false;
+        while ws_backlog.len() < WS_BACKLOG_CAP {
+            match deferred_rx.try_recv() {
+                Ok(VmWork::Shutdown) => {}
+                Ok(work) => ws_backlog.push_back(work),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        if dispatched >= cap || std::time::Instant::now() >= deadline {
+            break;
+        }
+        if let Some(work) = ws_backlog.pop_front() {
+            dispatch(work);
+            dispatched += 1;
+            continue;
+        }
+
+        // Queue is empty. A closed channel can deliver nothing
+        // more; an open one gets one grace wait for enqueues that
+        // race the shutdown, bounded by the deadline.
+        if disconnected || grace_used {
+            break;
+        }
+        grace_used = true;
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        wakeup.wait(SHUTDOWN_DRAIN_GRACE.min(deadline - now));
+    }
+    dispatched
 }
 
 fn client_request_timeout_ms(request_timeout_ms: u64) -> u64 {
@@ -219,6 +380,36 @@ bolt_func!(bolt_new, |p| {
 /// listener or the VM thread join still touches.
 fn lifecycle_allows_free(state: ServerLifecycle) -> bool {
     matches!(state, ServerLifecycle::Idle)
+}
+
+/// Lifecycle after a stop request. Only a running server moves to
+/// `Stopping`: that state means teardown is in flight and only
+/// `run_server` clears it back to `Idle` after the VM thread join.
+/// Moving an idle server to `Stopping` would strand it there
+/// forever (no teardown is coming to clear it), and both
+/// `bolt_listen` and `bolt_free` require `Idle`, so a stop call
+/// before the first listen or after listen returned must leave
+/// the state untouched. A stop during `Stopping` is a no-op.
+fn lifecycle_after_stop_request(state: ServerLifecycle) -> ServerLifecycle {
+    match state {
+        ServerLifecycle::Running => ServerLifecycle::Stopping,
+        other => other,
+    }
+}
+
+/// Ask a server to stop: clear the running flag, move the
+/// lifecycle toward teardown when a listen is active, and signal
+/// the listener. Safe to call when idle: nothing is listening, so
+/// the signal has no receivers and the lifecycle stays `Idle`,
+/// leaving the server free to listen or be freed afterwards.
+fn request_stop(server: &HttpServer) {
+    *server.running.lock() = false;
+    // Shutdown is only requested here; teardown completes in
+    // run_server after the VM thread join, which clears this.
+    let mut lifecycle = server.lifecycle.lock();
+    *lifecycle = lifecycle_after_stop_request(*lifecycle);
+    drop(lifecycle);
+    let _ = server.server_shutdown_tx.send(());
 }
 
 /// Releases the boxed `HttpServer`. Only valid after `bolt_listen`
@@ -699,16 +890,26 @@ fn should_run_error_handler(resp: &Option<PendingResponse>) -> bool {
 
 /// Drop a partial response when dispatch raised a VM error.
 ///
-/// Headers or a body set before the error belong to a request that
-/// failed as a whole, so they are discarded rather than sent, and
-/// without a replacement the caller produces the 500. A response
-/// set while the error flag was active stands: Ring runs the error
+/// A body set before the error belongs to a request that failed
+/// as a whole, so it is discarded rather than sent. A body set
+/// while the error flag was active stands: Ring runs the error
 /// handler during the failing callback and then resumes the
-/// handler after the error line, so a response set by the error
-/// handler or by resumed handler code is a deliberate recovery
-/// response, not a partial one. Locked rejection responses also
-/// stand, as do all responses from a dispatch that finished
-/// without error, header-only ones included.
+/// handler after the error line, so a status and body set by the
+/// error handler or by resumed handler code is a deliberate
+/// recovery response, not a partial one. Locked rejection
+/// responses also stand, as do all responses from a dispatch
+/// that finished without error, header-only ones included.
+///
+/// Headers and cookies are tracked apart from the body. When
+/// only headers or cookies were set during recovery, the stale
+/// body is still discarded, but the recovery headers and cookies
+/// are kept on a plain-text 500 so the error handler output is
+/// not lost. Session cookies are kept even when queued before
+/// the error: the server-side change behind them is already
+/// committed, and dropping the cookie would leave the client
+/// holding an id the server no longer accepts. Without any
+/// recovery metadata or session cookie to keep, the response is
+/// dropped entirely and the caller produces the 500.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "the single bool is the dispatch error outcome being applied"
@@ -717,10 +918,40 @@ fn discard_response_on_vm_error(
     vm_error: bool,
     response: Option<PendingResponse>,
 ) -> Option<PendingResponse> {
-    match response {
-        Some(r) if vm_error && !r.after_error && !r.locked => None,
-        other => other,
+    let r = response?;
+    if !vm_error || r.locked || r.body_after_error {
+        return Some(r);
     }
+    let session_cookies: Vec<String> = r
+        .cookies
+        .iter()
+        .filter(|cookie| is_session_cookie(cookie))
+        .cloned()
+        .collect();
+    if !r.meta_after_error && session_cookies.is_empty() {
+        return None;
+    }
+    let mut headers = if r.meta_after_error {
+        r.headers
+    } else {
+        HashMap::new()
+    };
+    set_plain_text_error_headers(&mut headers);
+    let cookies = if r.meta_after_error {
+        r.cookies
+    } else {
+        session_cookies
+    };
+    Some(PendingResponse {
+        status: 500,
+        headers,
+        cookies,
+        body: ResponseBody::Bytes(b"Internal Server Error".to_vec()),
+        only_headers: false,
+        locked: false,
+        body_after_error: false,
+        meta_after_error: false,
+    })
 }
 
 /// True while a VM thread owns the VM: a server is listening or a
@@ -859,63 +1090,77 @@ async fn run_server(
                 let vm_ptr = vm_ptr as *mut c_void;
                 let mut ws_backlog: VecDeque<VmWork> = VecDeque::new();
 
-                'vm_loop: loop {
-                    let Some((http_batch, shutdown)) = collect_vm_work(
-                        &mut vm_http_rx,
-                        &mut vm_deferred_rx,
-                        &mut ws_backlog,
-                    ) else {
-                        break 'vm_loop;
-                    };
+                // Dispatch one HTTP work item on the VM. Extracted
+                // from the loop body so the shutdown drain below can
+                // deliver an HTTP item that arrived on the deferred
+                // channel through the same path.
+                let dispatch_http = |work: VmWork| {
+                    if let VmWork::Http {
+                        ctx,
+                        meta,
+                        response_tx,
+                    } = work
+                    {
+                        // The requester already timed out;
+                        // skip the handler so it causes no side effects.
+                        if response_tx.is_closed() {
+                            return;
+                        }
+                        let handler_name = &meta.handler_name;
+                        // Effective because the release profile uses panic=unwind
+                        // After a caught panic the VM may hold
+                        // mid-call state; the error flag is cleared before the
+                        // next dispatch.
+                        // This catch_unwind is the outer boundary. Each
+                        // Ring callback also runs behind its own panic
+                        // boundary (see src/panic_guard.rs), so a panic
+                        // in callback code becomes a Ring error before
+                        // it can unwind through the VM's C frames.
+                        let result =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                // INVARIANT: every
+                                // handler dispatch must clear the VM error
+                                // flag first (bolt_vm_clear_error_flag),
+                                // so a previous request's passerror state
+                                // cannot suppress this request's errors.
+                                // Both dispatch sites (HTTP and WebSocket)
+                                // follow this; new dispatch paths must too.
+                                // SAFETY: vm_ptr is the live VM, used only on this
+                                // thread while run_server is active.
+                                unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
+                                *current_request.lock() = Some(ctx);
+                                *current_response.lock() = None;
 
-                    for work in http_batch {
-                        if let VmWork::Http {
-                            ctx,
-                            meta,
-                            response_tx,
-                        } = work
-                        {
-                            // The requester already timed out;
-                            // skip the handler so it causes no side effects.
-                            if response_tx.is_closed() {
-                                continue;
-                            }
-                            let handler_name = &meta.handler_name;
-                            // Effective because the release profile uses panic=unwind
-                            // After a caught panic the VM may hold
-                            // mid-call state; the error flag is cleared before the
-                            // next dispatch.
-                            // This catch_unwind is the outer boundary. Each
-                            // Ring callback also runs behind its own panic
-                            // boundary (see src/panic_guard.rs), so a panic
-                            // in callback code becomes a Ring error before
-                            // it can unwind through the VM's C frames.
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    // INVARIANT: every
-                                    // handler dispatch must clear the VM error
-                                    // flag first (bolt_vm_clear_error_flag),
-                                    // so a previous request's passerror state
-                                    // cannot suppress this request's errors.
-                                    // Both dispatch sites (HTTP and WebSocket)
-                                    // follow this; new dispatch paths must too.
-                                    // SAFETY: vm_ptr is the live VM, used only on this
-                                    // thread while run_server is active.
-                                    unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
-                                    *current_request.lock() = Some(ctx);
-                                    *current_response.lock() = None;
+                                // Route metadata arrives with the work item:
+                                // no scan of all routes on the VM thread.
+                                let mut aborted = false;
+                                // Set when any callback raised a VM
+                                // error, as opposed to aborting by
+                                // producing a response: an error
+                                // discards the partial response
+                                // below, a produced response stands.
+                                let mut vm_error = false;
 
-                                    // Route metadata arrives with the work item:
-                                    // no scan of all routes on the VM thread.
-                                    let mut aborted = false;
-                                    // Set when any callback raised a VM
-                                    // error, as opposed to aborting by
-                                    // producing a response: an error
-                                    // discards the partial response
-                                    // below, a produced response stands.
-                                    let mut vm_error = false;
+                                for bh in &before_handlers {
+                                    call_vm_function(vm_ptr, bh);
+                                    if vm_error_active(vm_ptr) {
+                                        aborted = true;
+                                        vm_error = true;
+                                        break;
+                                    }
+                                    {
+                                        let guard = current_response.lock();
+                                        if let Some(ref res) = *guard
+                                            && !res.only_headers
+                                        {
+                                            aborted = true;
+                                            break;
+                                        }
+                                    }
+                                }
 
-                                    for bh in &before_handlers {
+                                if !aborted {
+                                    for bh in &meta.before_middleware {
                                         call_vm_function(vm_ptr, bh);
                                         if vm_error_active(vm_ptr) {
                                             aborted = true;
@@ -932,15 +1177,226 @@ async fn run_server(
                                             }
                                         }
                                     }
+                                }
 
+                                if !aborted {
+                                    call_vm_function(vm_ptr, handler_name);
+                                    if vm_error_active(vm_ptr) {
+                                        aborted = true;
+                                        vm_error = true;
+                                    }
+                                }
+
+                                if !aborted {
+                                    for ah in &meta.after_middleware {
+                                        call_vm_function(vm_ptr, ah);
+                                        if vm_error_active(vm_ptr) {
+                                            aborted = true;
+                                            vm_error = true;
+                                            break;
+                                        }
+                                    }
                                     if !aborted {
-                                        for bh in &meta.before_middleware {
-                                            call_vm_function(vm_ptr, bh);
+                                        for ah in &after_handlers {
+                                            call_vm_function(vm_ptr, ah);
                                             if vm_error_active(vm_ptr) {
-                                                aborted = true;
                                                 vm_error = true;
                                                 break;
                                             }
+                                        }
+                                    }
+                                }
+
+                                let mut response = discard_response_on_vm_error(
+                                    vm_error,
+                                    current_response.lock().take(),
+                                );
+
+                                // When dispatch raised a VM error, Ring
+                                // already ran the error handler during
+                                // the failing callback (the VM calls
+                                // ringvm_errorhandler, which invokes
+                                // the registered handler and then
+                                // resumes execution). Calling it again
+                                // here would fire its side effects a
+                                // second time for the same request, so
+                                // this fallback only covers dispatches
+                                // that produced no response and no
+                                // error.
+                                if !vm_error
+                                    && should_run_error_handler(&response)
+                                    && let Some(ref eh) = error_handler_for_vm
+                                {
+                                    call_vm_function(vm_ptr, eh);
+                                    response = current_response.lock().take();
+                                }
+
+                                response
+                            }));
+
+                        if let Ok(response) = result {
+                            let _ = response_tx.send(response);
+                            *current_request.lock() = None;
+                        } else {
+                            eprintln!("[bolt] VM panic in HTTP handler: {handler_name}");
+                            *current_request.lock() = None;
+                            *current_response.lock() = None;
+                            let _ = response_tx.send(Some(PendingResponse {
+                                status: 500,
+                                headers: HashMap::new(),
+                                cookies: Vec::new(),
+                                body: ResponseBody::Bytes(b"Internal Server Error".to_vec()),
+                                only_headers: false,
+                                locked: false,
+                                body_after_error: false,
+                                meta_after_error: false,
+                            }));
+                        }
+                    }
+                };
+
+                // Dispatch one deferred work item (WebSocket event
+                // or job tick) on the VM. Extracted from the loop
+                // body so the shutdown drain below delivers queued
+                // items through the same path as normal dispatch.
+                let dispatch_deferred = |work: VmWork| {
+                    match work {
+                        VmWork::Job {
+                            handler_name,
+                            job_id,
+                            done_tx,
+                        } => {
+                            // A job cancelled or replaced after its
+                            // tick was queued must not run. begin_run
+                            // checks registration and counts the run
+                            // as in flight under one lock hold, so
+                            // cancel_all either waits for this run
+                            // or the run never starts.
+                            if job_registry_for_vm.begin_run(job_id) {
+                                let handler_name_clone = handler_name.clone();
+                                // Effective because the release profile
+                                // uses panic=unwind; the error flag is
+                                // cleared per dispatch like every other
+                                // handler call, so one failing job
+                                // cannot suppress later errors.
+                                let result = std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| {
+                                        // SAFETY: vm_ptr is the live VM, used only on this
+                                        // thread while run_server is active.
+                                        unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
+                                        *current_response.lock() = None;
+                                        call_vm_function(vm_ptr, &handler_name_clone);
+                                        let errored = vm_error_active(vm_ptr);
+                                        *current_response.lock() = None;
+                                        errored
+                                    }),
+                                );
+                                match result {
+                                    Ok(false) => {
+                                        job_registry_for_vm.record_run(job_id, None);
+                                    }
+                                    Ok(true) => {
+                                        eprintln!(
+                                            "[bolt] job {job_id} handler raised a Ring error: {handler_name}"
+                                        );
+                                        job_registry_for_vm.record_run(
+                                            job_id,
+                                            Some(
+                                                "job handler raised a Ring error"
+                                                    .to_string(),
+                                            ),
+                                        );
+                                    }
+                                    Err(_) => {
+                                        eprintln!(
+                                            "[bolt] job {job_id} handler panicked: {handler_name}"
+                                        );
+                                        job_registry_for_vm.record_run(
+                                            job_id,
+                                            Some("job handler panicked".to_string()),
+                                        );
+                                    }
+                                }
+                                job_registry_for_vm.end_run();
+                            }
+                            if let Some(done_tx) = done_tx {
+                                let _ = done_tx.send(());
+                            }
+                        }
+                        VmWork::WsEvent {
+                            handler_name,
+                            ctx,
+                            done_tx,
+                        } => {
+                        // The handshake side already timed out and
+                        // dropped its receiver, so running middleware
+                        // or the handler now would cause side effects
+                        // for a connection that was refused.
+                        if done_tx
+                            .as_ref()
+                            .is_some_and(tokio::sync::oneshot::Sender::is_closed)
+                        {
+                            return;
+                        }
+                        let handler_name_clone = handler_name.clone();
+                        let ws_path = ctx.path.clone();
+                        // Effective because the release profile uses panic=unwind
+                        // Error flag cleared per dispatch.
+                        let result =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                // Fresh error state per event.
+                                // SAFETY: vm_ptr is the live VM, used only on this
+                                // thread while run_server is active.
+                                unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
+                                // Fresh abort/response state per event:
+                                // a previous event's abort must not leak forward.
+                                *ws_event_aborted_for_vm.lock() = false;
+                                *current_response.lock() = None;
+                                *ws_event_for_vm.lock() = Some(ctx);
+
+                                let ws_route_def =
+                                    ws_routes_for_vm.iter().find(|r| r.path == ws_path);
+
+                                let mut aborted = false;
+
+                                for bh in &before_handlers {
+                                    call_vm_function(vm_ptr, bh);
+                                    if vm_error_active(vm_ptr) {
+                                        aborted = true;
+                                        break;
+                                    }
+                                    if *ws_event_aborted_for_vm.lock() {
+                                        aborted = true;
+                                        *ws_event_aborted_for_vm.lock() = false;
+                                        break;
+                                    }
+                                    // Middleware that produced a response
+                                    // aborts the event, same as HTTP.
+                                    {
+                                        let guard = current_response.lock();
+                                        if let Some(ref res) = *guard
+                                            && !res.only_headers
+                                        {
+                                            aborted = true;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                if !aborted && let Some(rd) = ws_route_def {
+                                    for (hn, bh) in &rd.before_middleware {
+                                        if hn == &handler_name_clone {
+                                            call_vm_function(vm_ptr, bh);
+                                            if vm_error_active(vm_ptr) {
+                                                aborted = true;
+                                                break;
+                                            }
+                                            if *ws_event_aborted_for_vm.lock() {
+                                                aborted = true;
+                                                *ws_event_aborted_for_vm.lock() = false;
+                                                break;
+                                            }
+                                            // Response-based abort parity.
                                             {
                                                 let guard = current_response.lock();
                                                 if let Some(ref res) = *guard
@@ -952,80 +1408,100 @@ async fn run_server(
                                             }
                                         }
                                     }
+                                }
 
-                                    if !aborted {
-                                        call_vm_function(vm_ptr, handler_name);
-                                        if vm_error_active(vm_ptr) {
-                                            aborted = true;
-                                            vm_error = true;
-                                        }
+                                if !aborted {
+                                    call_vm_function(vm_ptr, &handler_name_clone);
+                                    if vm_error_active(vm_ptr) {
+                                        aborted = true;
                                     }
+                                    // The handler may abort its own event
+                                    // via wsEventAbort.
+                                    if *ws_event_aborted_for_vm.lock() {
+                                        aborted = true;
+                                        *ws_event_aborted_for_vm.lock() = false;
+                                    }
+                                }
 
-                                    if !aborted {
-                                        for ah in &meta.after_middleware {
-                                            call_vm_function(vm_ptr, ah);
-                                            if vm_error_active(vm_ptr) {
-                                                aborted = true;
-                                                vm_error = true;
-                                                break;
-                                            }
-                                        }
-                                        if !aborted {
-                                            for ah in &after_handlers {
+                                if !aborted {
+                                    if let Some(rd) = ws_route_def {
+                                        for (hn, ah) in &rd.after_middleware {
+                                            if hn == &handler_name_clone {
                                                 call_vm_function(vm_ptr, ah);
                                                 if vm_error_active(vm_ptr) {
-                                                    vm_error = true;
+                                                    aborted = true;
                                                     break;
                                                 }
                                             }
                                         }
                                     }
-
-                                    let mut response = discard_response_on_vm_error(
-                                        vm_error,
-                                        current_response.lock().take(),
-                                    );
-
-                                    // When dispatch raised a VM error, Ring
-                                    // already ran the error handler during
-                                    // the failing callback (the VM calls
-                                    // ringvm_errorhandler, which invokes
-                                    // the registered handler and then
-                                    // resumes execution). Calling it again
-                                    // here would fire its side effects a
-                                    // second time for the same request, so
-                                    // this fallback only covers dispatches
-                                    // that produced no response and no
-                                    // error.
-                                    if !vm_error
-                                        && should_run_error_handler(&response)
-                                        && let Some(ref eh) = error_handler_for_vm
-                                    {
-                                        call_vm_function(vm_ptr, eh);
-                                        response = current_response.lock().take();
+                                    if !aborted {
+                                        for ah in &after_handlers {
+                                            call_vm_function(vm_ptr, ah);
+                                            if vm_error_active(vm_ptr) {
+                                                break;
+                                            }
+                                        }
                                     }
+                                }
 
-                                    response
-                                }));
-
-                            if let Ok(response) = result {
-                                let _ = response_tx.send(response);
-                                *current_request.lock() = None;
-                            } else {
-                                eprintln!("[bolt] VM panic in HTTP handler: {handler_name}");
-                                *current_request.lock() = None;
+                                *ws_event_for_vm.lock() = None;
                                 *current_response.lock() = None;
-                                let _ = response_tx.send(Some(PendingResponse {
-                                    status: 500,
-                                    headers: HashMap::new(),
-                                    cookies: Vec::new(),
-                                    body: ResponseBody::Bytes(b"Internal Server Error".to_vec()),
-                                    only_headers: false,
-                                    locked: false,
-                                    after_error: false,
-                                }));
-                            }
+                                // After middleware may abort the
+                                // event, and that flag must not leak
+                                // into later http or job callbacks
+                                // that broadcast to ws clients.
+                                *ws_event_aborted_for_vm.lock() = false;
+                            }));
+                        if result.is_err() {
+                            eprintln!("[bolt] VM panic in WS handler: {handler_name}");
+                            *ws_event_for_vm.lock() = None;
                         }
+                        // Clear the abort flag on the panic path
+                        // too, since the cleanup inside the closure
+                        // did not run when it unwound.
+                        *ws_event_aborted_for_vm.lock() = false;
+                        if let Some(done_tx) = done_tx {
+                            let _ = done_tx.send(());
+                        }
+                        }
+                        _ => {}
+                    }
+                };
+
+                'vm_loop: loop {
+                    let Some((http_batch, shutdown)) = collect_vm_work(
+                        &mut vm_http_rx,
+                        &mut vm_deferred_rx,
+                        &mut ws_backlog,
+                        &VM_WAKEUP,
+                    ) else {
+                        break 'vm_loop;
+                    };
+
+                    for work in http_batch {
+                        dispatch_http(work);
+                    }
+
+                    if shutdown {
+                        // Deliver deferred work accepted before the
+                        // shutdown signal instead of abandoning it
+                        // past the normal per-iteration budget. The
+                        // drain is bounded by deadline and count, so
+                        // it cannot stretch shutdown without limit.
+                        let deadline = std::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+                        drain_deferred_on_shutdown(
+                            &mut vm_deferred_rx,
+                            &mut ws_backlog,
+                            &VM_WAKEUP,
+                            deadline,
+                            SHUTDOWN_DRAIN_CAP,
+                            &mut |work| match work {
+                                http @ VmWork::Http { .. } => dispatch_http(http),
+                                other => dispatch_deferred(other),
+                            },
+                        );
+                        break 'vm_loop;
                     }
 
                     // Budget of up to 8 WS events per loop iteration
@@ -1036,217 +1512,7 @@ async fn run_server(
                         let Some(work) = ws_backlog.pop_front() else {
                             break;
                         };
-                        match work {
-                            VmWork::Job {
-                                handler_name,
-                                job_id,
-                                done_tx,
-                            } => {
-                                // A job cancelled or replaced after its
-                                // tick was queued must not run. begin_run
-                                // checks registration and counts the run
-                                // as in flight under one lock hold, so
-                                // cancel_all either waits for this run
-                                // or the run never starts.
-                                if job_registry_for_vm.begin_run(job_id) {
-                                    let handler_name_clone = handler_name.clone();
-                                    // Effective because the release profile
-                                    // uses panic=unwind; the error flag is
-                                    // cleared per dispatch like every other
-                                    // handler call, so one failing job
-                                    // cannot suppress later errors.
-                                    let result = std::panic::catch_unwind(
-                                        std::panic::AssertUnwindSafe(|| {
-                                            // SAFETY: vm_ptr is the live VM, used only on this
-                                            // thread while run_server is active.
-                                            unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
-                                            *current_response.lock() = None;
-                                            call_vm_function(vm_ptr, &handler_name_clone);
-                                            let errored = vm_error_active(vm_ptr);
-                                            *current_response.lock() = None;
-                                            errored
-                                        }),
-                                    );
-                                    match result {
-                                        Ok(false) => {
-                                            job_registry_for_vm.record_run(job_id, None);
-                                        }
-                                        Ok(true) => {
-                                            eprintln!(
-                                                "[bolt] job {job_id} handler raised a Ring error: {handler_name}"
-                                            );
-                                            job_registry_for_vm.record_run(
-                                                job_id,
-                                                Some(
-                                                    "job handler raised a Ring error"
-                                                        .to_string(),
-                                                ),
-                                            );
-                                        }
-                                        Err(_) => {
-                                            eprintln!(
-                                                "[bolt] job {job_id} handler panicked: {handler_name}"
-                                            );
-                                            job_registry_for_vm.record_run(
-                                                job_id,
-                                                Some("job handler panicked".to_string()),
-                                            );
-                                        }
-                                    }
-                                    job_registry_for_vm.end_run();
-                                }
-                                if let Some(done_tx) = done_tx {
-                                    let _ = done_tx.send(());
-                                }
-                            }
-                            VmWork::WsEvent {
-                                handler_name,
-                                ctx,
-                                done_tx,
-                            } => {
-                            // The handshake side already timed out and
-                            // dropped its receiver, so running middleware
-                            // or the handler now would cause side effects
-                            // for a connection that was refused.
-                            if done_tx
-                                .as_ref()
-                                .is_some_and(tokio::sync::oneshot::Sender::is_closed)
-                            {
-                                continue;
-                            }
-                            let handler_name_clone = handler_name.clone();
-                            let ws_path = ctx.path.clone();
-                            // Effective because the release profile uses panic=unwind
-                            // Error flag cleared per dispatch.
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    // Fresh error state per event.
-                                    // SAFETY: vm_ptr is the live VM, used only on this
-                                    // thread while run_server is active.
-                                    unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
-                                    // Fresh abort/response state per event:
-                                    // a previous event's abort must not leak forward.
-                                    *ws_event_aborted_for_vm.lock() = false;
-                                    *current_response.lock() = None;
-                                    *ws_event_for_vm.lock() = Some(ctx);
-
-                                    let ws_route_def =
-                                        ws_routes_for_vm.iter().find(|r| r.path == ws_path);
-
-                                    let mut aborted = false;
-
-                                    for bh in &before_handlers {
-                                        call_vm_function(vm_ptr, bh);
-                                        if vm_error_active(vm_ptr) {
-                                            aborted = true;
-                                            break;
-                                        }
-                                        if *ws_event_aborted_for_vm.lock() {
-                                            aborted = true;
-                                            *ws_event_aborted_for_vm.lock() = false;
-                                            break;
-                                        }
-                                        // Middleware that produced a response
-                                        // aborts the event, same as HTTP.
-                                        {
-                                            let guard = current_response.lock();
-                                            if let Some(ref res) = *guard
-                                                && !res.only_headers
-                                            {
-                                                aborted = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-
-                                    if !aborted && let Some(rd) = ws_route_def {
-                                        for (hn, bh) in &rd.before_middleware {
-                                            if hn == &handler_name_clone {
-                                                call_vm_function(vm_ptr, bh);
-                                                if vm_error_active(vm_ptr) {
-                                                    aborted = true;
-                                                    break;
-                                                }
-                                                if *ws_event_aborted_for_vm.lock() {
-                                                    aborted = true;
-                                                    *ws_event_aborted_for_vm.lock() = false;
-                                                    break;
-                                                }
-                                                // Response-based abort parity.
-                                                {
-                                                    let guard = current_response.lock();
-                                                    if let Some(ref res) = *guard
-                                                        && !res.only_headers
-                                                    {
-                                                        aborted = true;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if !aborted {
-                                        call_vm_function(vm_ptr, &handler_name_clone);
-                                        if vm_error_active(vm_ptr) {
-                                            aborted = true;
-                                        }
-                                        // The handler may abort its own event
-                                        // via wsEventAbort.
-                                        if *ws_event_aborted_for_vm.lock() {
-                                            aborted = true;
-                                            *ws_event_aborted_for_vm.lock() = false;
-                                        }
-                                    }
-
-                                    if !aborted {
-                                        if let Some(rd) = ws_route_def {
-                                            for (hn, ah) in &rd.after_middleware {
-                                                if hn == &handler_name_clone {
-                                                    call_vm_function(vm_ptr, ah);
-                                                    if vm_error_active(vm_ptr) {
-                                                        aborted = true;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if !aborted {
-                                            for ah in &after_handlers {
-                                                call_vm_function(vm_ptr, ah);
-                                                if vm_error_active(vm_ptr) {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    *ws_event_for_vm.lock() = None;
-                                    *current_response.lock() = None;
-                                    // After middleware may abort the
-                                    // event, and that flag must not leak
-                                    // into later http or job callbacks
-                                    // that broadcast to ws clients.
-                                    *ws_event_aborted_for_vm.lock() = false;
-                                }));
-                            if result.is_err() {
-                                eprintln!("[bolt] VM panic in WS handler: {handler_name}");
-                                *ws_event_for_vm.lock() = None;
-                            }
-                            // Clear the abort flag on the panic path
-                            // too, since the cleanup inside the closure
-                            // did not run when it unwound.
-                            *ws_event_aborted_for_vm.lock() = false;
-                            if let Some(done_tx) = done_tx {
-                                let _ = done_tx.send(());
-                            }
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    if shutdown {
-                        break 'vm_loop;
+                        dispatch_deferred(work);
                     }
                 }
             })
@@ -1316,21 +1582,16 @@ async fn run_server(
                 interval.tick().await;
                 for meta in limiters_clone.iter() {
                     if let Some(limiter) = meta.limiter.get() {
-                        limiter.retain_recent();
-                        // Keep the tracked-key mirror in step with
-                        // the limiter sweep so pruned keys do not
-                        // hold cap slots in the mirror forever.
-                        if let Some((_, window_secs)) = meta.rate_limit {
-                            let window = Duration::from_secs(window_secs.max(1));
-                            let now = std::time::Instant::now();
-                            meta.limiter_keys
-                                .retain(|_, seen| now.duration_since(*seen) < window);
-                        }
-                        if limiter.len() > MAX_LIMITER_KEYS {
+                        // One code path for both records: the sweep
+                        // removes stale keys from the admitted-key
+                        // record and the governor together, under
+                        // the limiter's admission lock.
+                        limiter.sweep();
+                        if limiter.tracked_len() > MAX_LIMITER_KEYS {
                             eprintln!(
                                 "[bolt] Rate limiter for '{}' has {} keys (cap {}), consider tightening window",
                                 meta.handler_name,
-                                limiter.len(),
+                                limiter.tracked_len(),
                                 MAX_LIMITER_KEYS
                             );
                         }
@@ -1640,6 +1901,7 @@ async fn run_server(
     // thread-safe and the main thread resumes using it as soon as
     // bolt_listen returns.
     let _ = vm_tx_shutdown.send(VmWork::Shutdown).await;
+    notify_vm_work();
     let prev_vm_thread = take_previous_vm_thread(&mut vm_thread_lock());
     if let Some(h) = prev_vm_thread {
         let _ = h.join();
@@ -1669,11 +1931,7 @@ bolt_func!(bolt_stop, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
         let server = &*(ptr.cast::<HttpServer>());
-        *server.running.lock() = false;
-        // Shutdown is only requested here; teardown completes in
-        // run_server after the VM thread join, which clears this.
-        *server.lifecycle.lock() = ServerLifecycle::Stopping;
-        let _ = server.server_shutdown_tx.send(());
+        request_stop(server);
     }
 
     ring_ret_number!(p, 1.0);
@@ -1741,6 +1999,69 @@ mod tests {
     }
 
     #[test]
+    fn test_lifecycle_after_stop_request_only_stops_a_running_server() {
+        // A stop request with no listen active must not move the
+        // server to Stopping: nothing would ever clear that state,
+        // and both listen and free require Idle.
+        assert_eq!(
+            lifecycle_after_stop_request(ServerLifecycle::Idle),
+            ServerLifecycle::Idle
+        );
+        assert_eq!(
+            lifecycle_after_stop_request(ServerLifecycle::Running),
+            ServerLifecycle::Stopping
+        );
+        // A second stop during teardown changes nothing.
+        assert_eq!(
+            lifecycle_after_stop_request(ServerLifecycle::Stopping),
+            ServerLifecycle::Stopping
+        );
+    }
+
+    #[test]
+    fn test_request_stop_before_listen_keeps_server_usable() {
+        // Regression: stop before the first listen used to strand
+        // the server in Stopping, so a later listen and free both
+        // failed forever. The server must stay Idle and usable.
+        let server = HttpServer::new(std::ptr::null_mut());
+        request_stop(&server);
+        assert!(
+            matches!(*server.lifecycle.lock(), ServerLifecycle::Idle),
+            "stop before listen must leave the lifecycle idle"
+        );
+        assert!(
+            lifecycle_allows_free(*server.lifecycle.lock()),
+            "free must stay possible after a stop before listen"
+        );
+        assert!(!*server.running.lock());
+
+        // While running, stop moves to Stopping so free stays
+        // blocked until run_server finishes teardown and the VM
+        // thread join and returns the lifecycle to Idle.
+        *server.lifecycle.lock() = ServerLifecycle::Running;
+        *server.running.lock() = true;
+        request_stop(&server);
+        assert!(
+            matches!(*server.lifecycle.lock(), ServerLifecycle::Stopping),
+            "stop while running must enter stopping"
+        );
+        assert!(
+            !lifecycle_allows_free(*server.lifecycle.lock()),
+            "free must stay blocked while stopping"
+        );
+
+        // Teardown completion (run_server sets Idle after the join)
+        // makes free possible again, including after a further
+        // stop call in the idle state.
+        *server.lifecycle.lock() = ServerLifecycle::Idle;
+        request_stop(&server);
+        assert!(
+            lifecycle_allows_free(*server.lifecycle.lock()),
+            "stop after listen returned must leave free possible"
+        );
+    }
+
+    #[test]
     fn test_discard_response_on_vm_error() {
         let header_only = PendingResponse {
             status: 204,
@@ -1749,7 +2070,8 @@ mod tests {
             body: ResponseBody::Bytes(Vec::new()),
             only_headers: true,
             locked: false,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         };
         // Without a VM error the response stands, header-only included.
         assert!(discard_response_on_vm_error(false, Some(header_only)).is_some());
@@ -1763,13 +2085,15 @@ mod tests {
             body: ResponseBody::Bytes(b"ok".to_vec()),
             only_headers: false,
             locked: false,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         };
         assert!(discard_response_on_vm_error(true, Some(with_body)).is_none());
         assert!(discard_response_on_vm_error(true, None).is_none());
-        // A response set while the error flag was active (by the
-        // error handler, or by handler code resumed after the error
-        // was handled) is a deliberate recovery response and stands.
+        // A status and body set while the error flag was active
+        // (by the error handler, or by handler code resumed after
+        // the error was handled) is a deliberate recovery response
+        // and stands with its status and body intact.
         let recovered = PendingResponse {
             status: 200,
             headers: HashMap::new(),
@@ -1777,9 +2101,16 @@ mod tests {
             body: ResponseBody::Bytes(b"recovered".to_vec()),
             only_headers: false,
             locked: false,
-            after_error: true,
+            body_after_error: true,
+            meta_after_error: false,
         };
-        assert!(discard_response_on_vm_error(true, Some(recovered)).is_some());
+        let kept =
+            discard_response_on_vm_error(true, Some(recovered)).expect("recovery body must stand");
+        assert_eq!(kept.status, 200);
+        match kept.body {
+            ResponseBody::Bytes(bytes) => assert_eq!(bytes, b"recovered".to_vec()),
+            ResponseBody::File(_) => panic!("expected bytes body"),
+        }
         // A locked rejection response stands even when set before
         // the error: it is a final framework answer, not a partial.
         let locked = PendingResponse {
@@ -1789,9 +2120,160 @@ mod tests {
             body: ResponseBody::Bytes(b"bad".to_vec()),
             only_headers: false,
             locked: true,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         };
-        assert!(discard_response_on_vm_error(true, Some(locked)).is_some());
+        let kept =
+            discard_response_on_vm_error(true, Some(locked)).expect("locked rejection must stand");
+        assert_eq!(kept.status, 400);
+        match kept.body {
+            ResponseBody::Bytes(bytes) => assert_eq!(bytes, b"bad".to_vec()),
+            ResponseBody::File(_) => panic!("expected bytes body"),
+        }
+    }
+
+    #[test]
+    fn test_discard_keeps_recovery_header_without_stale_body() {
+        // The handler set a body before the error, then recovery
+        // code added only a header. The stale body must go, but
+        // the recovery header must reach the client on the 500.
+        let mut headers = HashMap::new();
+        headers.insert("X-Recovery".to_string(), "yes".to_string());
+        headers.insert("Content-Type".to_string(), "text/html".to_string());
+        let stale = PendingResponse {
+            status: 200,
+            headers,
+            cookies: Vec::new(),
+            body: ResponseBody::Bytes(b"stale".to_vec()),
+            only_headers: false,
+            locked: false,
+            body_after_error: false,
+            meta_after_error: true,
+        };
+        let fallback = discard_response_on_vm_error(true, Some(stale))
+            .expect("recovery header must produce a fallback");
+        assert_eq!(fallback.status, 500);
+        assert_eq!(
+            fallback.headers.get("X-Recovery").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            fallback.headers.get("Content-Type").map(String::as_str),
+            Some("text/plain; charset=utf-8")
+        );
+        match fallback.body {
+            ResponseBody::Bytes(bytes) => {
+                assert_eq!(bytes, b"Internal Server Error".to_vec());
+            }
+            ResponseBody::File(_) => panic!("expected bytes body"),
+        }
+    }
+
+    #[test]
+    fn test_discard_keeps_session_cookie_without_stale_body() {
+        // Recovery code touched only the session. The stale body
+        // must go, but the session cookie must reach the client.
+        let stale = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: vec!["BOLTSESSION=new-id.sig; Path=/; HttpOnly; SameSite=Lax".to_string()],
+            body: ResponseBody::Bytes(b"stale".to_vec()),
+            only_headers: false,
+            locked: false,
+            body_after_error: false,
+            meta_after_error: true,
+        };
+        let fallback = discard_response_on_vm_error(true, Some(stale))
+            .expect("recovery session cookie must produce a fallback");
+        assert_eq!(fallback.status, 500);
+        assert_eq!(
+            fallback.cookies,
+            vec!["BOLTSESSION=new-id.sig; Path=/; HttpOnly; SameSite=Lax".to_string()]
+        );
+        match fallback.body {
+            ResponseBody::Bytes(bytes) => {
+                assert_eq!(bytes, b"Internal Server Error".to_vec());
+            }
+            ResponseBody::File(_) => panic!("expected bytes body"),
+        }
+    }
+
+    #[test]
+    fn test_discard_keeps_rotated_session_cookie_queued_before_error() {
+        // The handler rotated the session id and then raised
+        // without setting a recovery response. The old id is
+        // already invalidated, so the replacement cookie must
+        // ride on the fallback 500 or the client keeps a dead id.
+        let rotated = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: vec!["BOLTSESSION=rotated.sig; Path=/; HttpOnly; SameSite=Lax".to_string()],
+            body: ResponseBody::Bytes(Vec::new()),
+            only_headers: true,
+            locked: false,
+            body_after_error: false,
+            meta_after_error: false,
+        };
+        let fallback = discard_response_on_vm_error(true, Some(rotated))
+            .expect("rotated session cookie must produce a fallback");
+        assert_eq!(fallback.status, 500);
+        assert_eq!(
+            fallback.cookies,
+            vec!["BOLTSESSION=rotated.sig; Path=/; HttpOnly; SameSite=Lax".to_string()]
+        );
+        // Same rotation alongside a body set before the error:
+        // the body goes, the replacement cookie stays, and
+        // headers set before the error do not ride along.
+        let mut headers = HashMap::new();
+        headers.insert("X-Before".to_string(), "drop".to_string());
+        let rotated_with_body = PendingResponse {
+            status: 200,
+            headers,
+            cookies: vec!["BOLTSESSION=rotated.sig; Path=/; HttpOnly; SameSite=Lax".to_string()],
+            body: ResponseBody::Bytes(b"stale".to_vec()),
+            only_headers: false,
+            locked: false,
+            body_after_error: false,
+            meta_after_error: false,
+        };
+        let fallback = discard_response_on_vm_error(true, Some(rotated_with_body))
+            .expect("rotated session cookie must produce a fallback");
+        assert_eq!(fallback.status, 500);
+        assert_eq!(
+            fallback.cookies,
+            vec!["BOLTSESSION=rotated.sig; Path=/; HttpOnly; SameSite=Lax".to_string()]
+        );
+        assert!(
+            !fallback.headers.contains_key("X-Before"),
+            "headers set before the error must not ride along, got: {:?}",
+            fallback.headers
+        );
+        match fallback.body {
+            ResponseBody::Bytes(bytes) => {
+                assert_eq!(bytes, b"Internal Server Error".to_vec());
+            }
+            ResponseBody::File(_) => panic!("expected bytes body"),
+        }
+    }
+
+    #[test]
+    fn test_discard_drops_pre_error_metadata_without_recovery() {
+        // Headers and ordinary cookies set before the error, with
+        // no recovery touch after it, belong to the failed
+        // response and are dropped with the body.
+        let mut headers = HashMap::new();
+        headers.insert("X-Before".to_string(), "drop".to_string());
+        let partial = PendingResponse {
+            status: 200,
+            headers,
+            cookies: vec!["token=xyz; Path=/".to_string()],
+            body: ResponseBody::Bytes(b"stale".to_vec()),
+            only_headers: false,
+            locked: false,
+            body_after_error: false,
+            meta_after_error: false,
+        };
+        assert!(discard_response_on_vm_error(true, Some(partial)).is_none());
     }
 
     #[test]
@@ -1804,7 +2286,8 @@ mod tests {
             body: ResponseBody::Bytes(Vec::new()),
             only_headers: true,
             locked: false,
-            after_error: false,
+            body_after_error: false,
+            meta_after_error: false,
         })));
     }
 
@@ -1946,7 +2429,8 @@ mod tests {
         }
         let mut backlog: VecDeque<VmWork> = VecDeque::new();
         let (batch, shutdown) =
-            collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
+            collect_vm_work(&mut http_rx, &mut rx, &mut backlog, &VmWakeup::new())
+                .expect("channel open");
         assert!(batch.is_empty(), "job work goes to the backlog");
         assert!(!shutdown);
         assert_eq!(backlog.len(), WS_BACKLOG_CAP);
@@ -1955,7 +2439,8 @@ mod tests {
         // leaves the rest in the channel instead of growing the
         // queue past the bound.
         let (batch, shutdown) =
-            collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
+            collect_vm_work(&mut http_rx, &mut rx, &mut backlog, &VmWakeup::new())
+                .expect("channel open");
         assert!(batch.is_empty());
         assert!(!shutdown);
         assert_eq!(backlog.len(), WS_BACKLOG_CAP);
@@ -1977,7 +2462,8 @@ mod tests {
             .expect("test channel holds 300 items");
         }
         let mut backlog: VecDeque<VmWork> = VecDeque::new();
-        collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
+        collect_vm_work(&mut http_rx, &mut rx, &mut backlog, &VmWakeup::new())
+            .expect("channel open");
         assert_eq!(backlog.len(), WS_BACKLOG_CAP);
         // The remaining items are still in the channel, in order.
         assert!(
@@ -1991,7 +2477,8 @@ mod tests {
         for _ in 0..8 {
             backlog.pop_front().expect("backlog holds items");
         }
-        collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
+        collect_vm_work(&mut http_rx, &mut rx, &mut backlog, &VmWakeup::new())
+            .expect("channel open");
         assert_eq!(backlog.len(), WS_BACKLOG_CAP);
     }
 
@@ -2011,7 +2498,8 @@ mod tests {
             .expect("test channel holds 300 items");
         }
         let mut backlog: VecDeque<VmWork> = VecDeque::new();
-        collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
+        collect_vm_work(&mut http_rx, &mut rx, &mut backlog, &VmWakeup::new())
+            .expect("channel open");
         assert_eq!(backlog.len(), WS_BACKLOG_CAP, "backlog is full");
 
         let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
@@ -2042,7 +2530,6 @@ mod tests {
                     before_middleware: Vec::new(),
                     after_middleware: Vec::new(),
                     limiter: std::sync::OnceLock::new(),
-                    limiter_keys: dashmap::DashMap::new(),
                     body_validator: None,
                     params_validator: None,
                 }),
@@ -2050,7 +2537,8 @@ mod tests {
             })
             .expect("send http");
         let (batch, shutdown) =
-            collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
+            collect_vm_work(&mut http_rx, &mut rx, &mut backlog, &VmWakeup::new())
+                .expect("channel open");
         assert!(!shutdown);
         assert_eq!(batch.len(), 1, "http is collected despite the full backlog");
         assert_eq!(backlog.len(), WS_BACKLOG_CAP, "backlog stays at its bound");
@@ -2075,7 +2563,8 @@ mod tests {
         .expect("send job after shutdown");
         let mut backlog: VecDeque<VmWork> = VecDeque::new();
         let (batch, shutdown) =
-            collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
+            collect_vm_work(&mut http_rx, &mut rx, &mut backlog, &VmWakeup::new())
+                .expect("channel open");
         assert!(batch.is_empty());
         assert!(shutdown, "shutdown must be reported to the loop");
         assert_eq!(backlog.len(), 1, "work after shutdown stays queued");
@@ -2092,7 +2581,176 @@ mod tests {
         drop(http_tx);
         drop(tx);
         let mut backlog: VecDeque<VmWork> = VecDeque::new();
-        assert!(collect_vm_work(&mut http_rx, &mut rx, &mut backlog).is_none());
+        assert!(collect_vm_work(&mut http_rx, &mut rx, &mut backlog, &VmWakeup::new()).is_none());
+    }
+
+    #[test]
+    fn test_collect_vm_work_wakes_on_notify() {
+        // With both channels empty the collector must block, then
+        // return promptly when a sender enqueues and notifies,
+        // instead of waiting for a polling interval.
+        let (_http_tx, mut http_rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        let wakeup = Arc::new(VmWakeup::new());
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<(usize, bool)>();
+        let thread_wakeup = Arc::clone(&wakeup);
+        let handle = std::thread::spawn(move || {
+            let mut backlog: VecDeque<VmWork> = VecDeque::new();
+            let collected = collect_vm_work(&mut http_rx, &mut rx, &mut backlog, &thread_wakeup)
+                .expect("channel open");
+            let _ = result_tx.send((backlog.len(), collected.1));
+        });
+
+        // Give the collector time to reach its blocking wait, then
+        // enqueue one job and notify, the way producers do.
+        std::thread::sleep(Duration::from_millis(20));
+        tx.try_send(VmWork::Job {
+            handler_name: "job".to_string(),
+            job_id: 1,
+            done_tx: None,
+        })
+        .expect("send job");
+        wakeup.notify();
+
+        let (backlog_len, shutdown) = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("collector must wake on notify");
+        assert_eq!(backlog_len, 1, "notified work must be collected");
+        assert!(!shutdown);
+        handle.join().expect("collector thread");
+    }
+
+    #[test]
+    fn test_drain_deferred_on_shutdown_delivers_queued_work() {
+        // Everything already accepted (backlog plus channel) is
+        // dispatched during the shutdown drain, in order, instead
+        // of only the normal per-iteration budget.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        let mut backlog: VecDeque<VmWork> = VecDeque::new();
+        for job_id in 1..=3u64 {
+            backlog.push_back(VmWork::Job {
+                handler_name: "job".to_string(),
+                job_id,
+                done_tx: None,
+            });
+        }
+        for job_id in 4..=5u64 {
+            tx.try_send(VmWork::Job {
+                handler_name: "job".to_string(),
+                job_id,
+                done_tx: None,
+            })
+            .expect("send job");
+        }
+        drop(tx);
+
+        let mut dispatched_ids: Vec<u64> = Vec::new();
+        let dispatched = drain_deferred_on_shutdown(
+            &mut rx,
+            &mut backlog,
+            &VmWakeup::new(),
+            std::time::Instant::now() + Duration::from_secs(5),
+            SHUTDOWN_DRAIN_CAP,
+            &mut |work| {
+                if let VmWork::Job { job_id, .. } = work {
+                    dispatched_ids.push(job_id);
+                }
+            },
+        );
+        assert_eq!(dispatched, 5);
+        assert_eq!(dispatched_ids, vec![1, 2, 3, 4, 5]);
+        assert!(backlog.is_empty(), "drain must empty the backlog");
+    }
+
+    #[test]
+    fn test_drain_deferred_on_shutdown_respects_cap_and_deadline() {
+        let (_tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        let mut backlog: VecDeque<VmWork> = VecDeque::new();
+        for job_id in 1..=10u64 {
+            backlog.push_back(VmWork::Job {
+                handler_name: "job".to_string(),
+                job_id,
+                done_tx: None,
+            });
+        }
+
+        // The cap stops the drain and leaves the rest queued.
+        let mut count = 0usize;
+        let dispatched = drain_deferred_on_shutdown(
+            &mut rx,
+            &mut backlog,
+            &VmWakeup::new(),
+            std::time::Instant::now() + Duration::from_secs(5),
+            3,
+            &mut |_| count += 1,
+        );
+        assert_eq!(dispatched, 3);
+        assert_eq!(count, 3);
+        assert_eq!(backlog.len(), 7, "items past the cap stay queued");
+
+        // A passed deadline dispatches nothing further.
+        let dispatched = drain_deferred_on_shutdown(
+            &mut rx,
+            &mut backlog,
+            &VmWakeup::new(),
+            std::time::Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("one second before now exists"),
+            SHUTDOWN_DRAIN_CAP,
+            &mut |_| count += 1,
+        );
+        assert_eq!(dispatched, 0);
+        assert_eq!(count, 3);
+        assert_eq!(backlog.len(), 7);
+    }
+
+    #[test]
+    fn test_drain_deferred_on_shutdown_catches_late_enqueue() {
+        // Work enqueued while the drain is already running (a
+        // disconnect event queued as sockets close) is still
+        // delivered: the drain waits one grace period on the
+        // wakeup instead of exiting at the first empty read.
+        // The enqueue must land inside the grace window, so a
+        // heavily loaded scheduler can push one attempt outside
+        // it; retry the scenario a few times rather than timing
+        // out on scheduling jitter.
+        for _ in 0..5 {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+            let wakeup = Arc::new(VmWakeup::new());
+            let thread_wakeup = Arc::clone(&wakeup);
+            let (result_tx, result_rx) = std::sync::mpsc::channel::<usize>();
+            let handle = std::thread::spawn(move || {
+                let mut backlog: VecDeque<VmWork> = VecDeque::new();
+                let dispatched = drain_deferred_on_shutdown(
+                    &mut rx,
+                    &mut backlog,
+                    &thread_wakeup,
+                    std::time::Instant::now() + Duration::from_secs(5),
+                    SHUTDOWN_DRAIN_CAP,
+                    &mut |_| {},
+                );
+                let _ = result_tx.send(dispatched);
+            });
+
+            std::thread::sleep(Duration::from_millis(2));
+            tx.try_send(VmWork::Job {
+                handler_name: "job".to_string(),
+                job_id: 1,
+                done_tx: None,
+            })
+            .expect("send job");
+            wakeup.notify();
+            drop(tx);
+
+            let dispatched = result_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("drain must finish");
+            handle.join().expect("drain thread");
+            if dispatched == 1 {
+                return;
+            }
+        }
+        panic!("late enqueue must be delivered in at least one attempt");
     }
 
     #[test]
@@ -2125,7 +2783,6 @@ mod tests {
             before_middleware: Vec::new(),
             after_middleware: Vec::new(),
             limiter: std::sync::OnceLock::new(),
-            limiter_keys: dashmap::DashMap::new(),
             body_validator: None,
             params_validator: None,
         });
@@ -2144,7 +2801,8 @@ mod tests {
         .expect("send job");
         let mut backlog: VecDeque<VmWork> = VecDeque::new();
         let (batch, shutdown) =
-            collect_vm_work(&mut http_rx, &mut rx, &mut backlog).expect("channel open");
+            collect_vm_work(&mut http_rx, &mut rx, &mut backlog, &VmWakeup::new())
+                .expect("channel open");
         assert!(!shutdown);
         assert_eq!(batch.len(), 1, "http work forms the batch");
         assert_eq!(backlog.len(), 1, "job work waits in the backlog");

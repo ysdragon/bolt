@@ -20,6 +20,7 @@ use aes_gcm::aead::{Aead, Generate, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::Engine;
 use cipher::consts::U12;
+use cipher::zeroize::Zeroize as _;
 use hmac::Mac;
 // ring_func! expands to code that calls the crate's free functions; glob keeps every helper in scope.
 #[allow(
@@ -129,7 +130,7 @@ fn aes_encrypt_bytes(plaintext: &[u8], key_str: &str) -> Result<Vec<u8>, String>
         key_bytes.copy_from_slice(kb);
     }
 
-    let key = Key::<Aes256Gcm>::from(key_bytes);
+    let mut key = Key::<Aes256Gcm>::from(key_bytes);
     let cipher = Aes256Gcm::new(&key);
 
     // NOTE: Random 96-bit nonce. Birthday bound warns of collision at ~2^32 encryptions
@@ -141,11 +142,15 @@ fn aes_encrypt_bytes(plaintext: &[u8], key_str: &str) -> Result<Vec<u8>, String>
         .encrypt(&nonce, plaintext.as_ref())
         .map_err(|_| "AES encryption failed".to_string());
     // Drop the cipher now so its expanded round keys are wiped (the
-    // AES stack is built with zeroize), then overwrite the local key
-    // array. Scope of the wipe: the GHASH state inside the cipher is
+    // AES stack is built with zeroize), then overwrite the owned
+    // key copy made for the cipher as well as the local key array.
+    // Scope of the wipe: the GHASH state inside the cipher is
     // not wiped, and the KDF cache keeps its own copy of derived keys
-    // until TTL or eviction by design.
+    // until TTL or eviction by design. The wipe runs before the
+    // result is unwrapped, so it covers the failure path too.
     drop(cipher);
+    key.zeroize();
+    std::hint::black_box(&key);
     key_bytes.fill(0);
     std::hint::black_box(&key_bytes);
     let ciphertext = ciphertext?;
@@ -184,7 +189,7 @@ fn aes_decrypt_bytes(combined: &[u8], key_str: &str) -> Result<Vec<u8>, String> 
 
     let nonce_bytes = &combined[nonce_offset..nonce_offset + 12];
     let ciphertext = &combined[nonce_offset + 12..];
-    let key = Key::<Aes256Gcm>::from(key_bytes);
+    let mut key = Key::<Aes256Gcm>::from(key_bytes);
     let cipher = Aes256Gcm::new(&key);
     let nonce =
         Nonce::<U12>::try_from(nonce_bytes).expect("nonce slice is 12 bytes by construction");
@@ -193,11 +198,16 @@ fn aes_decrypt_bytes(combined: &[u8], key_str: &str) -> Result<Vec<u8>, String> 
         .decrypt(&nonce, ciphertext.as_ref())
         .map_err(|_| "AES decryption failed (wrong key or corrupted data)".to_string());
     // Drop the cipher now so its expanded round keys are wiped (the
-    // AES stack is built with zeroize), then overwrite the local key
-    // array. Scope of the wipe: the GHASH state inside the cipher is
+    // AES stack is built with zeroize), then overwrite the owned
+    // key copy made for the cipher as well as the local key array.
+    // Scope of the wipe: the GHASH state inside the cipher is
     // not wiped, and the KDF cache keeps its own copy of derived keys
-    // until TTL or eviction by design.
+    // until TTL or eviction by design. The wipe runs before the
+    // result is returned, so it covers the authentication-failure
+    // path too.
     drop(cipher);
+    key.zeroize();
+    std::hint::black_box(&key);
     key_bytes.fill(0);
     std::hint::black_box(&key_bytes);
     plaintext

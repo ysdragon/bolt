@@ -134,7 +134,10 @@ bolt_func!(bolt_session_set, |p| {
                     .any(|c| c.starts_with("BOLTSESSION=") || c.starts_with("__Host-BOLTSESSION="))
                 {
                     res.cookies.push(cookie);
-                    res.after_error = super::vm_error_now(p);
+                    // A session cookie is metadata, not a recovery
+                    // body: it must not bless a body set before
+                    // the error.
+                    res.meta_after_error |= super::vm_error_now(p);
                 }
             } else {
                 *response = Some(PendingResponse {
@@ -144,7 +147,8 @@ bolt_func!(bolt_session_set, |p| {
                     body: ResponseBody::Bytes(Vec::new()),
                     only_headers: true,
                     locked: false,
-                    after_error: super::vm_error_now(p),
+                    body_after_error: false,
+                    meta_after_error: super::vm_error_now(p),
                 });
             }
         }
@@ -298,7 +302,12 @@ bolt_func!(bolt_session_regenerate, |p| {
                     !c.starts_with("BOLTSESSION=") && !c.starts_with("__Host-BOLTSESSION=")
                 });
                 res.cookies.push(cookie);
-                res.after_error = super::vm_error_now(p);
+                // A session cookie is metadata, not a recovery
+                // body: it must not bless a body set before
+                // the error. Dispatch still carries the rotated
+                // id onto the fallback error response, because
+                // the old id is already invalidated here.
+                res.meta_after_error |= super::vm_error_now(p);
             } else {
                 *response = Some(PendingResponse {
                     status: 200,
@@ -307,7 +316,8 @@ bolt_func!(bolt_session_regenerate, |p| {
                     body: ResponseBody::Bytes(Vec::new()),
                     only_headers: true,
                     locked: false,
-                    after_error: super::vm_error_now(p),
+                    body_after_error: false,
+                    meta_after_error: super::vm_error_now(p),
                 });
             }
         }
@@ -360,7 +370,10 @@ bolt_func!(bolt_session_clear, |p| {
                     !c.starts_with("BOLTSESSION=") && !c.starts_with("__Host-BOLTSESSION=")
                 });
                 res.cookies.push(expired_cookie.to_string());
-                res.after_error = super::vm_error_now(p);
+                // A session cookie is metadata, not a recovery
+                // body: it must not bless a body set before
+                // the error.
+                res.meta_after_error |= super::vm_error_now(p);
             } else {
                 *response = Some(PendingResponse {
                     status: 200,
@@ -369,7 +382,8 @@ bolt_func!(bolt_session_clear, |p| {
                     body: ResponseBody::Bytes(Vec::new()),
                     only_headers: true,
                     locked: false,
-                    after_error: super::vm_error_now(p),
+                    body_after_error: false,
+                    meta_after_error: super::vm_error_now(p),
                 });
             }
         }

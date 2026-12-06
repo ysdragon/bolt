@@ -35,8 +35,9 @@ use ring_lang_rs::{
 };
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{
     AppState, HttpServer, SseRouteDefinition, StaticRoute, WsRouteDefinition, check_openapi_ip,
@@ -94,14 +95,10 @@ pub(crate) struct RouteMeta {
     /// Per-route after middleware.
     pub after_middleware: Vec<String>,
     /// Keyed limiter, created lazily on the first rate-limited request.
-    pub limiter: OnceLock<Arc<governor::DefaultKeyedRateLimiter<String>>>,
-    /// Client keys the limiter has already admitted, with the last
-    /// time each was seen. The keyed limiter exposes no way to ask
-    /// whether a key is already tracked without creating an entry,
-    /// so this side table is what lets the capacity cap reject only
-    /// new keys while tracked keys keep their quota checks. Entries
-    /// are pruned alongside the limiter's own stale-key sweeps.
-    pub limiter_keys: dashmap::DashMap<String, std::time::Instant>,
+    /// It owns the governor quota, the admitted-key record, the
+    /// sweep counter, and the admission lock, so no caller touches
+    /// those pieces separately.
+    pub limiter: OnceLock<Arc<RouteLimiter>>,
     /// Compiled validator for the request body, when the route declares one.
     pub body_validator: Option<jsonschema::Validator>,
     /// Compiled validator for path and query params, when declared.
@@ -170,7 +167,6 @@ impl RouteMeta {
             before_middleware: route.before_middleware.clone(),
             after_middleware: route.after_middleware.clone(),
             limiter: OnceLock::new(),
-            limiter_keys: dashmap::DashMap::new(),
             body_validator,
             params_validator,
         })
@@ -425,11 +421,37 @@ pub(crate) fn check_route_constraints(
 /// map without bound between cleanup ticks.
 pub(crate) const MAX_LIMITER_KEYS: usize = 100_000;
 
+/// How often a capacity miss triggers a stale-key sweep for its
+/// own limiter: the first miss sweeps straight away, later misses
+/// are amortized one sweep per 64 misses.
+const LIMITER_SWEEP_EVERY: u64 = 64;
+
+/// One keyed limiter per route, owning every piece of admission
+/// state for that route.
+///
+/// The governor holds the per-key quota. `known_keys` is the
+/// authoritative record of which keys are admitted, with the last
+/// time each was seen; the capacity cap counts this record, never
+/// the governor, because a governor entry can linger up to a full
+/// window after its key stops being seen, and counting it would
+/// deny a key whose quota has already replenished. The governor
+/// keyed API cannot report whether a key is tracked without
+/// creating an entry, so admission reads use `known_keys` only.
+/// The sweep counter is per limiter, so a busy route cannot spend
+/// another route's sweep opportunities. The admission lock makes a
+/// check and a sweep change both records together: no request can
+/// slip between the governor sweep and the mirror sweep, and no
+/// request can be admitted while a sweep runs.
+pub(crate) struct RouteLimiter {
+    governor: governor::DefaultKeyedRateLimiter<String>,
+    known_keys: dashmap::DashMap<String, Instant>,
+    sweep_counter: AtomicU64,
+    admission_lock: parking_lot::Mutex<()>,
+    window: Duration,
+}
+
 /// Build the per-route keyed limiter from `(max_requests, window_seconds)`.
-pub(crate) fn build_route_limiter(
-    max_req: u64,
-    window_secs: u64,
-) -> Arc<governor::DefaultKeyedRateLimiter<String>> {
+pub(crate) fn build_route_limiter(max_req: u64, window_secs: u64) -> Arc<RouteLimiter> {
     let burst = NonZeroU32::new(max_req as u32)
         .unwrap_or_else(|| NonZeroU32::new(1).expect("one is non-zero"));
     let max_req_u32 = (max_req as u32).max(1);
@@ -438,7 +460,100 @@ pub(crate) fn build_route_limiter(
     let quota = Quota::with_period(Duration::from_nanos(period_nanos))
         .expect("period is clamped to at least one nanosecond")
         .allow_burst(burst);
-    Arc::new(RateLimiter::keyed(quota))
+    Arc::new(RouteLimiter {
+        governor: RateLimiter::keyed(quota),
+        known_keys: dashmap::DashMap::new(),
+        sweep_counter: AtomicU64::new(0),
+        admission_lock: parking_lot::Mutex::new(()),
+        window: Duration::from_secs(window_secs.max(1)),
+    })
+}
+
+impl RouteLimiter {
+    /// Check one client key, honoring the tracked-key cap.
+    ///
+    /// The cap bounds how many distinct keys the limiter stores, so
+    /// it only gates keys that are not tracked yet: a tracked key
+    /// always gets its quota check, even at the cap, while a new key
+    /// at the cap is rejected without being inserted. A key evicted
+    /// by a sweep is not tracked anymore, so its next request goes
+    /// through the cap check like any other new key, even when the
+    /// governor still holds its entry.
+    pub(crate) fn check(&self, key: &str, cap: usize) -> RouteLimiterCheck {
+        let _guard = self.admission_lock.lock();
+        let now = Instant::now();
+        if self.known_keys.contains_key(key) {
+            self.known_keys.insert(key.to_string(), now);
+            return if self.governor.check_key(&key.to_string()).is_ok() {
+                RouteLimiterCheck::Allowed
+            } else {
+                RouteLimiterCheck::QuotaExceeded
+            };
+        }
+        if self.known_keys.len() >= cap {
+            // Capacity miss: this limiter's own sweep counter
+            // decides whether to sweep, so other routes cannot
+            // consume its sweep opportunities. The first miss
+            // sweeps straight away, so a limiter that just filled
+            // its cap reclaims stale slots promptly instead of
+            // denying new keys until the next amortized sweep.
+            if self
+                .sweep_counter
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(LIMITER_SWEEP_EVERY)
+            {
+                self.sweep_locked(now);
+            }
+            if self.known_keys.len() >= cap {
+                return RouteLimiterCheck::CapacityExceeded;
+            }
+        }
+        let allowed = self.governor.check_key(&key.to_string()).is_ok();
+        // The check creates the governor entry whether or not the
+        // quota allowed this request, so the key is tracked from here.
+        self.known_keys.insert(key.to_string(), now);
+        if allowed {
+            RouteLimiterCheck::Allowed
+        } else {
+            RouteLimiterCheck::QuotaExceeded
+        }
+    }
+
+    /// Sweep stale keys from both records together. Keys not seen
+    /// for a full window have a fully replenished quota, so they
+    /// hold neither a cap slot nor a governor entry.
+    pub(crate) fn sweep(&self) {
+        let _guard = self.admission_lock.lock();
+        self.sweep_locked(Instant::now());
+    }
+
+    fn sweep_locked(&self, now: Instant) {
+        self.known_keys
+            .retain(|_, seen| now.duration_since(*seen) < self.window);
+        self.governor.retain_recent();
+    }
+
+    /// True when the key is admitted, read from the authoritative
+    /// record only. This never touches the governor, so asking
+    /// cannot create a governor entry.
+    #[cfg(test)]
+    pub(crate) fn is_tracked(&self, key: &str) -> bool {
+        self.known_keys.contains_key(key)
+    }
+
+    /// Number of admitted keys, which is what the cap counts.
+    pub(crate) fn tracked_len(&self) -> usize {
+        self.known_keys.len()
+    }
+
+    /// Number of keys the governor still holds. This can exceed
+    /// `tracked_len` for up to a window after eviction, because the
+    /// governor only drops entries whose quota state is old enough
+    /// by its own criterion; those entries count for nothing.
+    #[cfg(test)]
+    pub(crate) fn governor_len(&self) -> usize {
+        self.governor.len()
+    }
 }
 
 /// Outcome of one per-route limiter check.
@@ -450,74 +565,6 @@ pub(crate) enum RouteLimiterCheck {
     QuotaExceeded,
     /// The key is new and the limiter already tracks `cap` keys.
     CapacityExceeded,
-}
-
-/// Check one client key against a per-route limiter, honoring the
-/// tracked-key cap.
-///
-/// The cap bounds how many distinct keys the limiter stores, so it
-/// only gates keys that are not tracked yet: a tracked key always
-/// gets its quota check, even at the cap, while a new key at the
-/// cap is rejected without being inserted. The keyed limiter
-/// cannot report whether a key is already tracked (asking would
-/// create the entry), so `known_keys` mirrors the admitted keys
-/// with their last-seen times. When `allow_sweep` is set and a new
-/// key arrives at the cap, stale entries are swept from both the
-/// limiter and the mirror first, so a key whose quota window has
-/// fully passed does not hold its slot forever. Two racing first
-/// requests for different new keys can both pass the length check
-/// and overshoot the cap by the number of racers, which is
-/// harmless next to the cap itself.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "the sweep toggle is computed by the caller from its amortization counter"
-)]
-pub(crate) fn route_limiter_check(
-    limiter: &governor::DefaultKeyedRateLimiter<String>,
-    known_keys: &dashmap::DashMap<String, std::time::Instant>,
-    key: &str,
-    cap: usize,
-    window_secs: u64,
-    allow_sweep: bool,
-) -> RouteLimiterCheck {
-    let now = std::time::Instant::now();
-    if known_keys.contains_key(key) {
-        known_keys.insert(key.to_string(), now);
-        return if limiter.check_key(&key.to_string()).is_ok() {
-            RouteLimiterCheck::Allowed
-        } else {
-            RouteLimiterCheck::QuotaExceeded
-        };
-    }
-    if limiter.len() >= cap {
-        if allow_sweep {
-            limiter.retain_recent();
-            let window = Duration::from_secs(window_secs.max(1));
-            known_keys.retain(|_, seen| now.duration_since(*seen) < window);
-        }
-        // A racer may have admitted this same key while the sweep
-        // ran; it is tracked now and gets its quota check.
-        if known_keys.contains_key(key) {
-            known_keys.insert(key.to_string(), now);
-            return if limiter.check_key(&key.to_string()).is_ok() {
-                RouteLimiterCheck::Allowed
-            } else {
-                RouteLimiterCheck::QuotaExceeded
-            };
-        }
-        if limiter.len() >= cap {
-            return RouteLimiterCheck::CapacityExceeded;
-        }
-    }
-    let allowed = limiter.check_key(&key.to_string()).is_ok();
-    // The check creates the limiter entry whether or not the
-    // quota allowed this request, so the key is tracked from here.
-    known_keys.insert(key.to_string(), now);
-    if allowed {
-        RouteLimiterCheck::Allowed
-    } else {
-        RouteLimiterCheck::QuotaExceeded
-    }
 }
 
 /// Convert Express-style path params (:param) to Actix-style ({param}).
@@ -810,7 +857,8 @@ where
 /// Registration order matters: actix matches routes in registration order,
 /// so routes that can shadow framework endpoints are registered after
 /// them. First-segment parameter routes and exact framework-colliding
-/// paths form a deferred tier, and catch-all routes (`/*`, `/*name`) are
+/// paths form a deferred tier, registered after the framework endpoints
+/// but before the static mounts, and catch-all routes (`/*`, `/*name`) are
 /// registered last.
 #[expect(
     clippy::too_many_lines,
@@ -935,6 +983,26 @@ where
         );
     }
 
+    // Deferred routes are registered after the framework endpoints
+    // so they cannot shadow them, but before the static mounts: a
+    // root static mount is a wildcard that matches every path, so
+    // registering it first would answer a parameter route such as
+    // /{id} with 404 when no matching file exists. A specific
+    // parameter route still wins over a wildcard, and the static
+    // mount still serves paths no earlier route matches.
+    for (route, meta) in deferred_routes {
+        app = register_http_route(app, &route.method, &route.path, Arc::clone(meta));
+    }
+
+    for ws_route in deferred_ws {
+        let path = convert_path_params(&ws_route.path);
+        app = register_ws_route(app, &path, ws_route);
+    }
+
+    for sse_route in deferred_sse {
+        app = register_sse_route(app, &sse_route.path);
+    }
+
     for static_route in static_routes {
         let url_path = static_route.url_path.trim_end_matches('/');
         let url_path = if url_path.is_empty() { "/" } else { url_path };
@@ -1024,22 +1092,6 @@ where
                     .to(handler),
             );
         }
-    }
-
-    // Deferred routes are registered after framework endpoints so
-    // they cannot shadow them, but before true catch-alls so a
-    // specific parameter route still wins over a wildcard.
-    for (route, meta) in deferred_routes {
-        app = register_http_route(app, &route.method, &route.path, Arc::clone(meta));
-    }
-
-    for ws_route in deferred_ws {
-        let path = convert_path_params(&ws_route.path);
-        app = register_ws_route(app, &path, ws_route);
-    }
-
-    for sse_route in deferred_sse {
-        app = register_sse_route(app, &sse_route.path);
     }
 
     // Catch-all routes are registered last so they do not shadow
@@ -1543,7 +1595,6 @@ mod tests {
                     before_middleware: Vec::new(),
                     after_middleware: Vec::new(),
                     limiter: OnceLock::new(),
-                    limiter_keys: dashmap::DashMap::new(),
                     body_validator: None,
                     params_validator: None,
                 },
@@ -2242,27 +2293,137 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn aged_instant(seconds: u64) -> std::time::Instant {
+        std::time::Instant::now()
+            .checked_sub(Duration::from_secs(seconds))
+            .expect("test clock has run longer than the aged interval")
+    }
+
     #[test]
     fn test_route_limiter_check_cap_rejects_only_new_keys() {
         // At the tracked-key cap, a new key is rejected without
         // being inserted, while tracked keys keep counting against
         // their own quota instead of being denied outright.
         let limiter = build_route_limiter(2, 60);
-        let known: dashmap::DashMap<String, std::time::Instant> = dashmap::DashMap::new();
-        let check = |key: &str| route_limiter_check(&limiter, &known, key, 2, 60, true);
+        let check = |key: &str| limiter.check(key, 2);
 
         assert_eq!(check("a"), RouteLimiterCheck::Allowed);
         assert_eq!(check("b"), RouteLimiterCheck::Allowed);
         // Two keys tracked, at the cap: a new key is rejected...
         assert_eq!(check("c"), RouteLimiterCheck::CapacityExceeded);
-        assert_eq!(known.len(), 2, "rejected new key must not be tracked");
-        assert_eq!(limiter.len(), 2, "rejected new key must not be inserted");
+        assert_eq!(
+            limiter.tracked_len(),
+            2,
+            "rejected new key must not be tracked"
+        );
+        assert_eq!(
+            limiter.governor_len(),
+            2,
+            "rejected new key must not be inserted"
+        );
         // ...while a tracked key still gets its quota check: its
         // second request is allowed and its third hits the quota.
         assert_eq!(check("a"), RouteLimiterCheck::Allowed);
         assert_eq!(check("a"), RouteLimiterCheck::QuotaExceeded);
         assert_eq!(check("b"), RouteLimiterCheck::Allowed);
         assert_eq!(check("c"), RouteLimiterCheck::CapacityExceeded);
+    }
+
+    #[test]
+    fn test_route_limiter_admission_read_creates_no_governor_entry() {
+        // Asking whether a key is tracked reads the authoritative
+        // record only; it must not create a governor entry or
+        // change cap accounting.
+        let limiter = build_route_limiter(2, 60);
+        for _ in 0..5 {
+            assert!(!limiter.is_tracked("x"));
+        }
+        assert_eq!(limiter.tracked_len(), 0);
+        assert_eq!(limiter.governor_len(), 0, "reads must not insert");
+        assert_eq!(limiter.check("a", 2), RouteLimiterCheck::Allowed);
+        assert!(limiter.is_tracked("a"));
+        assert_eq!(limiter.tracked_len(), 1);
+        assert_eq!(limiter.governor_len(), 1);
+    }
+
+    #[test]
+    fn test_route_limiter_capacity_miss_sweeps_its_own_stale_keys() {
+        // A capacity miss sweeps this limiter's stale keys on the
+        // first miss, using its own counter: no other route can
+        // spend this limiter's sweep opportunity.
+        let limiter = build_route_limiter(2, 60);
+        assert_eq!(limiter.check("a", 2), RouteLimiterCheck::Allowed);
+        assert_eq!(limiter.check("b", 2), RouteLimiterCheck::Allowed);
+        // Age "a" past the window without touching "b".
+        limiter
+            .known_keys
+            .insert("a".to_string(), aged_instant(120));
+        assert_eq!(
+            limiter.check("c", 2),
+            RouteLimiterCheck::Allowed,
+            "the first capacity miss must sweep the stale key and admit the new one"
+        );
+        assert!(!limiter.is_tracked("a"), "stale key must be swept");
+        assert!(limiter.is_tracked("b"));
+        assert!(limiter.is_tracked("c"));
+        assert_eq!(limiter.tracked_len(), 2);
+    }
+
+    #[test]
+    fn test_route_limiter_evicted_key_re_admitted_through_cap_check() {
+        // A key evicted by the sweep is not tracked anymore, so its
+        // next request goes through the cap check like any new key,
+        // even though the governor may still hold its entry.
+        let limiter = build_route_limiter(2, 60);
+        assert_eq!(limiter.check("a", 2), RouteLimiterCheck::Allowed);
+        assert_eq!(limiter.check("b", 2), RouteLimiterCheck::Allowed);
+        limiter
+            .known_keys
+            .insert("a".to_string(), aged_instant(120));
+        limiter.sweep();
+        assert!(!limiter.is_tracked("a"));
+        // Fill the freed slot with another key, so the evicted
+        // key returns while the cap is full.
+        assert_eq!(limiter.check("c", 2), RouteLimiterCheck::Allowed);
+        assert_eq!(
+            limiter.check("a", 2),
+            RouteLimiterCheck::CapacityExceeded,
+            "evicted key must face the cap check, not bypass it through the governor"
+        );
+        assert_eq!(
+            limiter.governor_len(),
+            3,
+            "denied key must not be reinserted"
+        );
+        // Free a slot and the evicted key is admitted again.
+        limiter
+            .known_keys
+            .insert("b".to_string(), aged_instant(120));
+        limiter.sweep();
+        assert_eq!(limiter.check("a", 2), RouteLimiterCheck::Allowed);
+        assert!(limiter.is_tracked("a"));
+    }
+
+    #[test]
+    fn test_route_limiter_replenished_key_not_denied_after_eviction() {
+        // A key whose quota has replenished must be admitted after
+        // eviction, not denied for the governor entry it left behind.
+        // Burst 10 over a 1 second window replenishes one token
+        // every 100ms, so a short sleep is enough to replenish.
+        let limiter = build_route_limiter(10, 1);
+        for _ in 0..10 {
+            assert_eq!(limiter.check("a", 2), RouteLimiterCheck::Allowed);
+        }
+        assert_eq!(limiter.check("a", 2), RouteLimiterCheck::QuotaExceeded);
+        limiter.known_keys.insert("a".to_string(), aged_instant(2));
+        limiter.sweep();
+        assert!(!limiter.is_tracked("a"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            limiter.check("a", 2),
+            RouteLimiterCheck::Allowed,
+            "replenished key must be admitted after eviction"
+        );
     }
 
     #[test]
@@ -2357,7 +2518,10 @@ mod tests {
         // Contract: the per-route limiter is keyed by client IP
         // inside each route's own limiter, so two routes sharing a
         // handler each get the full configured budget. Exhausting
-        // one route must not throttle the other.
+        // one route must not throttle the other. This runs through
+        // the production pipeline with a fake VM, not the echo
+        // test handler, so the production limiter is what is
+        // actually exercised.
         let routes = vec![
             RouteDefinition {
                 method: "GET".into(),
@@ -2388,19 +2552,37 @@ mod tests {
                 response_schemas: Vec::new(),
             },
         ];
-        let app = aw_test::init_service(build_test_app(routes)).await;
+        let (state, vm_rx) = build_test_app_state_with_vm();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fake_vm = spawn_fake_vm(vm_rx, Arc::clone(&hits));
+        let app = aw_test::init_service(build_prod_test_app_with_state(routes, state)).await;
+
+        // One peer address for every request, so /a and /b share
+        // the same client key and only route identity separates
+        // their budgets. Without a peer address the production
+        // pipeline skips the limiter entirely.
+        let peer: std::net::SocketAddr = "203.0.113.7:40000".parse().expect("peer addr");
 
         for uri in ["/a", "/a"] {
-            let req = aw_test::TestRequest::get().uri(uri).to_request();
+            let req = aw_test::TestRequest::get()
+                .uri(uri)
+                .peer_addr(peer)
+                .to_request();
             let resp = aw_test::call_service(&app, req).await;
             assert_eq!(resp.status(), 200, "{uri} within its budget");
         }
-        let req = aw_test::TestRequest::get().uri("/a").to_request();
+        let req = aw_test::TestRequest::get()
+            .uri("/a")
+            .peer_addr(peer)
+            .to_request();
         let resp = aw_test::call_service(&app, req).await;
         assert_eq!(resp.status(), 429, "/a exhausted its own budget");
 
         for uri in ["/b", "/b"] {
-            let req = aw_test::TestRequest::get().uri(uri).to_request();
+            let req = aw_test::TestRequest::get()
+                .uri(uri)
+                .peer_addr(peer)
+                .to_request();
             let resp = aw_test::call_service(&app, req).await;
             assert_eq!(
                 resp.status(),
@@ -2408,9 +2590,19 @@ mod tests {
                 "{uri} has its own budget despite the shared handler"
             );
         }
-        let req = aw_test::TestRequest::get().uri("/b").to_request();
+        let req = aw_test::TestRequest::get()
+            .uri("/b")
+            .peer_addr(peer)
+            .to_request();
         let resp = aw_test::call_service(&app, req).await;
         assert_eq!(resp.status(), 429, "/b exhausted its own budget");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "only the four in-budget requests must reach the VM"
+        );
+
+        fake_vm.abort();
     }
 
     #[actix_web::test]
@@ -2519,6 +2711,96 @@ mod tests {
         let resp = aw_test::call_service(&app, req).await;
         assert_eq!(resp.status(), 200, "plain names still serve");
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[actix_web::test]
+    async fn test_deferred_param_route_beats_root_static_mount() {
+        use super::super::test_support::build_test_app_state_with_vm;
+        use actix_web::App;
+
+        // A root static mount is a wildcard, so it used to be
+        // registered before deferred parameter routes and answered
+        // GET /123 with 404 when no matching file existed. The
+        // spec is present so /{id} lands in the deferred tier;
+        // without one it is a normal route and already precedes
+        // the static mount.
+        let dir =
+            std::env::temp_dir().join(format!("bolt-root-static-deferred-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("file.txt"), "nested").unwrap();
+
+        let routes = vec![RouteDefinition {
+            method: "GET".into(),
+            path: "/{id}".into(),
+            handler_name: "by_id".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
+        }];
+        let metas = build_route_metas(&routes).expect("test routes have valid schemas");
+        let static_routes = vec![StaticRoute {
+            url_path: "/".into(),
+            dir_path: dir.to_string_lossy().into_owned(),
+        }];
+        let spec = Some(
+            r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},"paths":{}}"#.to_string(),
+        );
+        let (state, vm_rx) = build_test_app_state_with_vm();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fake_vm = spawn_fake_vm(vm_rx, Arc::clone(&hits));
+        let app = aw_test::init_service(build_route_app(
+            App::new().app_data(web::Data::new(state)),
+            &routes,
+            &metas,
+            &[],
+            &[],
+            &static_routes,
+            &spec,
+        ))
+        .await;
+
+        let req = aw_test::TestRequest::get().uri("/123").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "the parameter route must win over the root static wildcard"
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the parameter request must reach the VM"
+        );
+
+        // The static mount still serves files the single-segment
+        // parameter route cannot match.
+        let req = aw_test::TestRequest::get()
+            .uri("/sub/file.txt")
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "the static mount must still serve files"
+        );
+        let body = aw_test::read_body(resp).await;
+        assert_eq!(body, "nested");
+
+        // Framework endpoints still come first.
+        let req = aw_test::TestRequest::get()
+            .uri("/openapi.json")
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "the spec must still win over both");
+
+        fake_vm.abort();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
