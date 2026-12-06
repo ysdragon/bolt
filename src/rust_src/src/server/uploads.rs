@@ -183,8 +183,34 @@ enum UploadWriteError {
     /// The target path itself is a symlink; following it could write
     /// outside the working directory.
     Symlink,
+    /// The target has multiple hard links; writing to this inode could
+    /// mutate a file outside the working directory.
+    HardLink,
     /// Plain I/O failure (open/write), reported to Ring as 0.
     Io,
+}
+
+/// Whether an open Windows file has more than one hard link.
+///
+/// `std::os::windows::fs::MetadataExt::number_of_links` is still
+/// nightly-only, so query the handle directly. A handle-relative
+/// answer is authoritative even if the target path is renamed.
+#[cfg(windows)]
+fn has_multiple_hard_links(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    // SAFETY: the information struct is plain-old-data and zero is a
+    // valid initial state; the handle is live for the duration of the
+    // call because `file` owns it.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks > 1)
 }
 
 /// Write `data` to `target`, refusing to follow a symlink at the target.
@@ -207,8 +233,6 @@ fn write_upload(target: &std::path::Path, data: &[u8]) -> Result<(), UploadWrite
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true);
-    #[cfg(not(windows))]
-    opts.truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -234,6 +258,17 @@ fn write_upload(target: &std::path::Path, data: &[u8]) -> Result<(), UploadWrite
             return Err(UploadWriteError::Io);
         }
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A hard link shares this inode with a name that may be outside
+        // the working directory. Refuse before writing through it.
+        let metadata = file.metadata().map_err(|_| UploadWriteError::Io)?;
+        if metadata.nlink() > 1 {
+            return Err(UploadWriteError::HardLink);
+        }
+        file.set_len(0).map_err(|_| UploadWriteError::Io)?;
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -244,8 +279,13 @@ fn write_upload(target: &std::path::Path, data: &[u8]) -> Result<(), UploadWrite
         if is_reparse {
             return Err(UploadWriteError::Symlink);
         }
+        if has_multiple_hard_links(&file).map_err(|_| UploadWriteError::Io)? {
+            return Err(UploadWriteError::HardLink);
+        }
         file.set_len(0).map_err(|_| UploadWriteError::Io)?;
     }
+    #[cfg(not(any(unix, windows)))]
+    file.set_len(0).map_err(|_| UploadWriteError::Io)?;
     file.write_all(data).map_err(|_| UploadWriteError::Io)
 }
 
@@ -354,6 +394,9 @@ bolt_func!(bolt_req_file_save, |p| {
         Err(UploadWriteError::Symlink) => {
             ring_error!(p, "Invalid path: target is a symlink");
         }
+        Err(UploadWriteError::HardLink) => {
+            ring_error!(p, "Invalid path: target has multiple hard links");
+        }
         Err(UploadWriteError::Io) => ring_ret_number!(p, 0.0),
     }
 });
@@ -372,6 +415,26 @@ mod tests {
         // Overwrite of a regular file still works.
         assert!(write_upload(&target, b"again").is_ok());
         assert_eq!(std::fs::read(&target).unwrap(), b"again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_upload_refuses_hard_link_target() {
+        let dir =
+            std::env::temp_dir().join(format!("bolt-upload-hardlink-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("hardlink.txt");
+        let outside = dir.join("outside.txt");
+        std::fs::write(&target, b"original").unwrap();
+        std::fs::hard_link(&target, &outside).unwrap();
+
+        // Writing through the hard link would mutate the outside name's
+        // inode. The upload must refuse without touching either name.
+        assert!(write_upload(&target, b"pwned").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"original");
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

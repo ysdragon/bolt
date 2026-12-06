@@ -70,6 +70,7 @@ bolt_func!(bolt_render_template, |p| {
 /// Returns `None` when the name is empty, contains a NUL byte, is
 /// absolute, or contains a parent-directory component. Only real `..`
 /// components are rejected, so a name like "my..partial.html" is fine.
+#[cfg(unix)]
 fn include_components(name: &str) -> Option<Vec<std::ffi::OsString>> {
     if name.contains('\0') {
         return None;
@@ -180,87 +181,12 @@ fn read_confined_include(base: &std::fs::File, name: &str) -> Option<String> {
     None
 }
 
-/// Canonicalize a template's base directory for include confinement.
-///
-/// A bare filename ("page.html") has an empty parent dir, and
-/// `Path::new("").canonicalize()` fails, which would disable every
-/// include silently. Treat the empty parent as ".".
-#[cfg(not(unix))]
-fn canonical_base_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    if dir.as_os_str().is_empty() {
-        std::path::Path::new(".").canonicalize().ok()
-    } else {
-        dir.canonicalize().ok()
-    }
-}
-
-/// Resolve a template include name inside `canonical_dir`, or `None`
-/// when the name is absolute, traverses upward, contains NUL, does
-/// not exist, or resolves (via symlinks) outside the base directory.
-///
-/// This is the fallback for platforms without openat. It checks the
-/// canonicalized path and then opens it by name, so a component
-/// swapped for a symlink between the check and the open could still
-/// escape the base directory. Exploiting that needs write access to
-/// the template tree, so templates are treated as trusted input; the
-/// confinement guards against template-author mistakes and
-/// include-name injection, not a hostile filesystem.
-#[cfg(not(unix))]
-fn confined_include_path(
-    dir: &std::path::Path,
-    canonical_dir: &std::path::Path,
-    name: &str,
-) -> Option<std::path::PathBuf> {
-    let components = include_components(name)?;
-    let mut candidate = dir.to_path_buf();
-    for component in &components {
-        candidate.push(component);
-    }
-    let resolved = candidate.canonicalize().ok()?;
-    resolved.starts_with(canonical_dir).then_some(resolved)
-}
-
 #[cfg(test)]
 mod tests {
-    #[cfg(not(unix))]
-    use super::{canonical_base_dir, confined_include_path};
     #[cfg(unix)]
     use super::{open_include_base, read_confined_include};
+    #[cfg(unix)]
     use std::path::Path;
-
-    #[cfg(not(unix))]
-    #[test]
-    fn test_bare_filename_base_dir_is_cwd() {
-        // Path::new("").canonicalize() fails; the empty parent of a
-        // bare filename must resolve to ".".
-        let base = canonical_base_dir(Path::new("")).expect("empty dir must canonicalize");
-        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
-        assert_eq!(base, cwd);
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    fn test_confined_include_path() {
-        let dir = std::env::temp_dir().join(format!("bolt-template-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("partial.html"), "x").unwrap();
-        std::fs::write(dir.join("my..partial.html"), "y").unwrap();
-        let base = canonical_base_dir(&dir).unwrap();
-
-        // Plain include resolves inside the base.
-        assert!(confined_include_path(&dir, &base, "partial.html").is_some());
-        // ".." as a substring is not traversal.
-        assert!(confined_include_path(&dir, &base, "my..partial.html").is_some());
-        // Traversal, absolute and NUL names are rejected.
-        assert!(confined_include_path(&dir, &base, "../secret").is_none());
-        assert!(confined_include_path(&dir, &base, "sub/../../secret").is_none());
-        assert!(confined_include_path(&dir, &base, "/etc/passwd").is_none());
-        assert!(confined_include_path(&dir, &base, "a\0b").is_none());
-        // Missing file resolves to None (not-found), not an escape.
-        assert!(confined_include_path(&dir, &base, "missing.html").is_none());
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
 
     #[cfg(unix)]
     #[test]
@@ -560,8 +486,9 @@ bolt_func!(bolt_render_file, |p| {
     // Confine includes to the template's own directory. When the
     // base directory cannot be opened, includes are disabled instead
     // of allowed. On Unix each include is opened by walking from the
-    // base directory descriptor without following symlinks; elsewhere
-    // the canonicalized path is checked for containment first.
+    // base directory descriptor without following symlinks; platforms
+    // without openat disable includes rather than checking a path and
+    // then opening it by name.
     #[cfg(unix)]
     {
         let include_base = open_include_base(&dir);
@@ -571,19 +498,13 @@ bolt_func!(bolt_render_file, |p| {
                 .and_then(|base| read_confined_include(base, name)))
         });
     }
+    // Without openat there is no race-free way to confine a path walk
+    // here. Fail closed: templates still render, but includes are
+    // disabled rather than checked and then opened by name.
     #[cfg(not(unix))]
     {
-        let dir_clone = dir.clone();
-        let canonical_dir = canonical_base_dir(&dir);
-        env.set_loader(move |name| {
-            let Some(ref cdir) = canonical_dir else {
-                return Ok(None);
-            };
-            match confined_include_path(&dir_clone, cdir, name) {
-                Some(resolved) => Ok(std::fs::read_to_string(resolved).ok()),
-                None => Ok(None),
-            }
-        });
+        let _ = &dir;
+        env.set_loader(|_name| Ok(None));
     }
 
     if let Err(e) = env.add_template(template_name, &template_str) {

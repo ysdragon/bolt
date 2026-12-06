@@ -869,7 +869,7 @@ f = $bolt.file(1)
 $bolt.fileSave(1, "./uploads/" + f[:name])
 ```
 
-**Security contract:** path traversal (`..`) and absolute paths are rejected. The parent directory is canonicalized and confined, and a symlink at the target path is refused at open time (`O_NOFOLLOW` on Unix, reparse-point check on Windows), so a symlink swapped in between the path check and the open is still refused instead of followed. Residual: a hard link to an outside file is still writable; that requires local write access to the upload directory.
+**Security contract:** path traversal (`..`) and absolute paths are rejected. The parent directory is canonicalized and confined, and a symlink at the target path is refused at open time (`O_NOFOLLOW` on Unix, reparse-point check on Windows), so a symlink swapped in between the path check and the open is still refused instead of followed. Targets with multiple hard links are also refused before truncation or writing, so an outside hard-linked name cannot be modified through the upload.
 
 **Example: Handle file upload**
 ```ring
@@ -996,7 +996,8 @@ Render template from file and send as response.
   `{{ value }}` output). Use MiniJinja's `|safe` filter only for trusted HTML.
 - `{% include %}` names are confined to the template's own directory:
   absolute names, `..`, NUL bytes, and symlinks escaping the directory are
-  rejected.
+  rejected. On platforms without `openat`, includes are disabled rather
+  than checked and then opened by name.
 - `..` components and NUL bytes in `cFilepath` are rejected. Absolute paths
   are allowed by design - **never pass user input as the template path**.
 

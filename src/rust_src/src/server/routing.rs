@@ -262,9 +262,9 @@ pub(crate) fn validate_route_schemas(
             }
         }
 
-        // Raw messages already reported, so a later pass does not
-        // repeat a failure an earlier pass already showed.
-        let mut reported: Vec<String> = Vec::new();
+        // Raw messages already reported, keyed by instance path so
+        // distinct failures with identical text are not collapsed.
+        let mut reported: Vec<(String, String)> = Vec::new();
         let merged_value = serde_json::Value::Object(merged.clone());
         collect_schema_errors(validator, &merged_value, &mut reported, &mut errors);
 
@@ -317,17 +317,18 @@ pub(crate) fn validate_route_schemas(
 }
 
 /// Validate one params object, appending failures not already
-/// reported. Messages are deduped by raw text across passes.
+/// reported. Failures are deduped by instance path and message text.
 fn collect_schema_errors(
     validator: &jsonschema::Validator,
     instance: &serde_json::Value,
-    reported: &mut Vec<String>,
+    reported: &mut Vec<(String, String)>,
     errors: &mut Vec<String>,
 ) {
     for error in validator.iter_errors(instance).take(MAX_VALIDATION_DETAILS) {
         let message = error.to_string();
-        if !reported.contains(&message) {
-            reported.push(message.clone());
+        let key = (error.instance_path().as_str().to_string(), message.clone());
+        if !reported.contains(&key) {
+            reported.push(key);
             errors.push(message);
         }
     }
@@ -1803,6 +1804,23 @@ mod tests {
             errors.len(),
             1,
             "identical failure must be reported once: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_params_schema_same_message_different_keys_both_reported() {
+        // Two keys can produce the same raw message (the same value
+        // rejected by the same enum). They are distinct failures and
+        // both must be reported.
+        let meta = meta_with_params_schema(
+            r#"{"type":"object","properties":{"a":{"enum":["0","1"]},"b":{"enum":["0","1"]}}}"#,
+        );
+        let path = HashMap::new();
+        let errors = params_errors(&meta, &path, &[("a", &["9"]), ("b", &["9"])]);
+        assert_eq!(
+            errors.len(),
+            2,
+            "distinct keys must both be reported: {errors:?}"
         );
     }
 

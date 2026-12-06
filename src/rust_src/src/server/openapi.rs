@@ -588,16 +588,17 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
             // document has nowhere to carry this schema's own
             // definitions, so a bare reference would dangle for
             // resolvers that start from the document root.
-            let schema = resolve_local_refs(&schema, &schema);
-            operation.insert(
-                "requestBody".to_string(),
-                serde_json::json!({
-                    "required": true,
-                    "content": {
-                        "application/json": { "schema": schema }
-                    }
-                }),
-            );
+            if let Some(schema) = resolve_local_refs(&schema, &schema) {
+                operation.insert(
+                    "requestBody".to_string(),
+                    serde_json::json!({
+                        "required": true,
+                        "content": {
+                            "application/json": { "schema": schema }
+                        }
+                    }),
+                );
+            }
         }
 
         if let Some(schema_text) = &route.params_schema
@@ -616,7 +617,9 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
                         continue;
                     };
                     // Same $ref inlining as the request body above.
-                    let schema = resolve_local_refs(&schema, &schema);
+                    let Some(schema) = resolve_local_refs(&schema, &schema) else {
+                        continue;
+                    };
                     let key = status.to_string();
                     let description = responses
                         .get(&key)
@@ -646,118 +649,190 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
 /// The generated document has nowhere to carry a schema's own
 /// `$defs` or `definitions`, so a subschema that only references
 /// them would dangle. Each reference is replaced by the referenced
-/// subschema, resolved recursively. The fragment is
-/// percent-decoded before the lookup, so a reference like
-/// `#/$defs/a%20b` finds the key `a b`. Keywords sitting next to a
-/// `$ref` are kept: JSON Schema evaluates the referenced schema
+/// subschema, resolved recursively. The fragment is percent-decoded
+/// before lookup; a slash-free fragment is treated as a JSON Schema
+/// anchor (`$anchor` or an `$id` fragment). Keywords sitting next to
+/// a `$ref` are kept: JSON Schema evaluates the referenced schema
 /// and its siblings as an intersection, so when a sibling keyword
-/// also exists in the referenced schema the two are combined
-/// under `allOf`; otherwise they merge flat. A reference that
-/// cannot be resolved locally (external document, missing target,
-/// or a cycle) is left exactly as written rather than failing
-/// generation.
-fn resolve_local_refs(schema: &serde_json::Value, root: &serde_json::Value) -> serde_json::Value {
-    resolve_local_refs_inner(schema, root, &mut Vec::new(), 0)
+/// also exists in the referenced schema the two are combined under
+/// `allOf`; otherwise they merge flat.
+///
+/// Returns `None` when the schema cannot be inlined safely: an
+/// external/missing/cyclic reference, a boolean target with sibling
+/// keywords, or an expansion past [`MAX_RESOLVED_SCHEMA_NODES`].
+/// Callers omit the affected `OpenAPI` schema rather than emitting a
+/// reference the document cannot resolve.
+fn resolve_local_refs(
+    schema: &serde_json::Value,
+    root: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let mut budget = MAX_RESOLVED_SCHEMA_NODES;
+    resolve_local_refs_inner(schema, root, &mut Vec::new(), 0, &mut budget)
 }
 
-/// Percent-decode a `$ref` fragment into a JSON Pointer.
+/// Percent-decode a `$ref` fragment into a JSON Pointer or anchor.
 ///
 /// A `$ref` value is a URI reference, so its fragment may carry
 /// percent-encoded characters: `#/$defs/a%20b` names the key
 /// `a b`. Decoding happens before the pointer lookup; `~0` and
 /// `~1` unescaping is left to the pointer itself. Returns `None`
 /// when the decoded bytes are not valid UTF-8, in which case the
-/// reference is left as written. A `%` that does not start a
-/// valid escape stays literal, so such a fragment simply misses
-/// its lookup and is likewise left as written.
+/// reference cannot be resolved safely. A `%` that does not start a
+/// valid escape stays literal, so such a fragment simply misses its
+/// lookup.
 fn decode_ref_fragment(fragment: &str) -> Option<std::borrow::Cow<'_, str>> {
     urlencoding::decode(fragment).ok()
 }
 
-/// Deepest reference chain followed before giving up and leaving a
-/// `$ref` as written. Real schemas nest a handful of levels; this
-/// only guards against pathological documents.
+/// Deepest reference chain followed before the schema is omitted.
 const MAX_REF_DEPTH: usize = 32;
+
+/// Largest number of schema nodes visited while inlining references.
+/// A chain of doubling `$ref`s can otherwise expand exponentially;
+/// past this budget the affected schema is omitted.
+const MAX_RESOLVED_SCHEMA_NODES: usize = 16_384;
 
 fn resolve_local_refs_inner(
     schema: &serde_json::Value,
     root: &serde_json::Value,
     resolving: &mut Vec<String>,
     depth: usize,
-) -> serde_json::Value {
+    budget: &mut usize,
+) -> Option<serde_json::Value> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+
     match schema {
         serde_json::Value::Object(map) => {
-            if depth < MAX_REF_DEPTH
-                && let Some(reference) = map.get("$ref").and_then(serde_json::Value::as_str)
-                && let Some(fragment) = reference.strip_prefix('#')
-                && !resolving.iter().any(|seen| seen == reference)
-                && let Some(pointer) = decode_ref_fragment(fragment)
-                && let Some(target) = root.pointer(&pointer)
-            {
+            if let Some(reference_value) = map.get("$ref") {
+                let reference = reference_value.as_str()?;
+                let fragment = reference.strip_prefix('#')?;
+                if depth >= MAX_REF_DEPTH || resolving.iter().any(|seen| seen == reference) {
+                    return None;
+                }
+                let pointer = decode_ref_fragment(fragment)?;
+                let target = resolve_local_target(root, &pointer, budget)?;
                 resolving.push(reference.to_string());
-                let resolved = resolve_local_refs_inner(target, root, resolving, depth + 1);
+                let resolved = resolve_local_refs_inner(target, root, resolving, depth + 1, budget);
                 resolving.pop();
+                let resolved = resolved?;
                 let siblings: Vec<(&String, &serde_json::Value)> = map
                     .iter()
                     .filter(|(key, _)| key.as_str() != "$ref")
                     .collect();
                 if siblings.is_empty() {
-                    return resolved;
+                    return Some(resolved);
                 }
-                if let serde_json::Value::Object(base) = resolved {
-                    let sibling_map: serde_json::Map<String, serde_json::Value> = siblings
-                        .iter()
-                        .map(|(key, value)| {
-                            (
-                                (*key).clone(),
-                                resolve_local_refs_inner(value, root, resolving, depth + 1),
-                            )
-                        })
-                        .collect();
-                    // JSON Schema evaluates the referenced schema
-                    // and its siblings as an intersection: both
-                    // apply. When a sibling keyword also exists in
-                    // the referenced schema, overwriting would drop
-                    // one side's constraint, so combine them under
-                    // allOf instead. With no collision the flat
-                    // merge says the same thing more readably.
-                    if sibling_map.keys().any(|key| base.contains_key(key)) {
-                        return serde_json::json!({
-                            "allOf": [
-                                serde_json::Value::Object(base),
-                                serde_json::Value::Object(sibling_map),
-                            ]
-                        });
-                    }
-                    let mut merged = base;
-                    for (key, value) in sibling_map {
-                        merged.insert(key, value);
-                    }
-                    return serde_json::Value::Object(merged);
+                let serde_json::Value::Object(mut base) = resolved else {
+                    // A non-object target (a boolean schema) cannot
+                    // carry sibling keywords; omitting the schema is
+                    // safer than emitting the unresolved ref.
+                    return None;
+                };
+                let mut sibling_map = serde_json::Map::with_capacity(siblings.len());
+                for (key, value) in siblings {
+                    sibling_map.insert(
+                        key.clone(),
+                        resolve_local_refs_inner(value, root, resolving, depth + 1, budget)?,
+                    );
                 }
-                // A non-object target (a boolean schema) cannot carry
-                // sibling keywords; keep the original reference
-                // rather than guess at the meaning.
-                return schema.clone();
+                // JSON Schema evaluates the referenced schema and its
+                // siblings as an intersection: both apply. When a
+                // sibling keyword also exists in the referenced schema,
+                // overwriting would drop one side's constraint, so
+                // combine them under allOf instead.
+                if sibling_map.keys().any(|key| base.contains_key(key)) {
+                    return Some(serde_json::json!({
+                        "allOf": [
+                            serde_json::Value::Object(base),
+                            serde_json::Value::Object(sibling_map),
+                        ]
+                    }));
+                }
+                for (key, value) in sibling_map {
+                    base.insert(key, value);
+                }
+                Some(serde_json::Value::Object(base))
+            } else {
+                let mut resolved = serde_json::Map::with_capacity(map.len());
+                for (key, value) in map {
+                    resolved.insert(
+                        key.clone(),
+                        resolve_local_refs_inner(value, root, resolving, depth, budget)?,
+                    );
+                }
+                Some(serde_json::Value::Object(resolved))
             }
-            serde_json::Value::Object(
-                map.iter()
-                    .map(|(key, value)| {
-                        (
-                            key.clone(),
-                            resolve_local_refs_inner(value, root, resolving, depth),
-                        )
-                    })
-                    .collect(),
-            )
         }
-        serde_json::Value::Array(items) => serde_json::Value::Array(
-            items
-                .iter()
-                .map(|item| resolve_local_refs_inner(item, root, resolving, depth))
-                .collect(),
-        ),
-        other => other.clone(),
+        serde_json::Value::Array(items) => {
+            let mut resolved = Vec::with_capacity(items.len());
+            for item in items {
+                resolved.push(resolve_local_refs_inner(
+                    item, root, resolving, depth, budget,
+                )?);
+            }
+            Some(serde_json::Value::Array(resolved))
+        }
+        other => Some(other.clone()),
+    }
+}
+
+/// Resolve a decoded fragment: a leading slash is a JSON Pointer,
+/// otherwise the fragment names a JSON Schema anchor.
+fn resolve_local_target<'a>(
+    root: &'a serde_json::Value,
+    fragment: &str,
+    budget: &mut usize,
+) -> Option<&'a serde_json::Value> {
+    if fragment.is_empty() {
+        return Some(root);
+    }
+    if fragment.starts_with('/') {
+        return root.pointer(fragment);
+    }
+    find_anchor(root, fragment, budget)
+}
+
+fn find_anchor<'a>(
+    value: &'a serde_json::Value,
+    anchor: &str,
+    budget: &mut usize,
+) -> Option<&'a serde_json::Value> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("$anchor").and_then(serde_json::Value::as_str) == Some(anchor) {
+                return Some(value);
+            }
+            let id_matches = map
+                .get("$id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| id.rsplit_once('#'))
+                .is_some_and(|(_, fragment)| fragment == anchor);
+            if id_matches {
+                return Some(value);
+            }
+            for child in map.values() {
+                if let Some(found) = find_anchor(child, anchor, budget) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(found) = find_anchor(item, anchor, budget) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -769,8 +844,8 @@ fn resolve_local_refs_inner(
 /// schema's own `required` list. Local `$ref` pointers in a property
 /// schema are inlined first (see [`resolve_local_refs`]) so
 /// references into the schema's own definitions resolve in the
-/// generated document. A reference that cannot be resolved
-/// locally is left as written.
+/// generated document. A schema that cannot be inlined safely is
+/// omitted rather than emitted with a dangling reference.
 fn inject_parameter_schemas(
     operation: &mut serde_json::Map<String, serde_json::Value>,
     schema: &serde_json::Value,
@@ -795,6 +870,9 @@ fn inject_parameter_schemas(
     };
 
     for (name, property_schema) in properties {
+        let Some(resolved) = resolve_local_refs(property_schema, schema) else {
+            continue;
+        };
         // Match on (name, in): a path parameter and a query parameter
         // can share a name, and the schema must land on the entry it
         // describes. Path entries come from the route path itself;
@@ -807,7 +885,6 @@ fn inject_parameter_schemas(
             .iter()
             .position(|param| matches(param, "path"))
             .or_else(|| parameters.iter().position(|param| matches(param, "query")));
-        let resolved = resolve_local_refs(property_schema, schema);
         let existing = existing_index
             .and_then(|index| parameters.get_mut(index))
             .and_then(serde_json::Value::as_object_mut);
@@ -1102,9 +1179,10 @@ mod tests {
     }
 
     #[test]
-    fn test_inject_parameter_schemas_cyclic_ref_left_as_is() {
-        // A definition that references itself must not hang or crash
-        // generation; the ref is left exactly as written.
+    fn test_inject_parameter_schemas_cyclic_ref_is_omitted() {
+        // A definition that references itself cannot be represented
+        // without a definition in the generated document; omit that
+        // parameter schema instead of emitting a dangling ref.
         let mut operation = serde_json::Map::new();
         let schema = serde_json::json!({
             "type": "object",
@@ -1118,20 +1196,16 @@ mod tests {
         let parameters = operation["parameters"]
             .as_array()
             .expect("parameters array");
-        let verbose = parameters
-            .iter()
-            .find(|param| param["name"] == "verbose")
-            .expect("verbose parameter");
-        assert_eq!(
-            verbose["schema"]["$ref"], "#/$defs/loop",
-            "cyclic ref stays as written: {verbose}"
+        assert!(
+            parameters.iter().all(|param| param["name"] != "verbose"),
+            "cyclic schema must be omitted: {parameters:?}"
         );
     }
 
     #[test]
-    fn test_inject_parameter_schemas_unresolvable_ref_left_as_is() {
-        // A reference with no local target is left exactly as written
-        // instead of failing generation.
+    fn test_inject_parameter_schemas_unresolvable_ref_is_omitted() {
+        // A local reference with no target must not be emitted as a
+        // dangling ref; skip that parameter schema instead.
         let mut operation = serde_json::Map::new();
         let schema = serde_json::json!({
             "type": "object",
@@ -1144,11 +1218,70 @@ mod tests {
         let parameters = operation["parameters"]
             .as_array()
             .expect("parameters array");
+        assert!(
+            parameters.iter().all(|param| param["name"] != "verbose"),
+            "unresolvable schema must be omitted: {parameters:?}"
+        );
+    }
+
+    #[test]
+    fn test_inject_parameter_schemas_resolves_anchor_ref() {
+        // JSON Schema anchors are fragments without a leading slash.
+        let mut operation = serde_json::Map::new();
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": {
+                "flag": {"$anchor": "flag", "type": "string", "enum": ["0", "1"]}
+            },
+            "properties": {
+                "verbose": {"$ref": "#flag"}
+            }
+        });
+        inject_parameter_schemas(&mut operation, &schema);
+
+        let parameters = operation["parameters"]
+            .as_array()
+            .expect("parameters array");
         let verbose = parameters
             .iter()
             .find(|param| param["name"] == "verbose")
             .expect("verbose parameter");
-        assert_eq!(verbose["schema"]["$ref"], "#/$defs/missing");
+        assert_eq!(verbose["schema"]["enum"], serde_json::json!(["0", "1"]));
+    }
+
+    #[test]
+    fn test_inject_parameter_schemas_ref_expansion_is_budgeted() {
+        // A chain that doubles at every level would expand to a huge
+        // document without a total-node budget. Past the budget the
+        // schema is omitted instead of exhausting memory.
+        let mut defs = serde_json::Map::new();
+        for level in 0..16 {
+            defs.insert(
+                format!("d{level}"),
+                serde_json::json!({
+                    "allOf": [
+                        {"$ref": format!("#/$defs/d{}", level + 1)},
+                        {"$ref": format!("#/$defs/d{}", level + 1)}
+                    ]
+                }),
+            );
+        }
+        defs.insert("d16".to_string(), serde_json::json!({"type": "string"}));
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": defs,
+            "properties": {"verbose": {"$ref": "#/$defs/d0"}}
+        });
+        let mut operation = serde_json::Map::new();
+        inject_parameter_schemas(&mut operation, &schema);
+
+        let parameters = operation["parameters"]
+            .as_array()
+            .expect("parameters array");
+        assert!(
+            parameters.iter().all(|param| param["name"] != "verbose"),
+            "over-budget expansion must be omitted: {parameters:?}"
+        );
     }
 
     #[test]
@@ -1246,10 +1379,10 @@ mod tests {
     }
 
     #[test]
-    fn test_inject_parameter_schemas_invalid_percent_ref_left_as_is() {
+    fn test_inject_parameter_schemas_invalid_percent_ref_is_omitted() {
         // A fragment that is not valid percent-encoding (bad hex
-        // digits, or a trailing %) must not crash or fail
-        // generation; the reference is left exactly as written.
+        // digits, or a trailing %) must not crash or emit a dangling
+        // ref; the affected parameter schemas are omitted.
         let mut operation = serde_json::Map::new();
         let schema = serde_json::json!({
             "type": "object",
@@ -1264,16 +1397,43 @@ mod tests {
         let parameters = operation["parameters"]
             .as_array()
             .expect("parameters array");
-        let verbose = parameters
-            .iter()
-            .find(|param| param["name"] == "verbose")
-            .expect("verbose parameter");
-        assert_eq!(verbose["schema"]["$ref"], "#/$defs/a%zz");
-        let level = parameters
-            .iter()
-            .find(|param| param["name"] == "level")
-            .expect("level parameter");
-        assert_eq!(level["schema"]["$ref"], "#/$defs/a%");
+        assert!(
+            parameters
+                .iter()
+                .all(|param| param["name"] != "verbose" && param["name"] != "level"),
+            "invalid percent refs must be omitted: {parameters:?}"
+        );
+    }
+
+    #[test]
+    fn test_generate_openapi_spec_omits_unresolvable_body_schema() {
+        // An unresolvable local ref must not become a dangling
+        // requestBody schema; omit the request body instead.
+        let routes = [RouteDefinition {
+            method: "POST".into(),
+            path: "/users".into(),
+            handler_name: "create_user".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: Some(serde_json::json!({"$ref": "#/$defs/missing"}).to_string()),
+            params_schema: None,
+            response_schemas: Vec::new(),
+        }];
+
+        let spec = generate_openapi_spec(&routes, "API", "1.0", "");
+        let val: serde_json::Value =
+            serde_json::from_str(&spec).expect("generated spec is valid JSON");
+        let post = val
+            .pointer("/paths/~1users/post")
+            .expect("POST /users operation exists");
+        assert!(
+            post.get("requestBody").is_none(),
+            "unresolvable body schema must be omitted: {post}"
+        );
     }
 
     #[test]

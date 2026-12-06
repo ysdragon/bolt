@@ -660,16 +660,16 @@ mod tests {
         let (vm_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
         registry.attach(runtime.handle(), &vm_tx);
 
-        let old_id = registry.register(Some("tick".to_string()), 1, "old_handler".to_string());
-        // Replace just before the old job's first tick would fire.
-        std::thread::sleep(Duration::from_millis(900));
-        let new_id = registry.register(Some("tick".to_string()), 1, "new_handler".to_string());
+        let old_id = registry.register(Some("tick".to_string()), 2, "old_handler".to_string());
+        // Replace before the old job's first interval elapses. The old
+        // timer must be cancelled, not merely removed from the map.
+        let new_id = registry.register(Some("tick".to_string()), 2, "new_handler".to_string());
         assert_ne!(old_id, new_id);
         assert!(!registry.contains(old_id));
 
-        // Collect ticks for a little over two intervals: every tick
+        // Collect ticks for a little over one interval: every tick
         // must belong to the replacement job, never the replaced one.
-        let deadline = std::time::Instant::now() + Duration::from_millis(2300);
+        let deadline = std::time::Instant::now() + Duration::from_millis(3500);
         let mut new_ticks = 0usize;
         while std::time::Instant::now() < deadline {
             match vm_rx.try_recv() {

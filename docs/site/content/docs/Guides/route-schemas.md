@@ -54,6 +54,8 @@ schemaResponse(201, '{"type":"object","properties":{"id":{"type":"integer"}}}')
 
 When docs are enabled with `enableDocs()`, route schemas appear in the generated OpenAPI document automatically: the body schema becomes the operation `requestBody`, parameter schemas are attached to path parameters and added as query parameters, and declared responses are listed with their schemas.
 
+Local `$ref` pointers in a schema are inlined into the generated document. A schema that contains a `$ref` which cannot be resolved locally (a cyclic reference, an external reference, or an expansion past the size budget) is omitted from the generated document instead of carrying a dangling reference. Runtime validation is unaffected: the schema still validates requests exactly as declared.
+
 ### Notes
 
 - Schemas are checked when registered; invalid JSON or an invalid schema raises an error immediately.
