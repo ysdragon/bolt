@@ -193,7 +193,7 @@ enableTls("cert.pem", "key.pem")
 ```
 
 ### enableCompression() / disableCompression()
-Enable or disable response compression (brotli/gzip).
+Enable or disable response compression (brotli/gzip). Call before listen; calling after the server has started raises an error.
 
 ```ring
 enableCompression()
@@ -1547,14 +1547,14 @@ decoded = $bolt.base64Decode("aGVsbG8gd29ybGQ=")  # "hello world"
 Encode a string as URL-safe base64 (replaces `+` with `-`, `/` with `_`).
 
 ```ring
-encoded = $bolt.base64UrlEncode("hello world")  # "aGVsbG8gd29ybGQ"
+encoded = $bolt.base64UrlEncode("hello world")  # "aGVsbG8gd29ybGQ="
 ```
 
 ### $bolt.base64UrlDecode(cStr)
 Decode a URL-safe base64-encoded string. Raises an error on invalid input or non-UTF-8 output.
 
 ```ring
-decoded = $bolt.base64UrlDecode("aGVsbG8gd29ybGQ")  # "hello world"
+decoded = $bolt.base64UrlDecode("aGVsbG8gd29ybGQ=")  # "hello world"
 ```
 
 ---
@@ -2190,6 +2190,9 @@ Every function registered with the Ring VM by the native library, with the DSL e
 | `bolt_jwt_encode(data, secret, expires_in_seconds)` | `jwtEncode`, `jwtEncodeExp` | token  (data can be list or json string)  WARNING: when `expires_in_seconds` is omitted, a default TTL of 3600 seconds is applied. |
 | `bolt_jwt_decode(token, secret)` | `jwtDecode` | json data or empty on error |
 | `bolt_jwt_verify(token, secret)` | `jwtVerify` | 1 if valid, 0 if invalid |
+
+Both `bolt_jwt_decode` and `bolt_jwt_verify` raise a Ring error when the
+secret is shorter than 32 bytes.
 ### Logging
 
 | Function | DSL entry point | Behavior |

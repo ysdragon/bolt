@@ -87,7 +87,7 @@ enableTls("cert.pem", "key.pem")
 ```
 
 ### enableCompression() / disableCompression()
-Enable or disable response compression (brotli/gzip).
+Enable or disable response compression (brotli/gzip). Call before listen; calling after the server has started raises an error.
 
 ```ring
 enableCompression()

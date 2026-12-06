@@ -21,6 +21,9 @@ cJwtSecret = env.getVar("JWT_SECRET")
 if cJwtSecret = ""
     raise("JWT_SECRET must be set; refusing to use a public default")
 ok
+if len(cJwtSecret) < 32
+    raise("JWT_SECRET must be at least 32 bytes")
+ok
 cEncryptionKey = env.getVar("ENCRYPTION_KEY")
 if cEncryptionKey = ""
     raise("ENCRYPTION_KEY must be set; refusing to use a public default")

@@ -57,12 +57,12 @@ decoded = $bolt.base64Decode("aGVsbG8gd29ybGQ=")  # "hello world"
 Encode a string as URL-safe base64 (replaces `+` with `-`, `/` with `_`).
 
 ```ring
-encoded = $bolt.base64UrlEncode("hello world")  # "aGVsbG8gd29ybGQ"
+encoded = $bolt.base64UrlEncode("hello world")  # "aGVsbG8gd29ybGQ="
 ```
 
 ### $bolt.base64UrlDecode(cStr)
 Decode a URL-safe base64-encoded string. Raises an error on invalid input or non-UTF-8 output.
 
 ```ring
-decoded = $bolt.base64UrlDecode("aGVsbG8gd29ybGQ")  # "hello world"
+decoded = $bolt.base64UrlDecode("aGVsbG8gd29ybGQ=")  # "hello world"
 ```

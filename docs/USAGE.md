@@ -1321,9 +1321,10 @@ new Bolt() {
     # Force HTTPS redirect.
     # X-Forwarded-Proto is client-controllable unless a trusted proxy
     # strips or overwrites it. proxyWhitelist() only controls client-IP
-    # resolution, not header trust. Terminate TLS at the proxy that
-    # redirects before forwarding, and restrict direct access to the
-    # backend. Never echo the Host header into a redirect - use your own
+    # resolution, not header trust. This redirect is only trustworthy
+    # when a proxy you control strips or overwrites X-Forwarded-Proto
+    # and direct access to the backend is blocked. Never echo the Host
+    # header into a redirect - use your own
     # domain (or a validated allowlist). $bolt.uri() returns the real
     # request path+query; $bolt.path() returns the route pattern.
     @before(func {

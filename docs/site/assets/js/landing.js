@@ -37,14 +37,16 @@
 
   // If the visitor switches to reduced motion after load, stop the
   // transitions and show everything immediately.
-  var motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+  var motionQuery = window.matchMedia
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : null;
   function syncMotionPreference() {
-    if (motionQuery.matches) {
+    if (motionQuery && motionQuery.matches) {
       document.documentElement.classList.remove("anim");
       revealAll();
     }
   }
-  if (motionQuery.addEventListener) {
+  if (motionQuery && motionQuery.addEventListener) {
     motionQuery.addEventListener("change", syncMotionPreference);
   }
   syncMotionPreference();

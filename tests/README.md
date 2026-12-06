@@ -60,12 +60,11 @@ loadable by the Ring binary:
    Bolt library on `LD_LIBRARY_PATH`:
 
    ```bash
-   cd ../..
    export LD_LIBRARY_PATH=/path/to/ring/lib:$PWD/src/rust_src/target/release
    ```
 
-   `cargo test` needs the same `LD_LIBRARY_PATH` (the unit tests link
-   against `libring`).
+   `cargo test` needs the same `LD_LIBRARY_PATH` and `RING` (build.rs
+   panics when `RING` is unset; the unit tests link against `libring`).
 
 4. Unset proxy variables (`http_proxy`, `https_proxy`, `HTTP_PROXY`,
    `HTTPS_PROXY`) if your environment sets them: they break `httpx` URL

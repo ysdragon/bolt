@@ -21,7 +21,14 @@ $bolt.stop()
 ### $bolt.free()
 Release the server object. Safe to call more than once: the DSL wrapper nulls `pHandle` after the first release. Call only after the server has stopped (`bolt_listen` returned); the handle is unusable afterwards. Typical apps create one server per process, so skipping this leaks a bounded amount only. The low-level `bolt_free(cpointer)` does not null the caller's cpointer, so call it exactly once.
 
+Call `stop()` from a handler to shut down, then `free()` after the server block returns:
+
 ```ring
-$bolt.stop()
+new Bolt() {
+    port = 3000
+    @get("/shutdown", func {
+        $bolt.stop()
+    })
+}
 $bolt.free()
 ```

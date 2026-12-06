@@ -61,6 +61,15 @@ _MODULE_PORTS = {
 }
 
 
+# Modules whose server fixture blacklists 127.0.0.1 on purpose, so the
+# readiness probe itself gets a 403. Only these may treat 403 as ready.
+_DENY_LOOPBACK_MODULES = {
+    "test_docs_security",
+    "test_sse_security",
+    "test_static_security",
+}
+
+
 def _port_for_module(module_name: str) -> int:
     short = module_name.split(".")[-1]
     return _MODULE_PORTS.get(short, 8899)
@@ -105,13 +114,16 @@ def bolt_server(ring_cmd, request):
         ctx.load_verify_locations(os.path.join(TEST_DIR, "certs", "cert.pem"))
         ctx.check_hostname = False
 
+    # 200 = normal. 403 counts as ready only for fixtures that
+    # deliberately block the probe's own loopback address.
+    ready_statuses = (200, 403) if short_name in _DENY_LOOPBACK_MODULES else (200,)
     started = False
     for _ in range(40):
         try:
-            r = httpx.get(f"{base_url}/health", timeout=1, verify=ctx or True)
-            # 200 = normal. 403 = an IP-list fixture that deliberately blocks
-            # the probe's own address; a 403 still proves the server is up.
-            if r.status_code in (200, 403):
+            r = httpx.get(
+                f"{base_url}/health", timeout=1, verify=ctx or True, trust_env=False
+            )
+            if r.status_code in ready_statuses:
                 started = True
                 break
         except (httpx.ConnectError, httpx.ReadTimeout):
@@ -126,6 +138,13 @@ def bolt_server(ring_cmd, request):
         os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         pytest.fail(f"Server at {base_url} never became ready")
 
+    if proc.poll() is not None:
+        out = proc.stdout.read().decode(errors="replace")
+        err = proc.stderr.read().decode(errors="replace")
+        pytest.fail(
+            f"Server exited after becoming ready:\nSTDOUT:\n{out}\nSTDERR:\n{err}"
+        )
+
     yield base_url
 
     os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -138,7 +157,9 @@ def bolt_server(ring_cmd, request):
 
 @pytest.fixture
 def client(bolt_server):
-    with httpx.Client(base_url=bolt_server, follow_redirects=False) as c:
+    with httpx.Client(
+        base_url=bolt_server, follow_redirects=False, trust_env=False
+    ) as c:
         yield c
 
 
