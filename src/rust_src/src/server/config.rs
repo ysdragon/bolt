@@ -118,12 +118,15 @@ pub(crate) fn valid_port(p: f64) -> bool {
     p.is_finite() && p >= 1.0 && p <= 65535.0 && p.fract() == 0.0
 }
 
-/// Whole-millisecond timeout check. A fractional value such as 0.5 would
-/// truncate to 0 in the u64 cast and time out every request, so only
-/// integral values of at least 1 and at most one year are accepted. The
-/// cap is wider than `u32::MAX`, so `valid_config_count` cannot be reused here.
+/// Timeout check in milliseconds. A value below 1 would truncate
+/// to 0 in the u64 cast and time out every request, so values of
+/// at least 1 and at most one year are accepted; a fractional
+/// value at or above 1 truncates to whole milliseconds in the
+/// cast, which is the behavior callers had before fractional
+/// values were rejected outright. The cap is wider than
+/// `u32::MAX`, so `valid_config_count` cannot be reused here.
 pub(crate) fn valid_timeout_ms(value: f64) -> bool {
-    value.is_finite() && value >= 1.0 && value <= 31_557_600_000.0 && value.fract() == 0.0
+    value.is_finite() && value >= 1.0 && value <= 31_557_600_000.0
 }
 
 /// bolt_set_host(server, host) → set IP address to listen on
@@ -206,6 +209,17 @@ bolt_func!(bolt_cors_origin, |p| {
 
 /// bolt_compression(server, enabled) → enable/disable gzip compression
 bolt_func!(bolt_compression, |p| {
+    // The flag is copied into the app at listen time, so changing
+    // it while the server runs would silently have no effect.
+    // Refuse post-start reconfiguration like the other setters.
+    if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount_range!(p, 1, 2);
     ring_check_cpointer!(p, 1);
 
@@ -232,6 +246,15 @@ bolt_func!(bolt_compression, |p| {
 
 /// bolt_tls(server, cert_path, key_path) → enable HTTPS
 bolt_func!(bolt_tls, |p| {
+    // Refuse post-start reconfiguration.
+    if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 3);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -291,17 +314,19 @@ bolt_func!(bolt_set_timeout, |p| {
     }
 
     let ms_f = ring_get_number!(p, 2);
-    // A zero, negative, non-finite or fractional value would become a
-    // 0 ms handler deadline after the u64 cast, instantly timing out
-    // every VM-served request (actix's read timeout derives from this
-    // value too, capped at 60s in run.rs). Reject it explicitly instead.
+    // A zero, negative, non-finite or sub-millisecond value would
+    // become a 0 ms handler deadline after the u64 cast, instantly
+    // timing out every VM-served request (actix's read timeout
+    // derives from this value too, capped at 60s in run.rs).
+    // Reject it explicitly instead. A fractional value at or
+    // above 1 ms truncates to whole milliseconds in the cast.
     // The one year cap also keeps huge values from saturating the u64
     // cast and overflowing Instant and Duration arithmetic downstream.
     if !valid_timeout_ms(ms_f) {
         if ms_f.is_finite() && ms_f > 31_557_600_000.0 {
             ring_error!(p, "timeout: milliseconds must not exceed one year");
         } else {
-            ring_error!(p, "timeout: milliseconds must be a positive whole number");
+            ring_error!(p, "timeout: milliseconds must be a positive number");
         }
         return;
     }
@@ -472,6 +497,15 @@ bolt_func!(bolt_set_session_capacity, |p| {
 
 /// bolt_force_secure_cookies(server, enabled) → force Secure flag on session cookies even without TLS
 bolt_func!(bolt_force_secure_cookies, |p| {
+    // Refuse post-start reconfiguration.
+    if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -872,13 +906,18 @@ mod tests {
     }
 
     #[test]
-    fn test_valid_timeout_ms_requires_whole_milliseconds() {
+    fn test_valid_timeout_ms_truncates_fractional_milliseconds() {
         assert!(valid_timeout_ms(1.0));
         assert!(valid_timeout_ms(30000.0));
         assert!(valid_timeout_ms(31_557_600_000.0));
+        // A fractional value at or above 1 ms truncates to whole
+        // milliseconds in the u64 cast at the setter.
+        assert!(valid_timeout_ms(1500.5));
+        assert_eq!(1500.5_f64 as u64, 1500);
+        assert!(valid_timeout_ms(1.5));
+        // Below 1 ms the cast would produce a 0 ms deadline.
         assert!(!valid_timeout_ms(0.5));
         assert!(!valid_timeout_ms(0.0));
-        assert!(!valid_timeout_ms(1.5));
         assert!(!valid_timeout_ms(-1.0));
         assert!(!valid_timeout_ms(31_557_600_001.0));
         assert!(!valid_timeout_ms(f64::NAN));

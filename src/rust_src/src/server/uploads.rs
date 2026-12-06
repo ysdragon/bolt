@@ -236,8 +236,11 @@ fn openat_nofollow_mode(
     // SAFETY: c_name is a valid NUL-terminated string that lives for
     // the whole call, dir_fd is an open directory descriptor owned by
     // the caller, and mode is the permission bits used only when
-    // flags requests creation.
-    let fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags, mode) };
+    // flags requests creation. openat is variadic and C promotes
+    // narrow integer arguments to int, so the mode goes as c_int:
+    // on targets where mode_t is narrower than int, passing mode_t
+    // directly would hand the callee a value of the wrong width.
+    let fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags, mode.cast_signed()) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -284,6 +287,25 @@ fn write_upload_confined(
             _ => return Err(UploadWriteError::Io),
         }
     }
+    // The base and each walked component are only ever used as
+    // openat anchors, never read, so on Linux they are opened with
+    // O_PATH: a directory granting search (execute) and write but
+    // not read permission can still receive an upload by name,
+    // where a plain O_RDONLY open would fail. O_PATH with
+    // O_NOFOLLOW and O_DIRECTORY still refuses a symlink component
+    // (the kernel reports ENOTDIR for the link itself), so the
+    // confinement check below keeps its meaning. O_PATH is
+    // Linux-specific; other Unix platforms keep the O_RDONLY open.
+    #[cfg(target_os = "linux")]
+    let base = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(canonical_cwd)
+            .map_err(|_| UploadWriteError::Io)?
+    };
+    #[cfg(not(target_os = "linux"))]
     let base = std::fs::File::open(canonical_cwd).map_err(|_| UploadWriteError::Io)?;
     let mut current: Option<std::fs::File> = None;
     for component in &components {
@@ -291,6 +313,9 @@ fn write_upload_confined(
             Some(dir) => dir.as_raw_fd(),
             None => base.as_raw_fd(),
         };
+        #[cfg(target_os = "linux")]
+        let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY;
+        #[cfg(not(target_os = "linux"))]
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY;
         let dir = openat_nofollow_mode(parent_fd, component, flags, 0).map_err(|e| {
             // A symlink opened with O_DIRECTORY reports ENOTDIR on
@@ -729,6 +754,39 @@ mod tests {
         assert_eq!(
             std::fs::read(dir.join("sub").join("nested.txt")).unwrap(),
             b"again"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_write_upload_confined_search_only_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("bolt-upload-searchonly-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let canonical_cwd = dir.canonicalize().unwrap();
+        let canonical_sub = dir.join("sub").canonicalize().unwrap();
+        // Search (execute) and write without read: the directory
+        // cannot be opened O_RDONLY, but a file inside can still be
+        // created by name relative to an O_PATH handle. (As root the
+        // permission bits are bypassed and this only exercises the
+        // O_PATH walk.)
+        std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o311)).unwrap();
+        let result = write_upload_confined(
+            &canonical_cwd,
+            &canonical_sub,
+            std::ffi::OsStr::new("nested.txt"),
+            b"nested",
+        );
+        // Restore permissions before asserting so cleanup works even
+        // when the assertion fails.
+        std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_ok());
+        assert_eq!(
+            std::fs::read(dir.join("sub").join("nested.txt")).unwrap(),
+            b"nested"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

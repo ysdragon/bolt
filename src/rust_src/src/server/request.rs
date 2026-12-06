@@ -207,6 +207,39 @@ pub(crate) fn media_type_is(content_type: &str, expected: &str) -> bool {
         .is_some_and(|media_type| media_type.eq_ignore_ascii_case(expected))
 }
 
+/// Rewrite a `Content-Type` value without whitespace around the
+/// `;` separators and `=` signs.
+///
+/// [`media_type_is`] trims the media type, so a header such as
+/// `multipart/form-data ; boundary=abc` classifies as multipart,
+/// but the mime parser behind `Multipart::new` rejects the space
+/// before the `;` and the request would fail as a bad multipart
+/// body. Normalizing the value handed to the parser keeps the
+/// classifier and the parser in agreement. Parameter values keep
+/// their inner spaces; only the ends of each name and value are
+/// trimmed.
+pub(crate) fn normalize_content_type(content_type: &str) -> String {
+    let mut parts = content_type.split(';');
+    let media_type = parts.next().unwrap_or_default().trim();
+    let mut normalized = media_type.to_string();
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        normalized.push_str("; ");
+        match part.split_once('=') {
+            Some((name, value)) => {
+                normalized.push_str(name.trim());
+                normalized.push('=');
+                normalized.push_str(value.trim());
+            }
+            None => normalized.push_str(part),
+        }
+    }
+    normalized
+}
+
 /// Minimal header access shared by request headers and the temporary maps
 /// built by non-HTTP paths. Keeps `resolve_client_ip` generic without
 /// allocating a `HashMap` copy of every header.
@@ -499,7 +532,25 @@ pub(crate) async fn handle_request(
     let (body_bytes, files, form) = if is_multipart {
         let mut files = Vec::new();
         let mut form: HashMap<String, Vec<String>> = HashMap::new();
-        let mut multipart = actix_multipart::Multipart::new(req.headers(), payload);
+        // The classifier trims the media type, but the mime parser
+        // behind Multipart::new rejects whitespace before the
+        // parameter separator. Hand it a normalized header so a
+        // spaced Content-Type parses instead of failing the body.
+        let normalized = normalize_content_type(content_type);
+        let normalized_headers;
+        let multipart_headers = if normalized == content_type {
+            req.headers()
+        } else {
+            normalized_headers = {
+                let mut headers = req.headers().clone();
+                if let Ok(value) = actix_web::http::header::HeaderValue::from_str(&normalized) {
+                    headers.insert(header::CONTENT_TYPE, value);
+                }
+                headers
+            };
+            &normalized_headers
+        };
+        let mut multipart = actix_multipart::Multipart::new(multipart_headers, payload);
         let mut total_size = 0usize;
         let mut field_count = 0usize;
 
@@ -1335,6 +1386,74 @@ mod tests {
             "application/x-www-form-urlencoded-ish",
             "application/x-www-form-urlencoded"
         ));
+    }
+
+    #[test]
+    fn test_normalize_content_type_removes_separator_whitespace() {
+        assert_eq!(
+            normalize_content_type("multipart/form-data ; boundary=abc"),
+            "multipart/form-data; boundary=abc"
+        );
+        assert_eq!(
+            normalize_content_type(" multipart/form-data;boundary = abc ; charset = utf-8 "),
+            "multipart/form-data; boundary=abc; charset=utf-8"
+        );
+        // Already-normal and parameter-free values pass through.
+        assert_eq!(
+            normalize_content_type("multipart/form-data; boundary=abc"),
+            "multipart/form-data; boundary=abc"
+        );
+        assert_eq!(normalize_content_type("text/plain"), "text/plain");
+        // Inner spaces of a quoted value are data, not separators.
+        assert_eq!(
+            normalize_content_type("multipart/form-data; boundary=\"a b\""),
+            "multipart/form-data; boundary=\"a b\""
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_spaced_multipart_header_parses_after_normalization() {
+        use futures_util::StreamExt as _;
+
+        // The classifier accepts the spaced header, but the mime
+        // parser behind Multipart::new rejects it: the raw header
+        // yields a parse error, the normalized one yields the
+        // field. Production passes the normalized header.
+        let body =
+            "--abc\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--abc--\r\n";
+        let make_stream = || {
+            futures_util::stream::once(async move {
+                Ok::<_, actix_web::error::PayloadError>(actix_web::web::Bytes::from_static(
+                    body.as_bytes(),
+                ))
+            })
+        };
+        let headers_with = |value: &str| {
+            let mut headers = actix_web::http::header::HeaderMap::new();
+            headers.insert(
+                actix_web::http::header::CONTENT_TYPE,
+                actix_web::http::header::HeaderValue::from_str(value).expect("header value"),
+            );
+            headers
+        };
+
+        let spaced = "multipart/form-data ; boundary=abc";
+        assert!(media_type_is(spaced, "multipart/form-data"));
+        let mut raw = actix_multipart::Multipart::new(&headers_with(spaced), make_stream());
+        assert!(
+            matches!(raw.next().await, Some(Err(_))),
+            "raw spaced header must fail the mime parser"
+        );
+
+        let normalized = normalize_content_type(spaced);
+        let mut multipart =
+            actix_multipart::Multipart::new(&headers_with(&normalized), make_stream());
+        let field = multipart
+            .next()
+            .await
+            .expect("one field")
+            .expect("field parses");
+        assert_eq!(field.name(), Some("field"));
     }
 
     #[test]

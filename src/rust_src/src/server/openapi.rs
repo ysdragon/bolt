@@ -76,13 +76,24 @@ fn scrub_openapi_spec(value: &mut serde_json::Value) {
 }
 
 /// Where the scrubber is in the spec: at spec structure, inside a
-/// name-keyed map (keys are author-chosen names, not structure), or
-/// at the `components` object whose values are name-keyed maps.
+/// name-keyed map (keys are author-chosen names, not structure),
+/// at the `components` object whose values are name-keyed maps, or
+/// inside instance data carried by a schema keyword such as
+/// `default`, where keys are data the schema describes and a
+/// `$ref` key is payload, not a reference.
 #[derive(Clone, Copy)]
 enum ScrubScope {
     Structural,
     NameMap,
     Components,
+    Data,
+}
+
+/// Schema keywords whose values are instance data, not schemas.
+/// A `$ref` key inside such a value is data, so the value passes
+/// through the scrub untouched.
+fn is_scrub_data_key(key: &str) -> bool {
+    matches!(key, "default" | "const" | "enum" | "example")
 }
 
 /// Object keys whose values are name-keyed maps: schema property
@@ -103,6 +114,11 @@ fn is_name_map_key(key: &str) -> bool {
 }
 
 fn scrub_openapi_value(value: &mut serde_json::Value, scope: ScrubScope) {
+    // Instance data is payload, not spec structure: nothing inside
+    // it is removed or rewritten.
+    if matches!(scope, ScrubScope::Data) {
+        return;
+    }
     match value {
         serde_json::Value::Object(map) => {
             if matches!(scope, ScrubScope::Structural | ScrubScope::Components) {
@@ -122,9 +138,15 @@ fn scrub_openapi_value(value: &mut serde_json::Value, scope: ScrubScope) {
                 map.remove("$ref");
             }
             for (key, child) in map.iter_mut() {
+                // `examples` is an array of instance data in a
+                // schema but a name-keyed map of example objects in
+                // an operation, so the value shape decides.
+                let examples_is_data =
+                    key == "examples" && matches!(child, serde_json::Value::Array(_));
                 let child_scope = match scope {
                     ScrubScope::Components => ScrubScope::NameMap,
                     ScrubScope::Structural if key == "components" => ScrubScope::Components,
+                    _ if is_scrub_data_key(key) || examples_is_data => ScrubScope::Data,
                     ScrubScope::Structural if is_name_map_key(key) => ScrubScope::NameMap,
                     _ => ScrubScope::Structural,
                 };
@@ -966,7 +988,9 @@ fn find_anchor<'a>(
 /// A property whose name matches a path parameter already in the
 /// operation gets its schema attached to that entry; every other
 /// property becomes a query parameter. `required` comes from the
-/// schema's own `required` list. Local `$ref` pointers in a property
+/// schema's own `required` list, merged across `allOf` members,
+/// and a required name without a property is documented with the
+/// string type parameters carry at runtime. Local `$ref` pointers in a property
 /// schema are inlined first (see [`resolve_local_refs`]) so
 /// references into the schema's own definitions resolve in the
 /// generated document. A schema that cannot be inlined safely is
@@ -990,19 +1014,20 @@ fn inject_parameter_schemas(
     let Some(resolved) = resolve_local_refs(schema, schema) else {
         return;
     };
-    let Some(properties) = resolved
-        .get("properties")
-        .and_then(serde_json::Value::as_object)
-    else {
+    // Properties and required names may be spread across allOf
+    // members: a root $ref with sibling keywords resolves to an
+    // allOf of the referenced schema and the siblings, and a
+    // schema may declare allOf directly. Merge every member so
+    // no parameter is lost; a later member's schema for a name
+    // wins, and required is the union.
+    let mut properties = serde_json::Map::new();
+    let mut required: Vec<String> = Vec::new();
+    collect_param_schema_parts(&resolved, &mut properties, &mut required);
+    if properties.is_empty() && required.is_empty() {
         return;
-    };
-    let required: Vec<&str> = resolved
-        .get("required")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
-        .unwrap_or_default();
+    }
 
-    for (name, property_schema) in properties {
+    for (name, property_schema) in &properties {
         let Some(resolved) = resolve_local_refs(property_schema, schema) else {
             continue;
         };
@@ -1027,9 +1052,72 @@ fn inject_parameter_schemas(
             parameters.push(serde_json::json!({
                 "name": name,
                 "in": "query",
-                "required": required.contains(&name.as_str()),
+                "required": required.iter().any(|item| item == name),
                 "schema": resolved,
             }));
+        }
+    }
+
+    // A required name without a properties entry is still a
+    // parameter the runtime expects. Document it with the string
+    // type parameters carry at runtime, reusing a path entry of
+    // the same name when one exists.
+    for name in &required {
+        if properties.contains_key(name) {
+            continue;
+        }
+        let matches = |param: &serde_json::Value, location: &str| {
+            param.get("name").and_then(serde_json::Value::as_str) == Some(name.as_str())
+                && param.get("in").and_then(serde_json::Value::as_str) == Some(location)
+        };
+        let existing_index = parameters
+            .iter()
+            .position(|param| matches(param, "path"))
+            .or_else(|| parameters.iter().position(|param| matches(param, "query")));
+        let existing = existing_index
+            .and_then(|index| parameters.get_mut(index))
+            .and_then(serde_json::Value::as_object_mut);
+        if let Some(existing) = existing {
+            existing
+                .entry("schema".to_string())
+                .or_insert_with(|| serde_json::json!({"type": "string"}));
+            existing.insert("required".to_string(), serde_json::json!(true));
+        } else {
+            parameters.push(serde_json::json!({
+                "name": name,
+                "in": "query",
+                "required": true,
+                "schema": {"type": "string"},
+            }));
+        }
+    }
+}
+
+/// Merge the `properties` and `required` of a params schema and
+/// every `allOf` member into one view for parameter projection.
+fn collect_param_schema_parts(
+    schema: &serde_json::Value,
+    properties: &mut serde_json::Map<String, serde_json::Value>,
+    required: &mut Vec<String>,
+) {
+    if let Some(members) = schema.get("allOf").and_then(serde_json::Value::as_array) {
+        for member in members {
+            collect_param_schema_parts(member, properties, required);
+        }
+    }
+    if let Some(props) = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (name, property_schema) in props {
+            properties.insert(name.clone(), property_schema.clone());
+        }
+    }
+    if let Some(items) = schema.get("required").and_then(serde_json::Value::as_array) {
+        for name in items.iter().filter_map(serde_json::Value::as_str) {
+            if !required.iter().any(|item| item == name) {
+                required.push(name.to_string());
+            }
         }
     }
 }
@@ -1255,6 +1343,95 @@ mod tests {
             .find(|param| param["name"] == "verbose")
             .expect("verbose parameter");
         assert_eq!(verbose["required"], false);
+    }
+
+    #[test]
+    fn test_inject_parameter_schemas_documents_required_without_properties() {
+        // A required name with no properties entry is still a
+        // parameter: it is documented as a required string, and a
+        // path entry of the same name is reused instead of
+        // duplicated.
+        let mut operation = serde_json::Map::new();
+        operation.insert(
+            "parameters".to_string(),
+            serde_json::json!([
+                {"name": "id", "in": "path", "required": true},
+            ]),
+        );
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["id", "q"]
+        });
+        inject_parameter_schemas(&mut operation, &schema);
+
+        let parameters = operation["parameters"]
+            .as_array()
+            .expect("parameters array");
+        assert_eq!(
+            parameters.len(),
+            2,
+            "path entry reused, q added: {parameters:?}"
+        );
+        let id = &parameters[0];
+        assert_eq!(id["in"], "path");
+        assert_eq!(id["schema"]["type"], "string");
+        assert_eq!(id["required"], true);
+        let q = parameters
+            .iter()
+            .find(|param| param["name"] == "q")
+            .expect("q parameter");
+        assert_eq!(q["in"], "query");
+        assert_eq!(q["required"], true);
+        assert_eq!(q["schema"]["type"], "string");
+    }
+
+    #[test]
+    fn test_inject_parameter_schemas_merges_all_of_members() {
+        // A root $ref with a sibling properties keyword resolves
+        // to an allOf of the referenced schema and the siblings:
+        // the referenced required id and the sibling verbose
+        // property must both be documented.
+        let mut operation = serde_json::Map::new();
+        operation.insert(
+            "parameters".to_string(),
+            serde_json::json!([
+                {"name": "id", "in": "path", "required": true},
+            ]),
+        );
+        let schema = serde_json::json!({
+            "$ref": "#/$defs/params",
+            "properties": {
+                "verbose": {"type": "string"}
+            },
+            "$defs": {
+                "params": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "id": {"type": "string", "pattern": "^[0-9]+$"}
+                    }
+                }
+            }
+        });
+        inject_parameter_schemas(&mut operation, &schema);
+
+        let parameters = operation["parameters"]
+            .as_array()
+            .expect("parameters array");
+        let id = parameters
+            .iter()
+            .find(|param| param["name"] == "id")
+            .expect("id parameter");
+        assert_eq!(id["in"], "path");
+        assert_eq!(id["schema"]["pattern"], "^[0-9]+$");
+        assert_eq!(id["required"], true);
+        let verbose = parameters
+            .iter()
+            .find(|param| param["name"] == "verbose")
+            .expect("verbose parameter");
+        assert_eq!(verbose["in"], "query");
+        assert_eq!(verbose["required"], false);
+        assert_eq!(verbose["schema"]["type"], "string");
     }
 
     #[test]
@@ -2155,5 +2332,69 @@ mod tests {
                 "non-fragment $ref in {name} must be removed: {text}"
             );
         }
+    }
+
+    #[test]
+    fn test_scrub_openapi_spec_keeps_ref_keys_in_instance_data() {
+        // A `$ref` key inside schema instance data is payload the
+        // schema describes, not a reference: it survives the scrub
+        // while a real external schema reference next to it goes.
+        let mut val: serde_json::Value = serde_json::json!({
+            "components": {
+                "schemas": {
+                    "Thing": {
+                        "type": "object",
+                        "default": {"$ref": "some-id", "servers": ["east"]},
+                        "properties": {
+                            "kind": {
+                                "type": "string",
+                                "enum": [{"$ref": "enum-id"}, "plain"],
+                                "example": {"$ref": "example-id"},
+                                "examples": [{"$ref": "examples-id"}]
+                            },
+                            "linked": {"$ref": "https://evil.example/schema.json"},
+                            "local": {"$ref": "#/components/schemas/Other"}
+                        }
+                    }
+                }
+            }
+        });
+        super::scrub_openapi_spec(&mut val);
+        let text = val.to_string();
+        assert_eq!(
+            val.pointer("/components/schemas/Thing/default/$ref"),
+            Some(&serde_json::json!("some-id")),
+            "default data must survive: {text}"
+        );
+        assert_eq!(
+            val.pointer("/components/schemas/Thing/default/servers"),
+            Some(&serde_json::json!(["east"])),
+            "servers inside default data is payload, not structure: {text}"
+        );
+        assert_eq!(
+            val.pointer("/components/schemas/Thing/properties/kind/enum/0/$ref"),
+            Some(&serde_json::json!("enum-id")),
+            "enum data must survive: {text}"
+        );
+        assert_eq!(
+            val.pointer("/components/schemas/Thing/properties/kind/example/$ref"),
+            Some(&serde_json::json!("example-id")),
+            "example data must survive: {text}"
+        );
+        assert_eq!(
+            val.pointer("/components/schemas/Thing/properties/kind/examples/0/$ref"),
+            Some(&serde_json::json!("examples-id")),
+            "examples data must survive: {text}"
+        );
+        assert!(
+            val.pointer("/components/schemas/Thing/properties/linked/$ref")
+                .is_none(),
+            "external schema $ref must be removed: {text}"
+        );
+        assert_eq!(
+            val.pointer("/components/schemas/Thing/properties/local/$ref"),
+            Some(&serde_json::json!("#/components/schemas/Other")),
+            "local schema $ref must survive: {text}"
+        );
     }
 }

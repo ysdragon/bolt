@@ -56,6 +56,23 @@ pub struct PendingResponse {
     pub only_headers: bool,
 }
 
+/// Point copied response headers at a plain-text error body.
+///
+/// The body is replaced, so an encoding copied from the replaced
+/// response would make it unreadable, and a content type copied
+/// under a different casing would survive next to the new one:
+/// header names in this map are case-sensitive keys, so both are
+/// removed case-insensitively before the plain-text type is set.
+fn set_plain_text_error_headers(headers: &mut HashMap<String, String>) {
+    headers.retain(|name, _| {
+        !name.eq_ignore_ascii_case("content-encoding") && !name.eq_ignore_ascii_case("content-type")
+    });
+    headers.insert(
+        "content-type".to_string(),
+        "text/plain; charset=utf-8".to_string(),
+    );
+}
+
 impl PendingResponse {
     /// Take existing.
     pub fn take_existing(
@@ -373,13 +390,7 @@ bolt_func!(bolt_respond_redirect, |p| {
         unsafe {
             let server = &*(ptr as *const HttpServer);
             let (mut headers, cookies) = PendingResponse::take_existing(&server.current_response);
-            // The body is replaced with plain text; an encoding copied
-            // from the replaced response would make it unreadable.
-            headers.retain(|name, _| !name.eq_ignore_ascii_case("content-encoding"));
-            headers.insert(
-                "content-type".to_string(),
-                "text/plain; charset=utf-8".to_string(),
-            );
+            set_plain_text_error_headers(&mut headers);
             *server.current_response.lock() = Some(PendingResponse {
                 status: 400,
                 headers,
@@ -744,13 +755,7 @@ bolt_func!(bolt_set_header, |p| {
         unsafe {
             let server = &*(ptr.cast::<HttpServer>());
             let (mut headers, cookies) = PendingResponse::take_existing(&server.current_response);
-            // The body is replaced with plain text; an encoding copied
-            // from the replaced response would make it unreadable.
-            headers.retain(|name, _| !name.eq_ignore_ascii_case("content-encoding"));
-            headers.insert(
-                "content-type".to_string(),
-                "text/plain; charset=utf-8".to_string(),
-            );
+            set_plain_text_error_headers(&mut headers);
             *server.current_response.lock() = Some(PendingResponse {
                 status: 400,
                 headers,
@@ -865,6 +870,24 @@ mod tests {
         assert!(cookie_is_emittable("session=abc; Path=/; HttpOnly"));
         assert!(!cookie_is_emittable("session=abc\r\nInjected: x"));
         assert!(!cookie_is_emittable("session=a\0b"));
+    }
+
+    #[test]
+    fn test_plain_text_error_headers_replace_copied_content_type() {
+        // A handler-set Content-Type under any casing must not
+        // survive next to the error type: the map keys are
+        // case-sensitive, so inserting alone would leave both.
+        let mut headers = HashMap::new();
+        headers.insert("Content-Type".to_string(), "text/html".to_string());
+        headers.insert("Content-Encoding".to_string(), "gzip".to_string());
+        headers.insert("X-Custom".to_string(), "keep".to_string());
+        set_plain_text_error_headers(&mut headers);
+        assert_eq!(headers.len(), 2, "got: {headers:?}");
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(headers.get("X-Custom").map(String::as_str), Some("keep"));
     }
 
     #[test]

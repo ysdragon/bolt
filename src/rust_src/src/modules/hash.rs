@@ -17,10 +17,6 @@
 )]
 // Verifier parse failures are reported on stderr;
 // this module has no logger and stderr is the framework's diagnostic sink.
-#![expect(
-    clippy::print_stderr,
-    reason = "hash verifier parse failures are operator diagnostics on stderr"
-)]
 
 use argon2::{
     Argon2,
@@ -34,6 +30,17 @@ use argon2::{
 use ring_lang_rs::*;
 use scrypt::password_hash::{PasswordHasher as ScryptHasher, PasswordVerifier as ScryptVerifier};
 use scrypt::phc::PasswordHash as ScryptPasswordHash;
+
+/// Report a stored-hash problem on stderr without ever failing.
+///
+/// `eprintln!` panics when the stderr write fails, which would turn
+/// the verifiers' documented 0 answer into a Ring error. The write
+/// result is ignored instead: a lost diagnostic is better than a
+/// failed login check.
+fn log_verify_failure(message: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
 
 /// bolt_hash_argon2(password) → string — hash with argon2id, return PHC string
 bolt_func!(bolt_hash_argon2, |p| {
@@ -69,7 +76,9 @@ bolt_func!(bolt_verify_argon2, |p| {
             .verify_password(password.as_bytes(), &parsed)
             .is_ok(),
         Err(e) => {
-            eprintln!("[bolt] verify_argon2: stored hash failed to parse: {e}");
+            log_verify_failure(&format!(
+                "[bolt] verify_argon2: stored hash failed to parse: {e}"
+            ));
             false
         }
     };
@@ -114,7 +123,7 @@ bolt_func!(bolt_verify_bcrypt, |p| {
         Ok(matches) => matches,
         Err(bcrypt::BcryptError::Truncation(_)) => false,
         Err(e) => {
-            eprintln!("[bolt] verify_bcrypt: verify error: {e}");
+            log_verify_failure(&format!("[bolt] verify_bcrypt: verify error: {e}"));
             false
         }
     };
@@ -152,7 +161,9 @@ bolt_func!(bolt_verify_scrypt, |p| {
     let ok = match ScryptPasswordHash::new(hash_str) {
         Ok(parsed) => scrypt.verify_password(password.as_bytes(), &parsed).is_ok(),
         Err(e) => {
-            eprintln!("[bolt] verify_scrypt: stored hash failed to parse: {e}");
+            log_verify_failure(&format!(
+                "[bolt] verify_scrypt: stored hash failed to parse: {e}"
+            ));
             false
         }
     };

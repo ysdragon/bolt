@@ -63,10 +63,13 @@ fn redact_pii(msg: &str) -> String {
     // Secrets in query strings (?code=..., &api_key=...).
     // Only matches key=value pairs after ?, & or # (the
     // fragment form `#access_token=...` from OAuth implicit flow), so
-    // prose like "status code: 200" is never touched.
+    // prose like "status code: 200" is never touched. A quoted
+    // value is matched whole first: the bare-token alternative
+    // would stop at the first space inside the quotes and leave
+    // the rest of the credential in the log.
     static QUERY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)([?&#](?:code|token|access_token|refresh_token|id_token|auth_token|token_id|api[_-]?key|client[_-]?secret|secret[_-]?key(?:[_-]?id)?|secret|password|auth)=)[^&\s#]+",
+            r#"(?i)([?&#](?:code|token|access_token|refresh_token|id_token|auth_token|token_id|api[_-]?key|client[_-]?secret|secret[_-]?key(?:[_-]?id)?|secret|password|auth)=)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^&\s#]+)"#,
         )
         .expect("valid regex")
     });
@@ -292,6 +295,32 @@ mod tests {
         // Surrounding query parameters survive.
         let out = redact_pii("GET /x?secret_key=qsecretvalue&b=2");
         assert!(out.contains("b=2"), "got: {out}");
+    }
+
+    #[test]
+    fn test_redact_quoted_query_value_with_spaces() {
+        // A quoted credential in a query string is one secret:
+        // redacting only up to the first space would leave the
+        // rest of it (and the closing quote) in the log.
+        let out = redact_pii(r#"GET /x?password="two words"&b=2"#);
+        assert!(!out.contains("words"), "got: {out}");
+        assert!(!out.contains("two"), "got: {out}");
+        assert!(out.contains("b=2"), "got: {out}");
+
+        let out = redact_pii("GET /x?password='single quoted'&b=2");
+        assert!(!out.contains("quoted"), "got: {out}");
+        assert!(out.contains("b=2"), "got: {out}");
+    }
+
+    #[test]
+    fn test_redact_quoted_value_in_standalone_url() {
+        // A full URL logged on its own gets the same treatment:
+        // the whole quoted token goes, surrounding parameters stay.
+        let out = redact_pii(r#"https://example.com/cb?access_token="alpha beta gamma"&state=ok"#);
+        assert!(!out.contains("alpha"), "got: {out}");
+        assert!(!out.contains("beta"), "got: {out}");
+        assert!(!out.contains("gamma"), "got: {out}");
+        assert!(out.contains("state=ok"), "got: {out}");
     }
 
     #[test]

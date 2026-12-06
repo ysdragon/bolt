@@ -104,10 +104,20 @@ const MAX_CLIENT_REQUEST_TIMEOUT_MS: u64 = 60_000;
 /// one batch to what the channel can hold.
 const VM_DRAIN_CAP: usize = 256;
 
+/// Most WebSocket and job items held in `ws_backlog` between VM loop
+/// iterations. One iteration receives up to [`VM_DRAIN_CAP`] items
+/// but dispatches only a few backlog items, so without this bound
+/// sustained WebSocket input would move items out of the bounded
+/// channel into an unbounded queue and bypass its backpressure.
+/// At the bound the drain stops and items stay in the channel,
+/// where senders see the channel fill instead.
+const WS_BACKLOG_CAP: usize = 256;
+
 /// Collect one batch of VM work: HTTP items form the batch, WebSocket
 /// and job items wait in `ws_backlog` for their per-iteration budget.
 /// Blocks for the first item only when the backlog is empty, then
-/// drains without blocking up to [`VM_DRAIN_CAP`] receives in total.
+/// drains without blocking up to [`VM_DRAIN_CAP`] receives in total,
+/// stopping early once `ws_backlog` reaches [`WS_BACKLOG_CAP`].
 /// Returns `None` when the channel is closed and nothing was
 /// collected. The boolean reports a shutdown signal: draining stops
 /// there, the caller still dispatches what was collected, and then
@@ -132,6 +142,12 @@ fn collect_vm_work(
 
     let mut shutdown = false;
     while received < VM_DRAIN_CAP {
+        // A full backlog stops the drain: further items stay in
+        // the channel, so producers meet the channel bound
+        // instead of an ever-growing queue on this side.
+        if ws_backlog.len() >= WS_BACKLOG_CAP {
+            break;
+        }
         match vm_rx.try_recv() {
             Ok(VmWork::Shutdown) => {
                 shutdown = true;
@@ -1722,11 +1738,46 @@ mod tests {
         assert!(!shutdown);
         assert_eq!(backlog.len(), VM_DRAIN_CAP);
 
-        // The next iteration drains the rest without blocking.
+        // The backlog is at its bound, so the next iteration
+        // leaves the rest in the channel instead of growing the
+        // queue past the bound.
         let (batch, shutdown) = collect_vm_work(&mut rx, &mut backlog).expect("channel open");
         assert!(batch.is_empty());
         assert!(!shutdown);
-        assert_eq!(backlog.len(), 300);
+        assert_eq!(backlog.len(), WS_BACKLOG_CAP);
+    }
+
+    #[test]
+    fn test_collect_vm_work_backlog_cap_applies_backpressure() {
+        // Sustained job input must not pile up past the backlog
+        // bound: items beyond it stay in the channel, and space
+        // freed by dispatching is refilled on the next drain.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(512);
+        for i in 0..300u64 {
+            tx.try_send(VmWork::Job {
+                handler_name: "job".to_string(),
+                job_id: i + 1,
+                done_tx: None,
+            })
+            .expect("test channel holds 300 items");
+        }
+        let mut backlog: VecDeque<VmWork> = VecDeque::new();
+        collect_vm_work(&mut rx, &mut backlog).expect("channel open");
+        assert_eq!(backlog.len(), WS_BACKLOG_CAP);
+        // The remaining items are still in the channel, in order.
+        assert!(
+            matches!(rx.try_recv(), Ok(VmWork::Job { job_id: 257, .. })),
+            "items past the backlog bound stay in the channel"
+        );
+        // Put that item back is not possible on a channel, so
+        // account for it: 43 items remain queued behind it.
+        // Dispatching a few backlog items frees room, and the next
+        // drain refills the backlog to the bound from the channel.
+        for _ in 0..8 {
+            backlog.pop_front().expect("backlog holds items");
+        }
+        collect_vm_work(&mut rx, &mut backlog).expect("channel open");
+        assert_eq!(backlog.len(), WS_BACKLOG_CAP);
     }
 
     #[test]

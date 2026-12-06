@@ -192,6 +192,13 @@ pub(crate) fn reset_global_rate_limit_for_test() {
     RATE_LIMIT_CAP_WARNED.store(false, Ordering::SeqCst);
 }
 
+/// Serializes tests that touch the process-wide global limiter,
+/// across modules: the limiter state is shared, so tests in this
+/// module and in the SSE admission test must not run at once.
+#[cfg(test)]
+pub(crate) static GLOBAL_RATE_LIMIT_TEST_LOCK: std::sync::LazyLock<parking_lot::Mutex<()>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(()));
+
 /// Core limiter on the global map.
 pub(crate) fn check_rate_limit_core(ip_key: &str, now: u64, window: u64, max: u64) -> bool {
     check_rate_limit_in(
@@ -398,6 +405,7 @@ mod tests {
 
     #[test]
     fn test_rate_limit_disabled_returns_allowed() {
+        let _guard = GLOBAL_RATE_LIMIT_TEST_LOCK.lock();
         RATE_LIMIT_ENABLED.store(false, Ordering::SeqCst);
         let enabled = RATE_LIMIT_ENABLED.load(Ordering::SeqCst);
         assert!(!enabled);
@@ -405,6 +413,7 @@ mod tests {
 
     #[test]
     fn test_rate_limit_configure() {
+        let _guard = GLOBAL_RATE_LIMIT_TEST_LOCK.lock();
         RATE_LIMIT_MAX.store(50, Ordering::SeqCst);
         RATE_LIMIT_WINDOW.store(120, Ordering::SeqCst);
         RATE_LIMIT_ENABLED.store(true, Ordering::SeqCst);
@@ -412,6 +421,8 @@ mod tests {
         assert_eq!(RATE_LIMIT_MAX.load(Ordering::SeqCst), 50);
         assert_eq!(RATE_LIMIT_WINDOW.load(Ordering::SeqCst), 120);
         assert!(RATE_LIMIT_ENABLED.load(Ordering::SeqCst));
+        // Leave the shared limiter disabled for other tests.
+        reset_global_rate_limit_for_test();
     }
 
     #[test]
@@ -516,6 +527,7 @@ mod tests {
 
     #[test]
     fn test_map_over_cap() {
+        let _guard = GLOBAL_RATE_LIMIT_TEST_LOCK.lock();
         let saved = RATE_LIMIT_IP_MAP_CAP.load(Ordering::SeqCst);
         RATE_LIMIT_IP_MAP_CAP.store(200_000, Ordering::SeqCst);
         assert!(!map_over_cap(0));
@@ -537,6 +549,7 @@ mod tests {
 
     #[test]
     fn test_global_rate_limit_allowed_counts_per_ip() {
+        let _guard = GLOBAL_RATE_LIMIT_TEST_LOCK.lock();
         configure_global_rate_limit_for_test(2, 60);
         assert!(global_rate_limit_allowed("203.0.113.7"));
         assert!(global_rate_limit_allowed("203.0.113.7"));

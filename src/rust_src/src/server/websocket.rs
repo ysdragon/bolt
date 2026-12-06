@@ -255,9 +255,13 @@ fn signal_ws_abort(
 }
 
 /// Release a WebSocket connection slot exactly once.
-fn release_ws_slot(state: &AppState, client_id: &str) {
-    state.ws_clients.remove(client_id);
-    state.ws_abort_signals.remove(client_id);
+/// Release only the admission accounting for a client: the total
+/// and per-IP connection counters. The client record, abort
+/// signal and room membership stay in place, so a disconnect
+/// handler that runs afterwards can still message the departing
+/// client. Idempotent: the counters move only when the IP record
+/// is still present to remove.
+fn release_ws_admission(state: &AppState, client_id: &str) {
     if let Some((_, ip)) = state.ws_client_ips.remove(client_id) {
         state
             .ws_connection_count
@@ -267,6 +271,17 @@ fn release_ws_slot(state: &AppState, client_id: &str) {
         }
         state.ws_per_ip_count.remove_if(&ip, |_, v| *v == 0);
     }
+}
+
+/// Remove the callback-visible client record and abort signal.
+fn release_ws_client(state: &AppState, client_id: &str) {
+    state.ws_clients.remove(client_id);
+    state.ws_abort_signals.remove(client_id);
+}
+
+fn release_ws_slot(state: &AppState, client_id: &str) {
+    release_ws_client(state, client_id);
+    release_ws_admission(state, client_id);
 }
 
 /// RAII guard for a freshly admitted WebSocket slot.
@@ -321,6 +336,13 @@ pub(crate) async fn handle_websocket(
     // value) used to skip the check entirely; fail closed instead.
     // The effective request scheme comes from local TLS state, or
     // from X-Forwarded-Proto when the peer is a trusted proxy.
+    //
+    // Behind a TLS-terminating proxy this only works when the
+    // proxy is listed in proxyWhitelist, overwrites
+    // X-Forwarded-Proto with the scheme it actually received, and
+    // preserves the original authority (Host) header. Forwarded
+    // headers from a peer outside the whitelist are never
+    // trusted, so direct clients cannot spoof the scheme.
     if let Some(origin) = req.headers().get("origin") {
         let host = req
             .headers()
@@ -574,7 +596,14 @@ pub(crate) async fn handle_websocket(
                         let trimmed_text = bytes.to_string();
 
                         if let Some(ref mut iv) = rate_interval {
-                            iv.tick().await;
+                            // The rate-limit wait must not outlive
+                            // an abort: a message spaced by the
+                            // limiter would otherwise dispatch
+                            // after the connection was closed.
+                            tokio::select! {
+                                _ = reader_abort_rx.recv() => break,
+                                _ = iv.tick() => {}
+                            }
                         }
                         if let Some(ref handler) = on_message {
                             match state_clone.vm_tx.try_send(VmWork::WsEvent {
@@ -601,7 +630,13 @@ pub(crate) async fn handle_websocket(
                     }
                     actix_ws::AggregatedMessage::Binary(bytes) => {
                         if let Some(ref mut iv) = rate_interval {
-                            iv.tick().await;
+                            // Same abort race as the text arm: the
+                            // limiter wait must not dispatch after
+                            // the connection was closed.
+                            tokio::select! {
+                                _ = reader_abort_rx.recv() => break,
+                                _ = iv.tick() => {}
+                            }
                         }
                         if let Some(ref handler) = on_message {
                             match state_clone.vm_tx.try_send(VmWork::WsEvent {
@@ -650,9 +685,16 @@ pub(crate) async fn handle_websocket(
             }
         }
 
+        // Free the admission slot at disconnect, before the
+        // notification wait below: with a per-IP limit of 1, a
+        // reconnect during a slow disconnect handler would
+        // otherwise be refused for the whole handler deadline
+        // even though the old connection is already gone.
+        release_ws_admission(&state_clone, &client_id_clone);
+
         // Run the Ring on_disconnect handler BEFORE removing the
         // client from ws_clients/rooms, so it can still message the departing
-        // client or inspect room membership. Counters decrement after.
+        // client or inspect room membership.
         if let Some(ref handler) = on_disconnect {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             let vm_tx = state_clone.vm_tx.clone();
@@ -679,7 +721,7 @@ pub(crate) async fn handle_websocket(
             .await;
         }
 
-        release_ws_slot(&state_clone, &client_id_clone);
+        release_ws_client(&state_clone, &client_id_clone);
         remove_client_from_rooms(&state_clone, &client_id_clone);
     });
 
@@ -1467,7 +1509,8 @@ bolt_func!(bolt_ws_dropped_count, |p| {
 mod tests {
     use super::{
         HashMap, SchemeFamily, WsEventContext, WsOutMessage, effective_request_scheme,
-        origin_allowed, remove_client_from_rooms, signal_ws_abort,
+        origin_allowed, release_ws_admission, release_ws_client, remove_client_from_rooms,
+        signal_ws_abort,
     };
 
     #[test]
@@ -1705,6 +1748,52 @@ mod tests {
             effective_request_scheme("", None, &[], SchemeFamily::Plain),
             "http"
         );
+    }
+
+    #[test]
+    fn test_release_ws_admission_frees_counters_before_client_removal() {
+        // Admission accounting frees at disconnect while the
+        // client record stays for the disconnect handler, and a
+        // second release does not decrement twice.
+        let state = crate::server::test_support::build_test_app_state();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<WsOutMessage>(1);
+        state.ws_clients.insert("c1".to_string(), tx);
+        state
+            .ws_client_ips
+            .insert("c1".to_string(), "203.0.113.7".to_string());
+        state
+            .ws_connection_count
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        state.ws_per_ip_count.insert("203.0.113.7".to_string(), 1);
+
+        release_ws_admission(&state, "c1");
+        assert_eq!(
+            state
+                .ws_connection_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "total counter freed"
+        );
+        assert!(
+            state.ws_per_ip_count.get("203.0.113.7").is_none(),
+            "per-IP entry freed"
+        );
+        assert!(
+            state.ws_clients.get("c1").is_some(),
+            "client record stays for the disconnect handler"
+        );
+
+        // Idempotent: no second decrement.
+        release_ws_admission(&state, "c1");
+        assert_eq!(
+            state
+                .ws_connection_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        release_ws_client(&state, "c1");
+        assert!(state.ws_clients.get("c1").is_none());
     }
 
     #[test]

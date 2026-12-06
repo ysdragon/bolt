@@ -487,14 +487,16 @@ fn is_catch_all_path(path: &str) -> bool {
 /// True when the path can shadow a framework endpoint and must be
 /// registered after those endpoints, but before true catch-alls.
 ///
-/// Any path whose first segment is a parameter or wildcard (starts
-/// with `{`) can match `/docs` or `/openapi.json` as a single
-/// segment, including regex segments such as `/{id:\d+}`. The check
-/// is deliberately conservative: it does not try to prove that a
-/// regex cannot match the framework names. Exact `/docs` and
-/// `/openapi.json` user paths collide directly, and user paths
-/// under `/docs/` collide with the docs UI mount. True catch-alls
-/// are excluded here because they form the last tier.
+/// Any path whose first segment contains a parameter or wildcard
+/// can match `/docs` or `/openapi.json` as a single segment,
+/// including regex segments such as `/{id:\d+}` and embedded
+/// parameters such as `/doc{suffix}`, which matches `/docs` with
+/// the suffix `s`. The check is deliberately conservative: it
+/// does not try to prove that a regex cannot match the framework
+/// names. Exact `/docs` and `/openapi.json` user paths collide
+/// directly, and user paths under `/docs/` collide with the docs
+/// UI mount. True catch-alls are excluded here because they form
+/// the last tier.
 fn is_deferred_path(path: &str) -> bool {
     if is_catch_all_path(path) {
         return false;
@@ -505,7 +507,7 @@ fn is_deferred_path(path: &str) -> bool {
     path.trim_start_matches('/')
         .split('/')
         .next()
-        .is_some_and(|seg| seg.starts_with('{'))
+        .is_some_and(|seg| seg.contains('{'))
 }
 
 /// Register a single HTTP route on the app for the given method.
@@ -1041,6 +1043,19 @@ mod tests {
         assert!(is_deferred_path("/{id}/posts"));
         assert!(is_deferred_path("/{id:\\d+}"));
         assert!(is_deferred_path("/{id:\\d{2}}"));
+    }
+
+    #[test]
+    fn test_is_deferred_path_embedded_param() {
+        // A parameter embedded in the first segment still matches
+        // a framework endpoint: /doc{suffix} matches /docs, and
+        // /openapi{suffix} matches /openapi.json.
+        assert!(is_deferred_path("/doc{suffix}"));
+        assert!(is_deferred_path("/openapi{suffix}"));
+        assert!(is_deferred_path("/doc{suffix}/more"));
+        // A parameter in a later segment cannot match the
+        // single-segment framework endpoints.
+        assert!(!is_deferred_path("/users/doc{suffix}"));
     }
 
     #[test]

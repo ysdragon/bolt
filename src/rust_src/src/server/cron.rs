@@ -89,6 +89,12 @@ pub struct JobRegistry {
     /// `begin_run`/`end_run` so `cancel_all` can wait for them.
     in_flight: Mutex<usize>,
     in_flight_idle: parking_lot::Condvar,
+    /// Whether timer tasks may enqueue ticks. A timer holds this
+    /// lock across its non-blocking send, and cancellation closes
+    /// it before stopping timers, so a tick that has not been
+    /// sent when shutdown starts can never enter the old queue
+    /// after shutdown returns.
+    timer_gate: Mutex<bool>,
 }
 
 impl std::fmt::Debug for JobRegistry {
@@ -115,6 +121,7 @@ impl JobRegistry {
             vm_tx: Mutex::new(None),
             in_flight: Mutex::new(0),
             in_flight_idle: parking_lot::Condvar::new(),
+            timer_gate: Mutex::new(true),
         }
     }
 
@@ -128,10 +135,21 @@ impl JobRegistry {
         interval_secs: u64,
         handler_name: String,
     ) -> Option<u64> {
+        let mut jobs = self.jobs.lock();
+        // The runtime handles are read under the jobs lock, the
+        // same lock cancel_timers and cancel_all hold while they
+        // stop timers and reset started flags. Reading them before
+        // the lock would let a registration snapshot live handles,
+        // miss the cancellation that follows, and then insert a
+        // job marked started whose timer points at the cancelled
+        // channel: the next attach would skip it and its schedule
+        // would be lost. Under the lock the two orders are both
+        // safe: handles read before cancellation mean the job is
+        // inserted first and cancellation stops its timer, and
+        // handles read after mean no timer spawns here and the
+        // next attach starts it.
         let runtime = self.runtime.lock().clone();
         let vm_tx = self.vm_tx.lock().clone();
-
-        let mut jobs = self.jobs.lock();
         // Remove any older job with the same name before the new
         // timer starts, so a replaced handler can never tick after
         // replacement. Removal, spawn, and insert share one lock
@@ -294,6 +312,10 @@ impl JobRegistry {
         handle: &tokio::runtime::Handle,
         vm_tx: &mpsc::Sender<VmWork>,
     ) {
+        // Reopen the timer gate before any timer can tick: a
+        // previous cancellation closed it, and timers spawned
+        // below must be able to enqueue on the new channel.
+        *self.timer_gate.lock() = true;
         *self.runtime.lock() = Some(handle.clone());
         *self.vm_tx.lock() = Some(vm_tx.clone());
         let mut jobs = self.jobs.lock();
@@ -325,6 +347,11 @@ impl JobRegistry {
     /// its job stays registered; no new ticks are queued after this
     /// returns.
     pub fn cancel_timers(&self) {
+        // Close the timer gate first: a timer paused just before
+        // its send must not enqueue into the old queue once this
+        // cancellation has started. Sends already made are
+        // covered by the in-flight wait below and by begin_run.
+        *self.timer_gate.lock() = false;
         *self.runtime.lock() = None;
         *self.vm_tx.lock() = None;
         {
@@ -346,6 +373,7 @@ impl JobRegistry {
     /// none can start: queued ticks find their job unregistered in
     /// `begin_run` and are skipped.
     pub fn cancel_all(&self) {
+        *self.timer_gate.lock() = false;
         *self.runtime.lock() = None;
         *self.vm_tx.lock() = None;
         {
@@ -406,8 +434,23 @@ async fn run_job_timer(
                     job_id,
                     done_tx: Some(done_tx),
                 };
-                match vm_tx.try_send(work) {
-                    Ok(()) => {
+                // Send under the timer gate: cancellation closes
+                // the gate before stopping timers, so a tick that
+                // reaches this point after shutdown started drops
+                // here instead of entering the old queue. The
+                // send is non-blocking, so holding the lock across
+                // it cannot stall cancellation.
+                let send_result = {
+                    let gate = registry.timer_gate.lock();
+                    if *gate {
+                        Some(vm_tx.try_send(work))
+                    } else {
+                        None
+                    }
+                };
+                match send_result {
+                    None => break,
+                    Some(Ok(())) => {
                         // Wait for the VM to finish this run before
                         // the next tick can queue another one.
                         // Without the wait, a handler slower than
@@ -428,7 +471,7 @@ async fn run_job_timer(
                             _ = &mut cancel_rx => break,
                         }
                     }
-                    Err(err) => {
+                    Some(Err(err)) => {
                         registry.record_error(job_id, format!("job run skipped: {err}"));
                     }
                 }
@@ -833,6 +876,73 @@ mod tests {
         // Definitions survive, so cancelling for real still works.
         registry.cancel_all();
         assert_eq!(registry.len(), 0);
+    }
+
+    #[test]
+    fn register_after_cancel_timers_waits_for_next_attach() {
+        // A registration that lands after timers were cancelled
+        // must not spawn a timer against the cancelled handles:
+        // it stays not started until the next attach spawns one.
+        // The racing interleaving itself is timing dependent, so
+        // this pins the serialized outcome both orders must reach.
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let registry = Arc::new(JobRegistry::new());
+        let (vm_tx, _vm_rx) = mpsc::channel::<VmWork>(64);
+        registry.attach(runtime.handle(), &vm_tx);
+        registry.cancel_timers();
+
+        let id = registry
+            .register(None, 60, "late".to_string())
+            .expect("under the job cap");
+        {
+            let jobs = registry.jobs.lock();
+            let job = jobs.get(&id).expect("registered job");
+            assert!(!job.started, "no timer may spawn after cancellation");
+            assert!(job.cancel.is_none(), "no cancel handle without a timer");
+        }
+
+        let (retry_sender, _retry_receiver) = mpsc::channel::<VmWork>(64);
+        registry.attach(runtime.handle(), &retry_sender);
+        {
+            let jobs = registry.jobs.lock();
+            let job = jobs.get(&id).expect("registered job");
+            assert!(job.started, "attach must start the waiting job");
+            assert!(job.cancel.is_some(), "attach must store a cancel handle");
+        }
+        registry.cancel_all();
+    }
+
+    #[test]
+    fn closed_timer_gate_blocks_enqueue() {
+        // A timer that reaches its send after cancellation closed
+        // the gate must drop the tick instead of entering the old
+        // queue, even though its interval elapsed.
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let registry = Arc::new(JobRegistry::new());
+        *registry.timer_gate.lock() = false;
+        let (vm_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let timer = runtime.spawn(run_job_timer(
+            Arc::clone(&registry),
+            1,
+            1,
+            "gated".to_string(),
+            vm_tx,
+            cancel_rx,
+        ));
+        // More than one interval: the tick fires but cannot send.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(
+            matches!(
+                vm_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected)
+            ),
+            "gated timer enqueued a tick"
+        );
+        drop(cancel_tx);
+        runtime.block_on(async {
+            let _ = timer.await;
+        });
     }
 
     #[test]

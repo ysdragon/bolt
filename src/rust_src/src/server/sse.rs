@@ -518,10 +518,24 @@ mod tests {
     use std::collections::HashMap;
 
     #[actix_web::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "test-only lock serializing global rate limiter tests across the awaited requests; no other task takes it"
+    )]
     async fn test_sse_admission_rate_limited() {
         // Successive SSE connections from one IP count against the
         // global limiter: the subscriber cap alone does not bound
-        // reconnect churn.
+        // reconnect churn. The limiter is process-wide, so this
+        // test holds the shared test lock for its whole run and
+        // restores the limiter state on drop, panic included.
+        struct ResetLimiterOnDrop;
+        impl Drop for ResetLimiterOnDrop {
+            fn drop(&mut self) {
+                super::super::rate_limit::reset_global_rate_limit_for_test();
+            }
+        }
+        let _guard = super::super::rate_limit::GLOBAL_RATE_LIMIT_TEST_LOCK.lock();
+        let _reset = ResetLimiterOnDrop;
         super::super::rate_limit::configure_global_rate_limit_for_test(1, 60);
         let state = build_test_app_state();
         state
@@ -535,16 +549,25 @@ mod tests {
         )
         .await;
 
-        let req = aw_test::TestRequest::get().uri("/events").to_request();
+        // Both requests carry the same peer address, so admission
+        // counts them under one client IP instead of the shared
+        // unknown bucket a peerless test request would land in.
+        let peer: std::net::SocketAddr = "203.0.113.9:40000".parse().expect("peer addr");
+        let req = aw_test::TestRequest::get()
+            .uri("/events")
+            .peer_addr(peer)
+            .to_request();
         let resp = aw_test::call_service(&app, req).await;
         assert_eq!(resp.status(), 200, "first subscription admitted");
         drop(resp);
 
-        let req = aw_test::TestRequest::get().uri("/events").to_request();
+        let req = aw_test::TestRequest::get()
+            .uri("/events")
+            .peer_addr(peer)
+            .to_request();
         let resp = aw_test::call_service(&app, req).await;
         assert_eq!(resp.status(), 429, "second rapid subscription limited");
-
-        super::super::rate_limit::reset_global_rate_limit_for_test();
+        // Limiter state is restored by the drop guard above.
     }
 
     #[test]

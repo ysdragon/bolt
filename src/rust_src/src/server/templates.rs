@@ -179,10 +179,24 @@ fn read_confined_include(base: &std::fs::File, name: &str) -> Option<String> {
             Some(dir) => dir.as_raw_fd(),
             None => base.as_raw_fd(),
         };
+        // Intermediate components are only openat anchors, never
+        // read, so on Linux they use O_PATH like the base: a
+        // search-only subdirectory can still serve includes by
+        // name. O_PATH with O_NOFOLLOW and O_DIRECTORY still
+        // refuses a symlink component, and the final file open
+        // works from an O_PATH directory descriptor. The final
+        // component keeps O_RDONLY because its bytes are read.
         let flags = if is_last {
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
         } else {
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY
+            #[cfg(target_os = "linux")]
+            {
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY
+            }
         };
         let file = openat_nofollow(parent_fd, component, flags).ok()?;
         if is_last {
@@ -238,6 +252,32 @@ mod tests {
         // when the assertion fails.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(content.as_deref(), Some("x"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_include_search_only_subdir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("bolt-template-searchsubdir-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("partial.html"), "nested").unwrap();
+        // Search (execute) without read on the intermediate
+        // directory: it cannot be opened O_RDONLY, but the include
+        // inside can still be opened by name relative to an O_PATH
+        // handle. (As root the permission bits are bypassed and
+        // this only exercises the O_PATH walk.)
+        std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o111)).unwrap();
+        let base = open_include_base(&dir);
+        let content = base
+            .as_ref()
+            .and_then(|base| read_confined_include(base, "sub/partial.html"));
+        // Restore permissions before asserting so cleanup works even
+        // when the assertion fails.
+        std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(content.as_deref(), Some("nested"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
