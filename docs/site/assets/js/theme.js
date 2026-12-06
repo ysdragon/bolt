@@ -31,7 +31,7 @@
     sidebar.classList.toggle("open", open);
     if (openBtn) openBtn.setAttribute("aria-expanded", String(open));
     if (scrim) scrim.hidden = !open;
-    document.body.style.overflow = open ? "hidden" : "";
+    document.body.style.overflow = (open || (overlay && !overlay.hidden)) ? "hidden" : "";
     if (open && closeBtn) closeBtn.focus();
     if (!open && openBtn) openBtn.focus();
   }
@@ -48,7 +48,8 @@
     scrim.addEventListener("click", function () { setSidebar(false); });
   }
   document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape" && sidebar && sidebar.classList.contains("open")) {
+    if (e.key === "Escape" && sidebar && sidebar.classList.contains("open") &&
+        !(overlay && !overlay.hidden)) {
       setSidebar(false);
     }
   });
@@ -197,7 +198,7 @@
   function closeSearch() {
     if (!overlay) return;
     overlay.hidden = true;
-    document.body.style.overflow = "";
+    document.body.style.overflow = (sidebar && sidebar.classList.contains("open")) ? "hidden" : "";
     if (lastFocus && lastFocus.focus) lastFocus.focus();
   }
 
@@ -257,20 +258,30 @@
   }
 
   function highlight(text, terms) {
-    var out = escapeHtml(text);
     var unique = [];
     terms.forEach(function (t) {
       if (t && unique.indexOf(t) === -1) unique.push(t);
     });
-    if (!unique.length) return out;
-    // One pass over all terms. Applying a term to already-marked HTML
-    // lets a later term match letters inside `<mark>` and corrupt tags.
+    if (!unique.length) return escapeHtml(text);
+    // Match in the original text and escape each slice separately.
+    // Matching against already-escaped HTML lets a term match letters
+    // inside an entity such as `&amp;` and corrupt it.
     unique.sort(function (a, b) { return b.length - a.length; });
     var re = new RegExp(
       "(" + unique.map(escapeRegex).join("|") + ")",
       "ig"
     );
-    return out.replace(re, "<mark>$1</mark>");
+    var out = "";
+    var last = 0;
+    var m;
+    while ((m = re.exec(text)) !== null) {
+      out += escapeHtml(text.slice(last, m.index));
+      out += "<mark>" + escapeHtml(m[0]) + "</mark>";
+      last = m.index + m[0].length;
+      if (m[0].length === 0) re.lastIndex++;
+    }
+    out += escapeHtml(text.slice(last));
+    return out;
   }
 
   function snippet(content, terms) {

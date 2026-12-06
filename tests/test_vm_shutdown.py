@@ -78,6 +78,24 @@ def test_listen_returns_after_vm_thread_stops(tmp_path):
             time.sleep(0.05)
         assert entered, f"slow handler never entered\n{read_log()}"
         os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        # Wait until the server has actually taken the SIGTERM branch
+        # before releasing the handler; releasing on a fixed delay
+        # could let the handler finish before shutdown starts and
+        # pass without proving shutdown waits for it.
+        shutdown_seen = False
+        for _ in range(100):
+            if "[bolt] Received SIGTERM, shutting down..." in read_log():
+                shutdown_seen = True
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert shutdown_seen, f"shutdown branch never logged\n{read_log()}"
+        # The process must still be running with the handler blocked:
+        # graceful shutdown waits for the in-flight handler.
+        assert proc.poll() is None, (
+            f"server exited before the handler was released\n{read_log()}"
+        )
         # Release the handler only after SIGTERM, so graceful shutdown
         # must wait for it to finish before bolt_listen returns.
         release.write_text("release")

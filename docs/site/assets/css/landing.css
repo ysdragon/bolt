@@ -107,7 +107,7 @@ body.landing::before {
   z-index: 2;
   pointer-events: none;
   opacity: 0.025;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+  background-image: url("{{ "images/noise.png" | relURL }}");
 }
 
 body.landing h1,
@@ -180,7 +180,6 @@ body.landing svg.ic {
   z-index: 50;
   border-bottom: 1px solid var(--border);
   background: rgba(10, 15, 30, 0.92);
-  backdrop-filter: blur(8px);
 }
 .nav-inner {
   display: flex;
@@ -359,6 +358,11 @@ body.landing svg.ic {
 .rings svg {
   width: min(880px, 160vw);
   height: auto;
+  will-change: transform;
+}
+/* Set by landing.js when an animated element leaves the viewport. */
+.anim-off {
+  animation-play-state: paused;
 }
 @media (prefers-reduced-motion: no-preference) {
   .rings svg {

@@ -45,6 +45,7 @@ If a job handler raises an error, the error is recorded in the job's `lastError`
 
 ### Notes
 
+- Intervals are best-effort under load. If the VM work queue is full when a job ticks, that run is skipped (recorded in the job's `lastError`, see `listJobs()`) and the job waits for its next interval; skipped runs are not retried and missed ticks are not caught up. Do not rely on the scheduler for exact timing or guaranteed delivery.
 - Job handlers run on the VM thread, the same thread that serves requests. A long-running job delays request handling, just like a long request handler. Keep jobs short.
 - Jobs do not run before/after middleware, and request getters (`$bolt.param()`, `$bolt.body()`, and similar) have no current request inside a job.
 - The interval must be a positive integer number of seconds.

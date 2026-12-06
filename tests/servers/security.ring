@@ -106,12 +106,15 @@ new Bolt() {
         done
     })
 
-    @get("/bcrypt-73", func {
-        # A 73-byte password must NOT verify against the hash of
-        # its 72-byte prefix (bcrypt truncation parity with hashing).
+    @get("/bcrypt-long", func {
+        # A 72-byte password must NOT verify against the hash of
+        # its 71-byte prefix. 71 bytes is the longest password
+        # bcrypt accepts (the 72-byte key material includes the
+        # terminating NUL byte), and hashing and verification
+        # reject 72 bytes or more instead of truncating.
         h = new Hash
-        cPrefix = copy("a", 72)
-        cLong = copy("a", 73)
+        cPrefix = copy("a", 71)
+        cLong = copy("a", 72)
         cHash = h.bcrypt(cPrefix)
         nOk = h.verifyBcrypt(cLong, cHash)
         $bolt.json([:verified = nOk])

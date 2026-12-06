@@ -1149,6 +1149,8 @@ Register SSE endpoint for clients to subscribe.
 @sse("/events")
 ```
 
+SSE admission counts against the global per-IP rate limiter (`$bolt.rateLimit()`): each subscriber connection is admitted through the same tracked-identity table that `$bolt.checkRateLimit()` uses, so rapid reconnects cannot churn connections without bound. Because the table is finite (see `setRateLimitCap()`), a flood of distinct SSE client identities can fill it; while it is full, previously untracked HTTP clients are denied by `checkRateLimit()` until expired entries are reclaimed by the periodic cleanup. This fail-closed behavior is intentional. Size the cap with SSE traffic in mind when both features are used.
+
 ### $bolt.sseFilterParams(cPath)
 Enable param-based event filtering for an SSE route. When enabled, subscribers only receive events whose params match their route params. Off by default.
 
@@ -1367,7 +1369,7 @@ Set the tracked-IP cap for the global per-IP limiter. `nCap` must be an integer 
 $bolt.setRateLimitCap(50000)
 ```
 
-Rate limiting now runs before the request body is read: rejected clients never force the server to buffer their payload.
+Only the per-route limiter (`routeRateLimit()`) runs before the request body is read: clients it rejects never force the server to buffer their payload. The global limiter is different: `$bolt.rateLimit()` only configures it, and `$bolt.checkRateLimit()` is evaluated when your `@before` handler runs, which is after the request body has been buffered. A global check therefore does not save the buffering cost; use `routeRateLimit()` on routes where rejecting before buffering matters.
 
 Each route keeps its own keyed limiter. IPv6 clients are aggregated by /64 so rotating source addresses within an allocation can neither evade the limit nor grow the limiter map without bound. A route limiter is hard-capped at 100,000 keys: at the cap, requests on that route are denied until entries expire (tracked keys are not exempt). A warning is logged when the cap is reached. Limiters are trimmed in the background every 5 minutes.
 
@@ -1436,9 +1438,9 @@ schema('{"type":"object","required":["name"],"properties":{"name":{"type":"strin
 ```
 
 #### schemaParams(cJson)
-Validate merged path and query parameters (all values are strings; path values win on name clashes). Failures return `400` with details. Also appears in OpenAPI parameters.
+Validate merged path and query parameters (all values are strings; path values win on name clashes in the merged object that is checked first). Failures return `400` with details. Also appears in OpenAPI parameters.
 
-When a query key repeats (`?verbose=0&verbose=1`), every value is checked, not just the first. Repeated values are validated in every combination: each combination of one value per repeated key is checked as a whole, up to 256 combinations per request. A request whose repeated values combine into more than 256 possibilities is rejected with `400` and the detail `too many combinations of repeated query parameter values to validate (limit 256)` instead of being partially checked.
+When a query key repeats (`?verbose=0&verbose=1`), every value is checked, not just the first. Repeated values are validated in every combination: each combination of one value per repeated key is checked as a whole, up to 256 combinations per request. A request whose repeated values combine into more than 256 possibilities is rejected with `400` and the detail `too many combinations of repeated query parameter values to validate (limit 256)` instead of being partially checked. A query value that shares a name with a path parameter is still validated as a candidate value and still counts toward the 256 combination cap, even though the path value wins in the merged object checked first.
 
 ```ring
 @get("/users/:id", func { ... })
@@ -1458,6 +1460,8 @@ schemaResponse(201, '{"type":"object","properties":{"id":{"type":"integer"}}}')
 ## Scheduler
 
 Interval jobs that invoke Ring handlers on a timer. Handlers run on the VM thread, so a long job delays request handling like a long request handler. Job errors are recorded per job and never crash the server. The first run happens after one full interval.
+
+Intervals are best-effort under load. If the VM work queue is full when a job ticks, that run is skipped (recorded in the job's `lastError`, see `listJobs()`) and the job waits for its next interval; skipped runs are not retried and missed ticks are not caught up. Do not rely on the scheduler for exact timing or guaranteed delivery.
 
 ### every(nSeconds, fHandler)
 Register an anonymous interval job. Returns the job id. The interval must be a positive integer number of seconds.
@@ -1723,14 +1727,14 @@ ok
 ```
 
 ### hash.bcrypt(cPassword)
-Hash a password using bcrypt.
+Hash a password using bcrypt. Passwords must be at most 71 bytes: the bcrypt key material is 72 bytes including the terminating NUL byte, so a password of 72 bytes or more raises an error instead of being truncated.
 
 ```ring
 hashed = hash.bcrypt("mypassword")
 ```
 
 ### hash.verifyBcrypt(cPassword, cHash)
-Verify a password against a bcrypt hash.
+Verify a password against a bcrypt hash. A password of 72 bytes or more never verifies, matching the hashing limit above.
 
 ```ring
 if hash.verifyBcrypt("mypassword", storedHash)
@@ -2146,7 +2150,7 @@ Every function registered with the Ring VM by the native library, with the DSL e
 
 | Function | DSL entry point | Behavior |
 |---|---|---|
-| `bolt_set_cookie(server, name, value, options)` | `setCookie`, `setCookieEx`, `deleteCookie` | set response cookie |
+| `bolt_set_cookie(server, name, value, options, opt_out_secure?)` | `setCookie`, `setCookieEx`, `deleteCookie` | set response cookie; the opt-out flag skips the automatic Secure flag |
 | `bolt_sign_cookie(value, secret)` | `setSignedCookie` | signed value using cookie crate Requires a secret of at least 32 bytes. |
 | `bolt_verify_cookie(signed_value, secret)` | `getSignedCookie` | original value or "" Requires a secret of at least 32 bytes. |
 ### File upload functions
@@ -2360,9 +2364,9 @@ secret is shorter than 32 bytes.
 | `bolt_route_describe(server, method, path, description)` | `describe` | set route description |
 | `bolt_route_tag(server, method, path, tag)` | `tag` | add tag to route |
 | `bolt_add_constraint(server, handler_name, param_name, pattern)` | `where` | add route param constraint |
-| `bolt_route_body_schema(server, handler_name, schema_json)` | `schema` | set the request body JSON Schema on the route with that handler name. |
-| `bolt_route_params_schema(server, handler_name, schema_json)` | `schemaParams` | set the path and query params JSON Schema on the route with that handler name. |
-| `bolt_route_response_schema(server, handler_name, status, schema_json)` | `schemaResponse` | declare a response JSON Schema for one status code, used by the generated OpenAPI document. |
+| `bolt_route_body_schema(server, method, path, schema_json)` | `schema` | set the request body JSON Schema on the route with that method and path. |
+| `bolt_route_params_schema(server, method, path, schema_json)` | `schemaParams` | set the path and query params JSON Schema on the route with that method and path. |
+| `bolt_route_response_schema(server, method, path, status, schema_json)` | `schemaResponse` | declare a response JSON Schema for one status code on the route with that method and path, used by the generated OpenAPI document. |
 ### Route Constraints (Regex validation)
 
 | Function | DSL entry point | Behavior |

@@ -17,6 +17,10 @@ new Bolt() {
         $bolt.renderFile(cDir + "inc.jinja2", [:x = "1"])
     })
 
+    @get("/inc-abs", func {
+        $bolt.renderFile(cDir + "inc_abs.jinja2", [:x = "1"])
+    })
+
     @get("/inc-dbg", func {
         try
             $bolt.renderFile(cDir + "inc.jinja2", [:x = "1"])

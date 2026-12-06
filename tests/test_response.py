@@ -135,3 +135,25 @@ def test_bad_header_400_drops_content_encoding(client):
     assert r.status_code == 400
     assert "content-encoding" not in r.headers
     assert "invalid name or value" in r.text
+
+
+def test_bad_header_then_json_stays_400(client):
+    # The invalid-header rejection is final: a later json() in the
+    # same handler must not replace the 400 with a normal body.
+    r = client.get("/header-bad-then-json")
+    assert r.status_code == 400
+    assert "invalid name or value" in r.text
+
+
+def test_set_header_returns_zero_on_reject(client):
+    r = client.get("/header-bad-return")
+    assert r.status_code == 400
+    r = client.get("/header-return-read")
+    assert unwrap(r.json())["ok"] == 0
+
+
+def test_set_header_returns_one_on_accept(client):
+    r = client.get("/header-good-return")
+    assert r.status_code == 200
+    assert unwrap(r.json())["ok"] == 1
+    assert r.headers.get("x-good") == "value"

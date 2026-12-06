@@ -52,6 +52,9 @@ new Bolt() {
         cCookieSecret = "demo-" + bolt_uuid() + "-" + bolt_uuid()
         ? "WARNING: COOKIE_SECRET not set; using a RANDOM per-process demo secret."
     ok
+    if len(cCookieSecret) < 32
+        raise("COOKIE_SECRET must be at least 32 bytes")
+    ok
     setCookieSecret(cCookieSecret)
 
     setDocsInfo("Bolt Demo API", "1.0.0", "A full-featured demo combining all Bolt capabilities")

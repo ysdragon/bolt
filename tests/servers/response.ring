@@ -82,6 +82,26 @@ new Bolt() {
         $bolt.setHeader("Bad Name", "value")
     })
 
+    $nHeaderOk = -1
+
+    @get("/header-bad-then-json", func {
+        $bolt.setHeader("Bad Name", "value")
+        $bolt.json([:ok = 1])
+    })
+
+    @get("/header-bad-return", func {
+        $nHeaderOk = $bolt.setHeader("Bad Name", "value")
+    })
+
+    @get("/header-good-return", func {
+        $nHeaderOk = $bolt.setHeader("X-Good", "value")
+        $bolt.json([:ok = $nHeaderOk])
+    })
+
+    @get("/header-return-read", func {
+        $bolt.json([:ok = $nHeaderOk])
+    })
+
     @post("/echo-body", func {
         $bolt.json([:received = $bolt.body()])
     })

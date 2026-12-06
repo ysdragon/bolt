@@ -28,9 +28,14 @@ def test_js_backslash_quote_payload(client):
 
 def test_js_newline_escaped(client):
     # Raw newlines inside a JS literal are a SyntaxError (DoS) or worse.
+    # html-escape 0.3 emits hex escapes (\x0A / \x0D) instead of \n / \r;
+    # both are valid JS string escapes that cannot terminate the
+    # literal, so accept either form but never a raw line break.
     r = client.get("/js", params={"v": "a\nb\rc"})
     assert r.status_code == 200
-    assert "\\n" in r.text and "\\r" in r.text
+    assert ("\\n" in r.text or "\\x0A" in r.text) and (
+        "\\r" in r.text or "\\x0D" in r.text
+    ), f"newline not escaped: {r.text}"
     script = r.text.split("<script>")[1].split("</script>")[0]
     assert "\n" not in script and "\r" not in script
 

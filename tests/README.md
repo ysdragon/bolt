@@ -46,9 +46,12 @@ loadable by the Ring binary:
    ```bash
    cd src/rust_src
    RING=/path/to/ring cargo build --release
+   cd ../..
    ```
 
    `RING` must point at a Ring source tree (build.rs needs its headers).
+   The last line returns the shell to the repository root; the steps
+   below assume you are there.
 
 2. Make `load "bolt.ring"` resolve. Either install the package into Ring's
    load path (ringpm-style: a `bolt` folder in Ring's `load` directory
@@ -70,7 +73,7 @@ loadable by the Ring binary:
    `HTTPS_PROXY`) if your environment sets them: they break `httpx` URL
    parsing against the local test servers.
 
-Then run `python -m pytest` from `tests/` as above.
+Then `cd tests` and run `python -m pytest` as above.
 
 ## Writing a Test
 

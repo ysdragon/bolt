@@ -1,5 +1,6 @@
 import os
 import signal
+import socket
 import ssl
 import subprocess
 import time
@@ -58,6 +59,7 @@ _MODULE_PORTS = {
     "test_route_schemas": 8845,
     "test_cron": 8846,
     "test_error_abort": 8847,
+    "test_secure_cookies": 8848,
 }
 
 
@@ -75,6 +77,32 @@ def _port_for_module(module_name: str) -> int:
     return _MODULE_PORTS.get(short, 8899)
 
 
+def _assert_port_free(port: int) -> None:
+    # Prove the port is free before spawning the child, so a later
+    # readiness response can only come from that child. Without this,
+    # a stale server already listening on the port could answer the
+    # probe (including with 403) while the child fails to bind.
+    # SO_REUSEADDR keeps the proof honest against a live listener
+    # (binding over an active listener still fails) while tolerating
+    # TIME_WAIT sockets left by the previous test's server, which
+    # would otherwise report the port as busy after a clean stop.
+    # The previous server may also need a moment to release the
+    # port, so retry briefly before failing.
+    deadline = time.monotonic() + 5
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", port))
+                return
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    pytest.fail(
+                        f"Port {port} is already in use before server start: {exc}"
+                    )
+        time.sleep(0.1)
+
+
 @pytest.fixture(scope="session")
 def ring_cmd():
     return os.environ.get("RING_CMD", "ring")
@@ -90,6 +118,7 @@ def bolt_server(ring_cmd, request):
         pytest.skip(f"Server file not found: {server_file}")
 
     port = _port_for_module(module_name)
+    _assert_port_free(port)
     env = os.environ.copy()
     env["BOLT_TEST_PORT"] = str(port)
     env["BOLT_TEST_DIR"] = TEST_DIR
@@ -115,7 +144,9 @@ def bolt_server(ring_cmd, request):
         ctx.check_hostname = False
 
     # 200 = normal. 403 counts as ready only for fixtures that
-    # deliberately block the probe's own loopback address.
+    # deliberately block the probe's own loopback address. The port
+    # was proven free before spawn and the child must still be alive,
+    # so the response is the child's, not a foreign listener's.
     ready_statuses = (200, 403) if short_name in _DENY_LOOPBACK_MODULES else (200,)
     started = False
     for _ in range(40):

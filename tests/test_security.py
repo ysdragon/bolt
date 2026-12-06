@@ -107,7 +107,10 @@ def test_signed_cookie_rejects_short_secret(client):
 
 
 def test_bcrypt_long_password_consistency(client):
-    # 73-byte password must not verify against its 72-byte prefix hash.
-    r = client.get("/bcrypt-73")
+    # 72-byte password must not verify against its 71-byte prefix hash.
+    # 71 bytes is the bcrypt maximum (72-byte key material includes
+    # the terminating NUL byte); longer input is rejected, never
+    # truncated, on both hashing and verification.
+    r = client.get("/bcrypt-long")
     assert r.status_code == 200
     assert unwrap(r.json())["verified"] == 0

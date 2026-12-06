@@ -35,6 +35,19 @@
     revealAll();
   }
 
+  // Pause the infinite hero animations while they are off-screen so the
+  // compositor does not keep redrawing them during scroll.
+  if (motionOK && "IntersectionObserver" in window) {
+    var animObserver = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        entry.target.classList.toggle("anim-off", !entry.isIntersecting);
+      });
+    });
+    document.querySelectorAll(".rings svg, .livewire").forEach(function (el) {
+      animObserver.observe(el);
+    });
+  }
+
   // If the visitor switches to reduced motion after load, stop the
   // transitions and show everything immediately.
   var motionQuery = window.matchMedia

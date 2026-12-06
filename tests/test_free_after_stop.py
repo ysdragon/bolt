@@ -1,14 +1,25 @@
 import os
 import signal
+import socket
 import subprocess
 import time
-
-import httpx
 
 
 def test_free_after_stop_releases_server(tmp_path):
     # bolt_free must reclaim the boxed server once bolt_listen has
     # returned. Pre-fix there was no free() at all (R14 -> nonzero exit).
+    #
+    # Readiness is probed with a bare TCP connect, not an HTTP
+    # request. Ring runs handler callbacks through
+    # ring_vm_callfunction, whose eval loop does not stop at the
+    # handler return while the main thread is parked inside
+    # bolt_listen: after the first request it continues into the
+    # statements after the Bolt brace, so the free() below would be
+    # attempted once while the server is still running (and refused
+    # by the lifecycle gate) instead of after shutdown. A TCP
+    # connect proves the listener is up without dispatching a
+    # handler, so the trailing block runs exactly once, on the main
+    # thread after SIGTERM stops the server and bolt_listen returns.
     port = 8977
     env = os.environ.copy()
     env["BOLT_TEST_PORT"] = str(port)
@@ -20,9 +31,13 @@ def test_free_after_stop_releases_server(tmp_path):
         '    @get("/health", func { $bolt.send("ok") })\n'
         '}\n'
         '# bolt_listen has returned here (SIGTERM stopped the server)\n'
-        'b.free()\n'
-        'b.free()\n'  # idempotent: handle is nulled after the first free
-        '? "FREED-OK"\n'
+        'try\n'
+        '    b.free()\n'
+        '    b.free()\n'  # idempotent: handle is nulled after the first free
+        '    ? "FREED-OK"\n'
+        'catch\n'
+        '    ? "FREE-FAILED"\n'
+        'done\n'
     )
     bolt_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ring_cmd = os.environ.get("RING_CMD", "ring")
@@ -35,10 +50,10 @@ def test_free_after_stop_releases_server(tmp_path):
         ready = False
         for _ in range(40):
             try:
-                if httpx.get(f"http://127.0.0.1:{port}/health", timeout=1).status_code == 200:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
                     ready = True
                     break
-            except httpx.HTTPError:
+            except OSError:
                 time.sleep(0.25)
         assert ready, "server never became ready"
         os.killpg(os.getpgid(proc.pid), signal.SIGTERM)

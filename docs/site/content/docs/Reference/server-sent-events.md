@@ -11,6 +11,8 @@ Register SSE endpoint for clients to subscribe.
 @sse("/events")
 ```
 
+SSE admission counts against the global per-IP rate limiter (`$bolt.rateLimit()`): each subscriber connection is admitted through the same tracked-identity table that `$bolt.checkRateLimit()` uses. Because the table is finite (see `setRateLimitCap()` in Rate Limiting), a flood of distinct SSE client identities can fill it; while it is full, previously untracked HTTP clients are denied by `checkRateLimit()` until expired entries are reclaimed. This fail-closed behavior is intentional.
+
 ### $bolt.sseFilterParams(cPath)
 Enable param-based event filtering for an SSE route. When enabled, subscribers will only receive events whose params are a superset of their own route params. Must be called after `@sse`.
 

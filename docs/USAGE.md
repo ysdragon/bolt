@@ -1100,6 +1100,8 @@ new Bolt() {
 
 Limit the number of concurrent subscribers per SSE route. When the limit is reached, new subscribers receive a 503 response with a `Retry-After` header.
 
+SSE admission also counts against the global per-IP rate limiter (`$bolt.rateLimit()`): each subscriber connection is admitted through the same tracked-identity table that `$bolt.checkRateLimit()` uses. Because the table is finite (see `setRateLimitCap()`), a flood of distinct SSE client identities can fill it; while it is full, previously untracked HTTP clients are denied by `checkRateLimit()` until expired entries are reclaimed. This fail-closed behavior is intentional.
+
 ```ring
 new Bolt() {
     port = 3000
@@ -1838,7 +1840,7 @@ Body schemas are JSON-only: every non-multipart request body (including form-url
 
 ### Validating Parameters
 
-`schemaParams()` validates path and query parameters together. All parameter values are strings, so use `type: "string"` with `pattern` or `enum`. Path values win on name clashes:
+`schemaParams()` validates path and query parameters together. All parameter values are strings, so use `type: "string"` with `pattern` or `enum`. Path values win on name clashes in the merged object that is checked first:
 
 ```ring
 @get("/users/:id", func {
@@ -1847,7 +1849,7 @@ Body schemas are JSON-only: every non-multipart request body (including form-url
 schemaParams('{"type":"object","properties":{"id":{"type":"string","pattern":"^[0-9]+$"},"verbose":{"type":"string","enum":["0","1"]}}}')
 ```
 
-When a query key repeats (`?verbose=0&verbose=1`), every value is checked, not just the first. Repeated values are validated in every combination: each combination of one value per repeated key is checked as a whole, up to 256 combinations per request. A request whose repeated values combine into more than 256 possibilities is rejected with `400` and the detail `too many combinations of repeated query parameter values to validate (limit 256)` instead of being partially checked.
+When a query key repeats (`?verbose=0&verbose=1`), every value is checked, not just the first. Repeated values are validated in every combination: each combination of one value per repeated key is checked as a whole, up to 256 combinations per request. A request whose repeated values combine into more than 256 possibilities is rejected with `400` and the detail `too many combinations of repeated query parameter values to validate (limit 256)` instead of being partially checked. A query value that shares a name with a path parameter is still validated as a candidate value and still counts toward the 256 combination cap, even though the path value wins in the merged object checked first.
 
 ### Documenting Responses
 
@@ -1867,6 +1869,8 @@ When docs are enabled with `enableDocs()`, route schemas appear in the generated
 ## Scheduler
 
 Interval jobs that invoke Ring handlers on a timer. Handlers run on the VM thread, so a long job delays request handling like a long request handler. Job errors are recorded per job and never crash the server. The first run happens after one full interval.
+
+Intervals are best-effort under load. If the VM work queue is full when a job ticks, that run is skipped (recorded in the job's `lastError`, see `listJobs()`) and the job waits for its next interval; skipped runs are not retried and missed ticks are not caught up. Do not rely on the scheduler for exact timing or guaranteed delivery.
 
 ### Registering Jobs
 

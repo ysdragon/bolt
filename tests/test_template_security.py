@@ -12,7 +12,7 @@ OUTSIDE_MARKER = "OUTSIDE-SECRET"
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _OUTSIDE_FILE = os.path.join(_TEST_DIR, "templates_sec_outside.txt")
-_INC_TEMPLATE = os.path.join(_TEST_DIR, "templates_sec", "inc.jinja2")
+_INC_ABS_TEMPLATE = os.path.join(_TEST_DIR, "templates_sec", "inc_abs.jinja2")
 
 
 def test_jinja2_extension_autoescapes(client):
@@ -25,17 +25,18 @@ def test_jinja2_extension_autoescapes(client):
 
 def test_include_absolute_path_blocked(client):
     # The template includes a controlled file outside its directory by
-    # absolute path; the confinement must not read it. The template file
-    # is rewritten for this test and restored afterwards.
-    with open(_INC_TEMPLATE) as f:
-        original = f.read()
+    # absolute path; the confinement must not read it. The template is
+    # a dedicated file created for this test and removed afterwards,
+    # so an interrupted run never leaves a tracked fixture modified.
+    with open(_INC_ABS_TEMPLATE, "w") as f:
+        f.write('INC:{%% include "%s" %%}\n' % _OUTSIDE_FILE)
     try:
-        with open(_INC_TEMPLATE, "w") as f:
-            f.write('INC:{%% include "%s" %%}\n' % _OUTSIDE_FILE)
-        r = client.get("/inc")
+        r = client.get("/inc-abs")
     finally:
-        with open(_INC_TEMPLATE, "w") as f:
-            f.write(original)
+        try:
+            os.unlink(_INC_ABS_TEMPLATE)
+        except FileNotFoundError:
+            pass
     assert r.status_code == 200
     assert OUTSIDE_MARKER not in r.text, f"outside file leaked: {r.text[:200]}"
 
