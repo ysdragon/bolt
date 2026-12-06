@@ -67,6 +67,13 @@ pub struct JobInfo {
     pub last_error: Option<String>,
 }
 
+/// Most jobs one server may register. Every job holds a registry
+/// entry and, once the server listens, a timer task, so an
+/// unbounded count (a loop of unnamed registrations, say) would
+/// grow memory and task count without limit. The cap is far above
+/// any hand-written schedule while keeping that growth bounded.
+pub(crate) const MAX_JOBS: usize = 10_000;
+
 /// Registry of scheduled jobs for one server.
 ///
 /// Jobs registered before the server listens are stored without a
@@ -78,6 +85,10 @@ pub struct JobRegistry {
     next_id: AtomicU64,
     runtime: Mutex<Option<tokio::runtime::Handle>>,
     vm_tx: Mutex<Option<mpsc::Sender<VmWork>>>,
+    /// Job handlers currently running on the VM thread, counted by
+    /// `begin_run`/`end_run` so `cancel_all` can wait for them.
+    in_flight: Mutex<usize>,
+    in_flight_idle: parking_lot::Condvar,
 }
 
 impl std::fmt::Debug for JobRegistry {
@@ -102,29 +113,21 @@ impl JobRegistry {
             next_id: AtomicU64::new(1),
             runtime: Mutex::new(None),
             vm_tx: Mutex::new(None),
+            in_flight: Mutex::new(0),
+            in_flight_idle: parking_lot::Condvar::new(),
         }
     }
 
-    /// Registers a job and returns its id. Registering a name that is
-    /// already in use cancels the older job with that name first.
+    /// Registers a job and returns its id, or `None` when the
+    /// registry already holds [`MAX_JOBS`] jobs. Registering a name
+    /// that is already in use cancels the older job with that name
+    /// first, so a replacement never counts against the cap.
     pub fn register(
         self: &Arc<Self>,
         name: Option<String>,
         interval_secs: u64,
         handler_name: String,
-    ) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let mut job = Job {
-            id,
-            name,
-            interval_secs,
-            handler_name,
-            runs: 0,
-            last_error: None,
-            cancel: None,
-            started: false,
-        };
-
+    ) -> Option<u64> {
         let runtime = self.runtime.lock().clone();
         let vm_tx = self.vm_tx.lock().clone();
 
@@ -133,7 +136,7 @@ impl JobRegistry {
         // timer starts, so a replaced handler can never tick after
         // replacement. Removal, spawn, and insert share one lock
         // hold so attach() cannot spawn a second timer for this job.
-        if let Some(job_name) = &job.name {
+        if let Some(job_name) = &name {
             let replaced: Vec<u64> = jobs
                 .values()
                 .filter(|existing| existing.name.as_deref() == Some(job_name.as_str()))
@@ -147,13 +150,30 @@ impl JobRegistry {
                 }
             }
         }
+        // The cap is checked after replacement removal: replacing a
+        // job frees its slot first, so it succeeds even at the cap.
+        // A rejected registration consumes no id.
+        if jobs.len() >= MAX_JOBS {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let mut job = Job {
+            id,
+            name,
+            interval_secs,
+            handler_name,
+            runs: 0,
+            last_error: None,
+            cancel: None,
+            started: false,
+        };
         // Spawn the timer now when the server is already listening;
         // otherwise attach() spawns it when the server starts.
         if let (Some(handle), Some(vm_tx)) = (&runtime, &vm_tx) {
             spawn_job_task(self, &mut job, handle, vm_tx);
         }
         jobs.insert(id, job);
-        id
+        Some(id)
     }
 
     /// Cancels one job by id. Returns true when the job existed.
@@ -212,6 +232,34 @@ impl JobRegistry {
         self.jobs.lock().contains_key(&id)
     }
 
+    /// Marks a job run as started when the job is still registered.
+    ///
+    /// The VM thread calls this right before running a handler and
+    /// pairs every `true` result with [`JobRegistry::end_run`]. The
+    /// registration check and the in-flight increment share the
+    /// jobs lock, so a run either counts as started before
+    /// `cancel_all` drains the registry (and `cancel_all` waits for
+    /// it) or sees the job gone and never starts. A plain
+    /// `contains` check would leave a window where the check passes
+    /// but the handler only starts after cancellation returned.
+    pub(crate) fn begin_run(&self, id: u64) -> bool {
+        let jobs = self.jobs.lock();
+        if !jobs.contains_key(&id) {
+            return false;
+        }
+        *self.in_flight.lock() += 1;
+        true
+    }
+
+    /// Marks a run started by [`JobRegistry::begin_run`] as finished.
+    pub(crate) fn end_run(&self) {
+        let mut in_flight = self.in_flight.lock();
+        *in_flight = in_flight.saturating_sub(1);
+        if *in_flight == 0 {
+            self.in_flight_idle.notify_all();
+        }
+    }
+
     /// Number of registered jobs.
     pub fn len(&self) -> usize {
         self.jobs.lock().len()
@@ -256,17 +304,59 @@ impl JobRegistry {
         }
     }
 
-    /// Cancels every job task and clears the registry. Called when
-    /// the server stops so no timer outlives the VM thread.
+    /// Waits until no job handler is running on the VM thread.
+    /// Callers must not hold the jobs lock: a running handler may
+    /// call back into the registry, and it must be able to finish
+    /// for the wait to end.
+    fn wait_for_idle(&self) {
+        let mut in_flight = self.in_flight.lock();
+        while *in_flight > 0 {
+            self.in_flight_idle.wait(&mut in_flight);
+        }
+    }
+
+    /// Stops every timer task and waits for job handlers already
+    /// running to finish, but keeps the job definitions registered.
+    /// Used when a listen attempt fails: the timers must not outlive
+    /// the VM thread, yet a retry on another port needs the same
+    /// schedule. Each job is marked not started so the next
+    /// [`JobRegistry::attach`] spawns a fresh timer for it. A tick
+    /// already queued on the VM channel may still run once, because
+    /// its job stays registered; no new ticks are queued after this
+    /// returns.
+    pub fn cancel_timers(&self) {
+        *self.runtime.lock() = None;
+        *self.vm_tx.lock() = None;
+        {
+            let mut jobs = self.jobs.lock();
+            for job in jobs.values_mut() {
+                if let Some(cancel) = job.cancel.take() {
+                    let _ = cancel.send(());
+                }
+                job.started = false;
+            }
+        }
+        self.wait_for_idle();
+    }
+
+    /// Cancels every job task, clears the registry, and waits for
+    /// job handlers already running on the VM thread to finish.
+    /// Called when the server stops so no timer outlives the VM
+    /// thread. After this returns, no job handler is running and
+    /// none can start: queued ticks find their job unregistered in
+    /// `begin_run` and are skipped.
     pub fn cancel_all(&self) {
         *self.runtime.lock() = None;
         *self.vm_tx.lock() = None;
-        let mut jobs = self.jobs.lock();
-        for (_, mut job) in jobs.drain() {
-            if let Some(cancel) = job.cancel.take() {
-                let _ = cancel.send(());
+        {
+            let mut jobs = self.jobs.lock();
+            for (_, mut job) in jobs.drain() {
+                if let Some(cancel) = job.cancel.take() {
+                    let _ = cancel.send(());
+                }
             }
         }
+        self.wait_for_idle();
     }
 }
 
@@ -291,7 +381,8 @@ fn spawn_job_task(
 }
 
 /// Timer loop for one job: every interval, hand the handler to the VM
-/// thread. A full or closed VM queue skips that tick and records the
+/// thread and wait for that run to finish before the next tick can
+/// fire. A full or closed VM queue skips that tick and records the
 /// error instead of blocking the timer.
 async fn run_job_timer(
     registry: Arc<JobRegistry>,
@@ -309,14 +400,37 @@ async fn run_job_timer(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let (done_tx, _done_rx) = oneshot::channel();
+                let (done_tx, done_rx) = oneshot::channel();
                 let work = VmWork::Job {
                     handler_name: handler_name.clone(),
                     job_id,
                     done_tx: Some(done_tx),
                 };
-                if let Err(err) = vm_tx.try_send(work) {
-                    registry.record_error(job_id, format!("job run skipped: {err}"));
+                match vm_tx.try_send(work) {
+                    Ok(()) => {
+                        // Wait for the VM to finish this run before
+                        // the next tick can queue another one.
+                        // Without the wait, a handler slower than
+                        // the interval queues a tick per interval
+                        // into the VM backlog without bound. The
+                        // ticker already skips missed ticks, so
+                        // waiting here keeps at most one queued
+                        // tick per job.
+                        tokio::select! {
+                            done = done_rx => {
+                                if done.is_err() {
+                                    // The VM dropped the work
+                                    // without completing it, which
+                                    // happens when it shuts down.
+                                    break;
+                                }
+                            }
+                            _ = &mut cancel_rx => break,
+                        }
+                    }
+                    Err(err) => {
+                        registry.record_error(job_id, format!("job run skipped: {err}"));
+                    }
                 }
             }
             _ = &mut cancel_rx => break,
@@ -375,7 +489,13 @@ bolt_func!(bolt_cron_every, |p| {
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     let registry = unsafe { Arc::clone(&(*ptr.cast::<HttpServer>()).job_registry) };
-    let id = registry.register(None, seconds as u64, handler_name);
+    let Some(id) = registry.register(None, seconds as u64, handler_name) else {
+        ring_error!(
+            p,
+            &format!("cron: too many jobs registered (limit {MAX_JOBS})")
+        );
+        return;
+    };
     ring_ret_number!(p, id as f64);
 });
 
@@ -417,7 +537,13 @@ bolt_func!(bolt_cron_named, |p| {
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     let registry = unsafe { Arc::clone(&(*ptr.cast::<HttpServer>()).job_registry) };
-    let id = registry.register(Some(name), seconds as u64, handler_name);
+    let Some(id) = registry.register(Some(name), seconds as u64, handler_name) else {
+        ring_error!(
+            p,
+            &format!("cron: too many jobs registered (limit {MAX_JOBS})")
+        );
+        return;
+    };
     ring_ret_number!(p, id as f64);
 });
 
@@ -514,8 +640,12 @@ mod tests {
     #[test]
     fn register_assigns_increasing_ids() {
         let registry = Arc::new(JobRegistry::new());
-        let first = registry.register(None, 60, "handler_a".to_string());
-        let second = registry.register(None, 30, "handler_b".to_string());
+        let first = registry
+            .register(None, 60, "handler_a".to_string())
+            .expect("under the job cap");
+        let second = registry
+            .register(None, 30, "handler_b".to_string())
+            .expect("under the job cap");
         assert_eq!(first, 1);
         assert_eq!(second, 2);
         assert_eq!(registry.len(), 2);
@@ -524,8 +654,12 @@ mod tests {
     #[test]
     fn named_registration_replaces_existing_job() {
         let registry = Arc::new(JobRegistry::new());
-        let old_id = registry.register(Some("cleanup".to_string()), 60, "old".to_string());
-        let new_id = registry.register(Some("cleanup".to_string()), 30, "new".to_string());
+        let old_id = registry
+            .register(Some("cleanup".to_string()), 60, "old".to_string())
+            .expect("under the job cap");
+        let new_id = registry
+            .register(Some("cleanup".to_string()), 30, "new".to_string())
+            .expect("under the job cap");
         assert_ne!(old_id, new_id);
         assert!(!registry.contains(old_id));
         assert!(registry.contains(new_id));
@@ -537,17 +671,55 @@ mod tests {
     }
 
     #[test]
+    fn register_refuses_jobs_past_the_cap() {
+        let registry = Arc::new(JobRegistry::new());
+        let named = registry
+            .register(Some("named".to_string()), 60, "a".to_string())
+            .expect("under the job cap");
+        for _ in 1..MAX_JOBS {
+            registry
+                .register(None, 60, "a".to_string())
+                .expect("under the job cap");
+        }
+        assert_eq!(registry.len(), MAX_JOBS);
+        // Past the cap, a new job is refused...
+        assert_eq!(registry.register(None, 60, "a".to_string()), None);
+        assert_eq!(
+            registry.register(Some("other".to_string()), 60, "a".to_string()),
+            None
+        );
+        assert_eq!(registry.len(), MAX_JOBS);
+        // ...but replacing a named job frees its slot first, so the
+        // replacement still registers at the cap.
+        let replacement = registry
+            .register(Some("named".to_string()), 30, "b".to_string())
+            .expect("replacement bypasses the cap");
+        assert_ne!(replacement, named);
+        assert!(!registry.contains(named));
+        assert_eq!(registry.len(), MAX_JOBS);
+        // Cancelling one job frees a slot for the next registration.
+        assert!(registry.cancel(replacement));
+        assert!(registry.register(None, 60, "a".to_string()).is_some());
+    }
+
+    #[test]
     fn unnamed_jobs_do_not_replace_each_other() {
         let registry = Arc::new(JobRegistry::new());
-        registry.register(None, 60, "a".to_string());
-        registry.register(None, 60, "b".to_string());
+        registry
+            .register(None, 60, "a".to_string())
+            .expect("under the job cap");
+        registry
+            .register(None, 60, "b".to_string())
+            .expect("under the job cap");
         assert_eq!(registry.len(), 2);
     }
 
     #[test]
     fn cancel_by_id_reports_whether_job_existed() {
         let registry = Arc::new(JobRegistry::new());
-        let id = registry.register(None, 60, "a".to_string());
+        let id = registry
+            .register(None, 60, "a".to_string())
+            .expect("under the job cap");
         assert!(registry.cancel(id));
         assert!(!registry.contains(id));
         assert!(!registry.cancel(id));
@@ -557,7 +729,9 @@ mod tests {
     #[test]
     fn remove_by_name_reports_whether_job_existed() {
         let registry = Arc::new(JobRegistry::new());
-        registry.register(Some("cleanup".to_string()), 60, "a".to_string());
+        registry
+            .register(Some("cleanup".to_string()), 60, "a".to_string())
+            .expect("under the job cap");
         assert!(registry.remove_by_name("cleanup"));
         assert_eq!(registry.len(), 0);
         assert!(!registry.remove_by_name("cleanup"));
@@ -566,8 +740,12 @@ mod tests {
     #[test]
     fn list_is_sorted_by_id_and_carries_run_state() {
         let registry = Arc::new(JobRegistry::new());
-        let first = registry.register(Some("one".to_string()), 10, "a".to_string());
-        let second = registry.register(None, 20, "b".to_string());
+        let first = registry
+            .register(Some("one".to_string()), 10, "a".to_string())
+            .expect("under the job cap");
+        let second = registry
+            .register(None, 20, "b".to_string())
+            .expect("under the job cap");
         registry.record_run(first, None);
         registry.record_run(first, Some("boom".to_string()));
         registry.record_run(second, None);
@@ -588,7 +766,9 @@ mod tests {
     #[test]
     fn successful_run_clears_last_error() {
         let registry = Arc::new(JobRegistry::new());
-        let id = registry.register(None, 10, "a".to_string());
+        let id = registry
+            .register(None, 10, "a".to_string())
+            .expect("under the job cap");
         registry.record_run(id, Some("boom".to_string()));
         registry.record_run(id, None);
         let jobs = registry.list();
@@ -599,7 +779,9 @@ mod tests {
     #[test]
     fn record_error_does_not_count_as_a_run() {
         let registry = Arc::new(JobRegistry::new());
-        let id = registry.register(None, 10, "a".to_string());
+        let id = registry
+            .register(None, 10, "a".to_string())
+            .expect("under the job cap");
         registry.record_error(id, "queue full".to_string());
         let jobs = registry.list();
         assert_eq!(jobs[0].runs, 0);
@@ -617,11 +799,140 @@ mod tests {
     #[test]
     fn cancel_all_empties_the_registry() {
         let registry = Arc::new(JobRegistry::new());
-        registry.register(None, 10, "a".to_string());
-        registry.register(Some("x".to_string()), 10, "b".to_string());
+        registry
+            .register(None, 10, "a".to_string())
+            .expect("under the job cap");
+        registry
+            .register(Some("x".to_string()), 10, "b".to_string())
+            .expect("under the job cap");
         registry.cancel_all();
         assert_eq!(registry.len(), 0);
         assert_eq!(registry.list().len(), 0);
+    }
+
+    #[test]
+    fn cancel_timers_keeps_job_definitions() {
+        // A failed listen stops timers without deleting jobs, so a
+        // retry on another port still has its schedule.
+        let registry = Arc::new(JobRegistry::new());
+        let first = registry
+            .register(None, 10, "a".to_string())
+            .expect("under the job cap");
+        let second = registry
+            .register(Some("x".to_string()), 20, "b".to_string())
+            .expect("under the job cap");
+        registry.record_run(first, None);
+        registry.cancel_timers();
+        assert_eq!(registry.len(), 2);
+        let jobs = registry.list();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].id, first);
+        assert_eq!(jobs[0].runs, 1);
+        assert_eq!(jobs[1].id, second);
+        assert_eq!(jobs[1].name.as_deref(), Some("x"));
+        // Definitions survive, so cancelling for real still works.
+        registry.cancel_all();
+        assert_eq!(registry.len(), 0);
+    }
+
+    #[test]
+    fn cancel_timers_waits_for_a_started_run() {
+        let registry = Arc::new(JobRegistry::new());
+        let id = registry
+            .register(None, 10, "a".to_string())
+            .expect("under the job cap");
+        assert!(registry.begin_run(id), "registered job may start");
+
+        let canceller = Arc::clone(&registry);
+        let handle = std::thread::spawn(move || canceller.cancel_timers());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !handle.is_finished(),
+            "cancel_timers returned while a run was still in flight"
+        );
+        registry.end_run();
+        handle.join().expect("cancel_timers thread");
+        // The definition stays registered after timers stop.
+        assert_eq!(registry.len(), 1);
+        assert!(registry.contains(id));
+    }
+
+    #[test]
+    fn cancel_timers_allows_reattach_to_tick_again() {
+        // Failed listen then successful listen: timers stopped by
+        // the failure must start again on the next attach.
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let registry = Arc::new(JobRegistry::new());
+        let (vm_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
+        registry.attach(runtime.handle(), &vm_tx);
+        let id = registry
+            .register(None, 1, "tick".to_string())
+            .expect("under the job cap");
+        registry.cancel_timers();
+        assert_eq!(registry.len(), 1, "job definition kept for retry");
+
+        let (vm_tx2, mut vm_rx2) = mpsc::channel::<VmWork>(64);
+        registry.attach(runtime.handle(), &vm_tx2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut ticked = false;
+        while std::time::Instant::now() < deadline {
+            match vm_rx2.try_recv() {
+                Ok(VmWork::Job {
+                    job_id, done_tx, ..
+                }) => {
+                    assert_eq!(job_id, id);
+                    if let Some(tx) = done_tx {
+                        let _ = tx.send(());
+                    }
+                    ticked = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        assert!(ticked, "job never ticked after reattach");
+        // The first channel must stay quiet: its timer was stopped.
+        assert!(
+            matches!(
+                vm_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+                    | Err(mpsc::error::TryRecvError::Disconnected)
+            ),
+            "stopped timer ticked on the old channel"
+        );
+        registry.cancel_all();
+    }
+
+    #[test]
+    fn cancel_all_waits_for_a_started_run() {
+        // Cancellation is linearizable: once cancel_all returns, no
+        // job handler is still running and none can start. A run
+        // that started before cancellation finishes first.
+        let registry = Arc::new(JobRegistry::new());
+        let id = registry
+            .register(None, 10, "a".to_string())
+            .expect("under the job cap");
+        assert!(registry.begin_run(id), "registered job may start");
+        assert!(!registry.begin_run(9999), "unknown job may not start");
+
+        let canceller = Arc::clone(&registry);
+        let handle = std::thread::spawn(move || canceller.cancel_all());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !handle.is_finished(),
+            "cancel_all returned while a run was still in flight"
+        );
+        registry.end_run();
+        handle.join().expect("cancel_all thread");
+        assert_eq!(registry.len(), 0);
+        assert!(
+            !registry.begin_run(id),
+            "no run may start after cancel_all returned"
+        );
     }
 
     #[test]
@@ -654,16 +965,105 @@ mod tests {
     }
 
     #[test]
+    fn slow_run_does_not_queue_further_ticks() {
+        // A handler slower than the interval must not pile up one
+        // queued tick per interval: the timer waits for the VM to
+        // finish the run before the next tick can fire.
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let registry = Arc::new(JobRegistry::new());
+        let (vm_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
+        registry.attach(runtime.handle(), &vm_tx);
+        let id = registry
+            .register(None, 1, "slow".to_string())
+            .expect("under the job cap");
+
+        // Take the first tick and hold its completion sender,
+        // simulating a handler still running on the VM thread.
+        let first_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let first_done = loop {
+            match vm_rx.try_recv() {
+                Ok(VmWork::Job {
+                    job_id, done_tx, ..
+                }) => {
+                    assert_eq!(job_id, id);
+                    break done_tx.expect("job work carries a completion sender");
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < first_deadline,
+                        "first tick never arrived"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("vm channel closed before the first tick")
+                }
+            }
+        };
+
+        // Several intervals pass with the run unfinished: no
+        // further tick may queue behind it.
+        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+        while std::time::Instant::now() < deadline {
+            match vm_rx.try_recv() {
+                Ok(VmWork::Job { .. }) => {
+                    panic!("tick queued while the previous run was unfinished")
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("vm channel closed while a run was unfinished")
+                }
+            }
+        }
+
+        // Completing the run lets the next tick through.
+        first_done
+            .send(())
+            .expect("timer still waiting for the run");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut ticked = false;
+        while std::time::Instant::now() < deadline {
+            match vm_rx.try_recv() {
+                Ok(VmWork::Job {
+                    job_id, done_tx, ..
+                }) => {
+                    assert_eq!(job_id, id);
+                    if let Some(tx) = done_tx {
+                        let _ = tx.send(());
+                    }
+                    ticked = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        assert!(ticked, "job never ticked after its run completed");
+        registry.cancel_all();
+    }
+
+    #[test]
     fn replaced_job_never_ticks_after_replacement() {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
         let registry = Arc::new(JobRegistry::new());
         let (vm_tx, mut vm_rx) = mpsc::channel::<VmWork>(64);
         registry.attach(runtime.handle(), &vm_tx);
 
-        let old_id = registry.register(Some("tick".to_string()), 2, "old_handler".to_string());
+        let old_id = registry
+            .register(Some("tick".to_string()), 2, "old_handler".to_string())
+            .expect("under the job cap");
         // Replace before the old job's first interval elapses. The old
         // timer must be cancelled, not merely removed from the map.
-        let new_id = registry.register(Some("tick".to_string()), 2, "new_handler".to_string());
+        let new_id = registry
+            .register(Some("tick".to_string()), 2, "new_handler".to_string())
+            .expect("under the job cap");
         assert_ne!(old_id, new_id);
         assert!(!registry.contains(old_id));
 
@@ -673,11 +1073,18 @@ mod tests {
         let mut new_ticks = 0usize;
         while std::time::Instant::now() < deadline {
             match vm_rx.try_recv() {
-                Ok(VmWork::Job { job_id, .. }) => {
+                Ok(VmWork::Job {
+                    job_id, done_tx, ..
+                }) => {
                     assert_eq!(
                         job_id, new_id,
                         "replaced job {old_id} ticked after replacement"
                     );
+                    // Complete the run the way the VM thread does,
+                    // so the timer may tick again.
+                    if let Some(done_tx) = done_tx {
+                        let _ = done_tx.send(());
+                    }
                     new_ticks += 1;
                 }
                 Ok(_) => {}

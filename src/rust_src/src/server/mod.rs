@@ -159,6 +159,8 @@ pub struct HttpServer {
     pub current_response: Arc<Mutex<Option<PendingResponse>>>,
     /// Ws clients.
     pub ws_clients: Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>>,
+    /// Ws abort signals.
+    pub ws_abort_signals: Arc<DashMap<String, tokio::sync::broadcast::Sender<()>>>,
     /// Ws rooms.
     pub ws_rooms: Arc<DashMap<String, HashSet<String>>>,
     /// Ws client rooms.
@@ -250,6 +252,7 @@ impl HttpServer {
             current_request: Arc::new(Mutex::new(None)),
             current_response: Arc::new(Mutex::new(None)),
             ws_clients: Arc::new(DashMap::new()),
+            ws_abort_signals: Arc::new(DashMap::new()),
             ws_rooms: Arc::new(DashMap::new()),
             ws_client_rooms: Arc::new(DashMap::new()),
             ws_event: Arc::new(Mutex::new(None)),
@@ -427,6 +430,7 @@ pub(crate) struct AppState {
     vm_tx: tokio::sync::mpsc::Sender<VmWork>,
     ws_broadcast_tx: tokio::sync::broadcast::Sender<String>,
     ws_clients: Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>>,
+    ws_abort_signals: Arc<DashMap<String, tokio::sync::broadcast::Sender<()>>>,
     ws_rooms: Arc<DashMap<String, HashSet<String>>>,
     ws_client_rooms: Arc<DashMap<String, HashSet<String>>>,
     ip_whitelist: Vec<IpNetwork>,
@@ -451,6 +455,11 @@ pub(crate) struct AppState {
     sse_max_subscribers: usize,
     request_timeout_ms: u64,
     request_id_uuid: bool,
+    tls_enabled: bool,
+    /// True when session cookies use the secure `__Host-` name (TLS on
+    /// or secure cookies forced). Decides which cookie name the
+    /// request pipeline reads the session id from.
+    secure_cookies: bool,
 }
 
 /// True while a server is listening. Security/session/cache
@@ -468,10 +477,10 @@ pub static SERVER_STARTED: std::sync::atomic::AtomicBool =
 pub(crate) mod test_support {
     use super::{
         AppState, Arc, DashMap, HashMap, Mutex, RouteDefinition, RouteMeta, VmWork,
-        build_route_metas, check_route_constraints, validate_route_schemas,
+        build_route_metas, check_route_constraints, is_ip_allowed, parse_client_ip,
+        validate_route_schemas,
     };
     use actix_web::{App, web};
-    use std::str::FromStr;
     use std::sync::OnceLock;
 
     // ========================================
@@ -597,28 +606,10 @@ pub(crate) mod test_support {
             .map_or_else(|| "unknown".to_string(), |a| a.ip().to_string());
 
         if !state.ip_whitelist.is_empty() || !state.ip_blacklist.is_empty() {
-            let parsed_ip = if client_ip_str == "::1" {
-                std::net::IpAddr::from_str("127.0.0.1").unwrap_or_else(|_| {
-                    std::net::IpAddr::from_str("0.0.0.0").expect("literal IP address always parses")
-                })
-            } else {
-                client_ip_str
-                    .parse::<std::net::IpAddr>()
-                    .unwrap_or_else(|_| {
-                        std::net::IpAddr::from_str("0.0.0.0")
-                            .expect("literal IP address always parses")
-                    })
-            };
-
-            if !state.ip_whitelist.is_empty()
-                && !state.ip_whitelist.iter().any(|net| net.contains(parsed_ip))
-            {
-                return actix_web::HttpResponse::Forbidden()
-                    .insert_header(("X-Request-Id", req_id_header))
-                    .body("Forbidden");
-            }
-
-            if state.ip_blacklist.iter().any(|net| net.contains(parsed_ip)) {
+            // Use the shared allow check so loopback bridging and
+            // mapped-address handling match the real pipeline.
+            let parsed_ip = parse_client_ip(&client_ip_str);
+            if !is_ip_allowed(parsed_ip, &state.ip_whitelist, &state.ip_blacklist) {
                 return actix_web::HttpResponse::Forbidden()
                     .insert_header(("X-Request-Id", req_id_header))
                     .body("Forbidden");
@@ -660,6 +651,7 @@ pub(crate) mod test_support {
             vm_tx,
             ws_broadcast_tx: tokio::sync::broadcast::channel(10).0,
             ws_clients: Arc::new(DashMap::new()),
+            ws_abort_signals: Arc::new(DashMap::new()),
             ws_rooms: Arc::new(DashMap::new()),
             ws_client_rooms: Arc::new(DashMap::new()),
             ip_whitelist: Vec::new(),
@@ -683,6 +675,8 @@ pub(crate) mod test_support {
             sse_max_subscribers: 1000,
             request_timeout_ms: 30000,
             request_id_uuid: false,
+            tls_enabled: false,
+            secure_cookies: false,
         }
     }
 

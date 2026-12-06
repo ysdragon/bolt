@@ -118,6 +118,14 @@ pub(crate) fn valid_port(p: f64) -> bool {
     p.is_finite() && p >= 1.0 && p <= 65535.0 && p.fract() == 0.0
 }
 
+/// Whole-millisecond timeout check. A fractional value such as 0.5 would
+/// truncate to 0 in the u64 cast and time out every request, so only
+/// integral values of at least 1 and at most one year are accepted. The
+/// cap is wider than `u32::MAX`, so `valid_config_count` cannot be reused here.
+pub(crate) fn valid_timeout_ms(value: f64) -> bool {
+    value.is_finite() && value >= 1.0 && value <= 31_557_600_000.0 && value.fract() == 0.0
+}
+
 /// bolt_set_host(server, host) → set IP address to listen on
 bolt_func!(bolt_set_host, |p| {
     ring_check_paracount!(p, 2);
@@ -263,6 +271,16 @@ bolt_func!(bolt_tls, |p| {
 /// bolt_set_timeout(server, ms) → set the handler deadline. Actix's
 /// request-read timeout follows this value, capped at 60s in run.rs.
 bolt_func!(bolt_set_timeout, |p| {
+    // The timeout is copied into AppState at listen time, so changing
+    // it while the server runs would silently have no effect.
+    if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -273,18 +291,18 @@ bolt_func!(bolt_set_timeout, |p| {
     }
 
     let ms_f = ring_get_number!(p, 2);
-    // A zero/negative/non-finite value would become a 0 ms handler deadline,
-    // instantly timing out every VM-served request (actix's read timeout
-    // derives from this value too, capped at 60s in run.rs). Reject it
-    // explicitly instead.
-    if !ms_f.is_finite() || ms_f <= 0.0 {
-        ring_error!(p, "timeout: milliseconds must be a positive number");
-        return;
-    }
-    // Cap at one year: huge values saturate the u64 cast and overflow
-    // Instant/Duration arithmetic downstream.
-    if ms_f > 31_557_600_000.0 {
-        ring_error!(p, "timeout: milliseconds must not exceed one year");
+    // A zero, negative, non-finite or fractional value would become a
+    // 0 ms handler deadline after the u64 cast, instantly timing out
+    // every VM-served request (actix's read timeout derives from this
+    // value too, capped at 60s in run.rs). Reject it explicitly instead.
+    // The one year cap also keeps huge values from saturating the u64
+    // cast and overflowing Instant and Duration arithmetic downstream.
+    if !valid_timeout_ms(ms_f) {
+        if ms_f.is_finite() && ms_f > 31_557_600_000.0 {
+            ring_error!(p, "timeout: milliseconds must not exceed one year");
+        } else {
+            ring_error!(p, "timeout: milliseconds must be a positive whole number");
+        }
         return;
     }
     let ms = ms_f as u64;
@@ -625,6 +643,16 @@ bolt_func!(bolt_set_cache_ttl, |p| {
 
 /// bolt_ip_whitelist(server, ip) → add IP to whitelist
 bolt_func!(bolt_ip_whitelist, |p| {
+    // The IP lists are copied into AppState at listen time, so changing
+    // them while the server runs would silently have no effect.
+    if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -653,6 +681,16 @@ bolt_func!(bolt_ip_whitelist, |p| {
 
 /// bolt_ip_blacklist(server, ip) → add IP to blacklist
 bolt_func!(bolt_ip_blacklist, |p| {
+    // The IP lists are copied into AppState at listen time, so changing
+    // them while the server runs would silently have no effect.
+    if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_string!(p, 2);
@@ -716,6 +754,16 @@ bolt_func!(bolt_proxy_whitelist, |p| {
 
 /// bolt_ws_max_connections(server, max) → set max total WebSocket connections
 bolt_func!(bolt_ws_max_connections, |p| {
+    // The limit is copied into AppState at listen time, so changing
+    // it while the server runs would silently have no effect.
+    if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -746,6 +794,16 @@ bolt_func!(bolt_ws_max_connections, |p| {
 
 /// bolt_ws_max_per_ip(server, max) → set max WebSocket connections per IP
 bolt_func!(bolt_ws_max_per_ip, |p| {
+    // The limit is copied into AppState at listen time, so changing
+    // it while the server runs would silently have no effect.
+    if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -811,6 +869,20 @@ mod tests {
         assert!(!valid_config_count(-1.0));
         assert!(!valid_config_count(f64::NAN));
         assert!(!valid_config_count(f64::INFINITY));
+    }
+
+    #[test]
+    fn test_valid_timeout_ms_requires_whole_milliseconds() {
+        assert!(valid_timeout_ms(1.0));
+        assert!(valid_timeout_ms(30000.0));
+        assert!(valid_timeout_ms(31_557_600_000.0));
+        assert!(!valid_timeout_ms(0.5));
+        assert!(!valid_timeout_ms(0.0));
+        assert!(!valid_timeout_ms(1.5));
+        assert!(!valid_timeout_ms(-1.0));
+        assert!(!valid_timeout_ms(31_557_600_001.0));
+        assert!(!valid_timeout_ms(f64::NAN));
+        assert!(!valid_timeout_ms(f64::INFINITY));
     }
 
     #[test]

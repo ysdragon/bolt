@@ -88,30 +88,99 @@ pub struct WsEventContext {
     pub params: HashMap<String, String>,
 }
 
+/// Scheme family of a transport. Plain schemes are http and ws,
+/// secure schemes are https and wss, anything else is unknown and
+/// must fail closed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemeFamily {
+    Plain,
+    Secure,
+}
+
+impl SchemeFamily {
+    fn from_scheme(scheme: &str) -> Option<Self> {
+        match scheme.to_ascii_lowercase().as_str() {
+            "https" | "wss" => Some(Self::Secure),
+            "http" | "ws" => Some(Self::Plain),
+            _ => None,
+        }
+    }
+
+    fn default_port(self) -> u16 {
+        match self {
+            Self::Secure => 443,
+            Self::Plain => 80,
+        }
+    }
+
+    fn as_http_scheme(self) -> &'static str {
+        match self {
+            Self::Secure => "https",
+            Self::Plain => "http",
+        }
+    }
+}
+
+/// Effective scheme of the incoming request as http or https.
+///
+/// Local TLS state is the base. X-Forwarded-Proto is honored only when
+/// the socket peer is in the trusted proxy networks, mirroring how
+/// `resolve_client_ip` trusts forwarded headers, because any direct
+/// client could otherwise claim a secure scheme it did not use. Only
+/// the first forwarded value is read, since later values come from
+/// hops further from this server.
+fn effective_request_scheme(
+    peer_addr: &str,
+    forwarded_proto: Option<&str>,
+    proxy_networks: &[ipnetwork::IpNetwork],
+    local: SchemeFamily,
+) -> &'static str {
+    let peer_is_trusted = peer_addr
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| proxy_networks.iter().any(|net| net.contains(ip)));
+    if peer_is_trusted
+        && let Some(proto) = forwarded_proto
+        && let Some(first) = proto.split(',').next()
+        && let Some(forwarded) = SchemeFamily::from_scheme(first.trim())
+    {
+        return forwarded.as_http_scheme();
+    }
+    local.as_http_scheme()
+}
+
 /// True when the Origin header is allowed for the given Host.
 ///
 /// The origin hostname must EQUAL the request hostname
 /// (case-insensitive). Subdomains are not accepted, and an empty Host
 /// fails CLOSED.
 ///
-/// Ports are compared by effective authority: an explicit port must
-/// match, and a missing port means the scheme default (80 for http/ws,
-/// 443 for https/wss). So `https://example.com:8443` does NOT match
-/// Host `example.com`, while `https://example.com` matches Host
-/// `example.com:443`. Userinfo in the Origin is rejected, and a
-/// trailing-dot host never equals the bare host (fail safe).
-fn origin_allowed(origin: &str, host: &str) -> bool {
+/// The origin scheme family must match the request scheme family, so
+/// a plain http origin never matches a secure wss request. Ports are
+/// compared by effective authority: an explicit port must match, and
+/// a missing port means the scheme default on that side (80 for
+/// http/ws, 443 for https/wss). So `https://example.com:8443` does
+/// NOT match Host `example.com` on an https request, while
+/// `https://example.com` matches Host `example.com:443`. Userinfo in
+/// the Origin is rejected, and a trailing-dot host never equals the
+/// bare host (fail safe).
+fn origin_allowed(origin: &str, host: &str, request_scheme: &str) -> bool {
     if host.is_empty() {
         return false;
     }
     let Some((scheme, rest)) = origin.split_once("://") else {
         return false;
     };
-    let default_port = match scheme.to_ascii_lowercase().as_str() {
-        "https" | "wss" => 443,
-        "http" | "ws" => 80,
-        _ => return false,
+    let Some(origin_family) = SchemeFamily::from_scheme(scheme) else {
+        return false;
     };
+    let Some(request_family) = SchemeFamily::from_scheme(request_scheme) else {
+        return false;
+    };
+    // Scheme families must match, otherwise a plain origin could
+    // match a secure request on host alone.
+    if origin_family != request_family {
+        return false;
+    }
     let origin_authority = rest.split('/').next().unwrap_or("");
     // Userinfo (`https://host:443@attacker.com`) must not
     // confuse the authority split into trusting the wrong host. Browsers
@@ -125,7 +194,8 @@ fn origin_allowed(origin: &str, host: &str) -> bool {
     let (host_host, host_port) = authority_parts(&host);
     !origin_host.is_empty()
         && origin_host == host_host
-        && origin_port.unwrap_or(default_port) == host_port.unwrap_or(default_port)
+        && origin_port.unwrap_or_else(|| origin_family.default_port())
+            == host_port.unwrap_or_else(|| request_family.default_port())
 }
 
 /// Split an authority into host and optional port, keeping IPv6 brackets.
@@ -153,9 +223,41 @@ fn authority_parts(authority: &str) -> (&str, Option<u16>) {
 /// Ring handler must not pin the handshake/cleanup task forever.
 const WS_EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Remove a client from every room it joined.
+///
+/// A connect handler can join a room and then miss the handshake
+/// deadline, so slot release alone would leave the membership behind
+/// for a connection that was refused. Removing the client record
+/// first makes a second call a no-op.
+fn remove_client_from_rooms(state: &AppState, client_id: &str) {
+    if let Some((_, rooms)) = state.ws_client_rooms.remove(client_id) {
+        for room in rooms {
+            if let Some(mut members) = state.ws_rooms.get_mut(&room) {
+                members.remove(client_id);
+            }
+            // Atomic remove-if-empty.
+            state.ws_rooms.remove_if(&room, |_, v| v.is_empty());
+        }
+    }
+}
+
+/// Tell the writer and reader tasks of a client to stop.
+///
+/// Used when a Close frame cannot be queued before its deadline:
+/// dropping the frame alone would leave the socket open with no
+/// tracked owner, because the reader still holds a channel sender.
+/// Returns false when the client has no signal entry left.
+fn signal_ws_abort(
+    signals: &dashmap::DashMap<String, tokio::sync::broadcast::Sender<()>>,
+    client_id: &str,
+) -> bool {
+    signals.get(client_id).is_some_and(|tx| tx.send(()).is_ok())
+}
+
 /// Release a WebSocket connection slot exactly once.
 fn release_ws_slot(state: &AppState, client_id: &str) {
     state.ws_clients.remove(client_id);
+    state.ws_abort_signals.remove(client_id);
     if let Some((_, ip)) = state.ws_client_ips.remove(client_id) {
         state
             .ws_connection_count
@@ -172,9 +274,10 @@ fn release_ws_slot(state: &AppState, client_id: &str) {
 /// The connect timeout bounds a hung `on_connect` handler, but if the
 /// handshake future itself is cancelled (client disconnects mid-await),
 /// the explicit release on the timeout path never runs and the counters
-/// leak. This guard releases the slot on drop unless disarmed after the
-/// connect event completes; `release_ws_slot` is idempotent because it
-/// keys the decrement on `ws_client_ips.remove` returning `Some`.
+/// leak. This guard releases the slot and any room membership on drop
+/// unless disarmed after the connect event completes, because the
+/// handler may have joined a room before the deadline. Both releases
+/// are idempotent because they key on removing the client record.
 struct WsSlotGuard<'a> {
     state: &'a AppState,
     client_id: String,
@@ -184,7 +287,10 @@ struct WsSlotGuard<'a> {
 impl Drop for WsSlotGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
+            // Slot first so a handler still running sees the client as
+            // gone and undoes a late room join itself, then rooms.
             release_ws_slot(self.state, &self.client_id);
+            remove_client_from_rooms(self.state, &self.client_id);
         }
     }
 }
@@ -202,17 +308,38 @@ pub(crate) async fn handle_websocket(
     on_disconnect: Option<String>,
     ws_path: String,
 ) -> Result<HttpResponse, actix_web::Error> {
+    // Socket peer first, because both the origin scheme check and the
+    // client IP resolution need to know whether a trusted proxy sent
+    // the forwarded headers.
+    let peer = req
+        .peer_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_default();
+
     // Check Origin header to prevent Cross-Site WebSocket Hijacking.
     // A present-but-unparseable Origin (non-UTF8 header
     // value) used to skip the check entirely; fail closed instead.
+    // The effective request scheme comes from local TLS state, or
+    // from X-Forwarded-Proto when the peer is a trusted proxy.
     if let Some(origin) = req.headers().get("origin") {
         let host = req
             .headers()
             .get("host")
             .and_then(|h| h.to_str().ok())
             .unwrap_or("");
+        let forwarded_proto = req
+            .headers()
+            .get("x-forwarded-proto")
+            .and_then(|h| h.to_str().ok());
+        let local_family = if state.tls_enabled {
+            SchemeFamily::Secure
+        } else {
+            SchemeFamily::Plain
+        };
+        let request_scheme =
+            effective_request_scheme(&peer, forwarded_proto, &state.proxy_networks, local_family);
         match origin.to_str() {
-            Ok(origin_str) if origin_allowed(origin_str, host) => {}
+            Ok(origin_str) if origin_allowed(origin_str, host, request_scheme) => {}
             _ => return Ok(HttpResponse::Forbidden().body("Origin not allowed")),
         }
     }
@@ -220,10 +347,6 @@ pub(crate) async fn handle_websocket(
     // Enforce IP whitelist / blacklist (same as HTTP routes).
     // Resolve the client IP through the proxy whitelist
     // exactly like HTTP, instead of trusting the raw socket peer.
-    let peer = req
-        .peer_addr()
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_default();
     let resolved = super::resolve_client_ip(&peer, req.headers(), &state.proxy_networks);
     let client_ip_str = if resolved.is_empty() {
         "unknown".to_string()
@@ -297,6 +420,13 @@ pub(crate) async fn handle_websocket(
 
     let reader_tx = client_tx.clone();
     state.ws_clients.insert(client_id.clone(), client_tx);
+    // Per-client stop signal for the writer and reader tasks, so a
+    // close that cannot be queued can still end the session instead
+    // of leaving the socket open with no tracked owner.
+    let (abort_tx, _abort_rx) = tokio::sync::broadcast::channel::<()>(1);
+    let mut writer_abort_rx = abort_tx.subscribe();
+    let mut reader_abort_rx = abort_tx.subscribe();
+    state.ws_abort_signals.insert(client_id.clone(), abort_tx);
     state
         .ws_client_ips
         .insert(client_id.clone(), ws_ip_key.clone());
@@ -313,27 +443,31 @@ pub(crate) async fn handle_websocket(
 
     if let Some(ref handler) = on_connect {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let _ = state
-            .vm_tx
-            .send(VmWork::WsEvent {
-                handler_name: handler.clone(),
-                ctx: WsEventContext {
-                    client_id: client_id.clone(),
-                    event_type: "connect".to_string(),
-                    message: String::new(),
-                    is_binary: false,
-                    binary_data: Vec::new(),
-                    path: ws_path.clone(),
-                    params: ws_params.clone(),
-                },
-                done_tx: Some(done_tx),
-            })
-            .await;
-        if tokio::time::timeout(WS_EVENT_TIMEOUT, done_rx)
-            .await
-            .is_err()
-        {
-            // slot_guard releases the slot on drop.
+        let vm_tx = state.vm_tx.clone();
+        let work = VmWork::WsEvent {
+            handler_name: handler.clone(),
+            ctx: WsEventContext {
+                client_id: client_id.clone(),
+                event_type: "connect".to_string(),
+                message: String::new(),
+                is_binary: false,
+                binary_data: Vec::new(),
+                path: ws_path.clone(),
+                params: ws_params.clone(),
+            },
+            done_tx: Some(done_tx),
+        };
+        // One deadline covers both enqueue and completion, because the
+        // VM channel is bounded and a full queue must not pin the
+        // handshake past the event timeout.
+        let timed_out = tokio::time::timeout(WS_EVENT_TIMEOUT, async move {
+            let _ = vm_tx.send(work).await;
+            let _ = done_rx.await;
+        })
+        .await
+        .is_err();
+        if timed_out {
+            // slot_guard releases the slot and room membership on drop.
             return Ok(
                 HttpResponse::ServiceUnavailable().body("WebSocket connect handler timed out")
             );
@@ -345,6 +479,7 @@ pub(crate) async fn handle_websocket(
     actix_web::rt::spawn(async move {
         loop {
             tokio::select! {
+                _ = writer_abort_rx.recv() => break,
                 result = broadcast_rx.recv() => {
                     match result {
                         Ok(msg) => {
@@ -422,7 +557,17 @@ pub(crate) async fn handle_websocket(
             None
         };
 
-        while let Some(result) = msg_stream.recv().await {
+        loop {
+            // The abort signal ends the reader even when no message
+            // arrives, so a forced close cannot leave this task
+            // holding a channel sender that keeps the writer alive.
+            let result = tokio::select! {
+                _ = reader_abort_rx.recv() => break,
+                result = msg_stream.recv() => match result {
+                    Some(result) => result,
+                    None => break,
+                },
+            };
             match result {
                 Ok(msg) => match msg {
                     actix_ws::AggregatedMessage::Text(bytes) => {
@@ -510,38 +655,32 @@ pub(crate) async fn handle_websocket(
         // client or inspect room membership. Counters decrement after.
         if let Some(ref handler) = on_disconnect {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-            let _ = state_clone
-                .vm_tx
-                .send(VmWork::WsEvent {
-                    handler_name: handler.clone(),
-                    ctx: WsEventContext {
-                        client_id: client_id_clone.clone(),
-                        event_type: "disconnect".to_string(),
-                        message: String::new(),
-                        is_binary: false,
-                        binary_data: Vec::new(),
-                        path: ws_path_clone.clone(),
-                        params: ws_params_clone.clone(),
-                    },
-                    done_tx: Some(done_tx),
-                })
-                .await;
-            // A stuck disconnect handler must not block slot cleanup.
-            let _ = tokio::time::timeout(WS_EVENT_TIMEOUT, done_rx).await;
+            let vm_tx = state_clone.vm_tx.clone();
+            let work = VmWork::WsEvent {
+                handler_name: handler.clone(),
+                ctx: WsEventContext {
+                    client_id: client_id_clone.clone(),
+                    event_type: "disconnect".to_string(),
+                    message: String::new(),
+                    is_binary: false,
+                    binary_data: Vec::new(),
+                    path: ws_path_clone.clone(),
+                    params: ws_params_clone.clone(),
+                },
+                done_tx: Some(done_tx),
+            };
+            // One deadline covers both enqueue and completion, because
+            // the VM channel is bounded. A stuck disconnect handler or
+            // a full queue must not block slot cleanup below.
+            let _ = tokio::time::timeout(WS_EVENT_TIMEOUT, async move {
+                let _ = vm_tx.send(work).await;
+                let _ = done_rx.await;
+            })
+            .await;
         }
 
         release_ws_slot(&state_clone, &client_id_clone);
-
-        if let Some(client_room_entry) = state_clone.ws_client_rooms.remove(&client_id_clone) {
-            let client_rooms = client_room_entry.1;
-            for room in client_rooms {
-                if let Some(mut members) = state_clone.ws_rooms.get_mut(&room) {
-                    members.remove(&client_id_clone);
-                }
-                // Atomic remove-if-empty.
-                state_clone.ws_rooms.remove_if(&room, |_, v| v.is_empty());
-            }
-        }
+        remove_client_from_rooms(&state_clone, &client_id_clone);
     });
 
     Ok(response)
@@ -866,7 +1005,8 @@ bolt_func!(bolt_ws_close_client, |p| {
             // blocking_send with no timeout for BOTH error kinds; a writer
             // stuck on a dead peer leaked that thread forever. Distinguish
             // Closed (writer already gone, nothing to deliver) from Full
-            // (retry on a helper thread with a hard deadline).
+            // (retry on a helper thread with a hard deadline, then stop
+            // the session tasks if the frame still cannot be queued).
             match tx.try_send(WsOutMessage::Close {
                 code: None,
                 reason: None,
@@ -875,6 +1015,8 @@ bolt_func!(bolt_ws_close_client, |p| {
                 Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
                     let close_tx = tx;
+                    let abort_signals = std::sync::Arc::clone(&server.ws_abort_signals);
+                    let abort_client_id = client_id.to_string();
                     std::thread::spawn(move || {
                         let deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -888,6 +1030,14 @@ bolt_func!(bolt_ws_close_client, |p| {
                                 Err(tokio::sync::mpsc::error::TrySendError::Full(m)) => {
                                     msg = m;
                                     if std::time::Instant::now() >= deadline {
+                                        // The frame still cannot be
+                                        // queued, so stop the session
+                                        // tasks directly. Dropping the
+                                        // frame alone would leave the
+                                        // socket open with no tracked
+                                        // owner, because the reader
+                                        // still holds a channel sender.
+                                        signal_ws_abort(&abort_signals, &abort_client_id);
                                         break;
                                     }
                                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1234,6 +1384,16 @@ bolt_func!(bolt_ws_connection_count, |p| {
 
 /// bolt_ws_message_rate_limit(server, rate) → set per-client WS message rate limit (msgs/sec, 0=disable)
 bolt_func!(bolt_ws_message_rate_limit, |p| {
+    // The limit is copied into AppState at listen time, so changing
+    // it while the server runs would silently have no effect.
+    if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);
@@ -1305,31 +1465,93 @@ bolt_func!(bolt_ws_dropped_count, |p| {
 
 #[cfg(test)]
 mod tests {
-    use super::{HashMap, WsEventContext, WsOutMessage, origin_allowed};
+    use super::{
+        HashMap, SchemeFamily, WsEventContext, WsOutMessage, effective_request_scheme,
+        origin_allowed, remove_client_from_rooms, signal_ws_abort,
+    };
 
     #[test]
     fn test_origin_exact_host_allowed() {
-        assert!(origin_allowed("http://example.com", "example.com"));
-        assert!(origin_allowed("https://example.com", "example.com"));
-        assert!(origin_allowed("ws://example.com", "example.com"));
+        assert!(origin_allowed("http://example.com", "example.com", "http"));
+        assert!(origin_allowed(
+            "https://example.com",
+            "example.com",
+            "https"
+        ));
+        assert!(origin_allowed("ws://example.com", "example.com", "http"));
+        assert!(origin_allowed("wss://example.com", "example.com", "https"));
+    }
+
+    #[test]
+    fn test_origin_cross_scheme_denied() {
+        // A plain origin must not match a secure request and the
+        // reverse must not match either, even when the host is equal.
+        assert!(!origin_allowed(
+            "http://example.com",
+            "example.com",
+            "https"
+        ));
+        assert!(!origin_allowed(
+            "https://example.com",
+            "example.com",
+            "http"
+        ));
+        assert!(!origin_allowed("ws://example.com", "example.com", "https"));
+        assert!(!origin_allowed("wss://example.com", "example.com", "http"));
+        assert!(!origin_allowed(
+            "http://example.com",
+            "example.com:443",
+            "https"
+        ));
+        assert!(!origin_allowed(
+            "https://example.com",
+            "example.com:80",
+            "http"
+        ));
+        assert!(!origin_allowed(
+            "https://example.com",
+            "example.com",
+            "bogus"
+        ));
     }
 
     #[test]
     fn test_origin_subdomain_denied() {
         // Subdomains are no longer implicitly trusted.
-        assert!(!origin_allowed("https://sub.example.com", "example.com"));
-        assert!(!origin_allowed("https://a.b.example.com", "example.com"));
-        assert!(!origin_allowed("https://evil.app.example", "app.example"));
+        assert!(!origin_allowed(
+            "https://sub.example.com",
+            "example.com",
+            "https"
+        ));
+        assert!(!origin_allowed(
+            "https://a.b.example.com",
+            "example.com",
+            "https"
+        ));
+        assert!(!origin_allowed(
+            "https://evil.app.example",
+            "app.example",
+            "https"
+        ));
     }
 
     #[test]
     fn test_origin_wrong_host_denied() {
-        assert!(!origin_allowed("https://attacker.com", "example.com"));
+        assert!(!origin_allowed(
+            "https://attacker.com",
+            "example.com",
+            "https"
+        ));
         assert!(!origin_allowed(
             "https://example.com.attacker.tld",
-            "example.com"
+            "example.com",
+            "https"
         ));
-        assert!(!origin_allowed("https://fakeexample.com", "example.com"));
+        assert!(!origin_allowed(
+            "https://fakeexample.com",
+            "example.com",
+            "https"
+        ));
     }
 
     #[test]
@@ -1338,24 +1560,58 @@ mod tests {
         // same effective authority may cross-origin-connect.
         assert!(origin_allowed(
             "https://example.com:8443",
-            "example.com:8443"
+            "example.com:8443",
+            "https"
         ));
-        assert!(!origin_allowed("https://example.com:8443", "example.com"));
-        assert!(!origin_allowed("https://example.com", "example.com:8443"));
-        // Default ports normalise for the scheme.
-        assert!(origin_allowed("https://example.com", "example.com:443"));
-        assert!(origin_allowed("http://example.com", "example.com:80"));
-        assert!(!origin_allowed("https://example.com", "example.com:80"));
+        assert!(!origin_allowed(
+            "https://example.com:8443",
+            "example.com",
+            "https"
+        ));
+        assert!(!origin_allowed(
+            "https://example.com",
+            "example.com:8443",
+            "https"
+        ));
+        // Default ports normalise for each side scheme.
+        assert!(origin_allowed(
+            "https://example.com",
+            "example.com:443",
+            "https"
+        ));
+        assert!(origin_allowed(
+            "http://example.com",
+            "example.com:80",
+            "http"
+        ));
+        assert!(!origin_allowed(
+            "https://example.com",
+            "example.com:80",
+            "https"
+        ));
+        assert!(!origin_allowed(
+            "http://example.com",
+            "example.com:443",
+            "http"
+        ));
         // IPv6 literals keep their brackets and port semantics.
-        assert!(origin_allowed("http://[::1]:8080", "[::1]:8080"));
-        assert!(!origin_allowed("http://[::1]:8080", "[::1]"));
-        assert!(!origin_allowed("http://[::2]:8080", "[::1]:8080"));
+        assert!(origin_allowed("http://[::1]:8080", "[::1]:8080", "http"));
+        assert!(!origin_allowed("http://[::1]:8080", "[::1]", "http"));
+        assert!(!origin_allowed("http://[::2]:8080", "[::1]:8080", "http"));
     }
 
     #[test]
     fn test_origin_case_insensitive() {
-        assert!(origin_allowed("https://EXAMPLE.COM", "example.com"));
-        assert!(!origin_allowed("https://SUB.Example.com", "example.com"));
+        assert!(origin_allowed(
+            "https://EXAMPLE.COM",
+            "example.com",
+            "https"
+        ));
+        assert!(!origin_allowed(
+            "https://SUB.Example.com",
+            "example.com",
+            "https"
+        ));
     }
 
     #[test]
@@ -1363,16 +1619,145 @@ mod tests {
         // Userinfo must not confuse the authority split.
         assert!(!origin_allowed(
             "https://example.com:443@attacker.com",
-            "example.com"
+            "example.com",
+            "https"
         ));
-        assert!(!origin_allowed("https://user@example.com", "example.com"));
+        assert!(!origin_allowed(
+            "https://user@example.com",
+            "example.com",
+            "https"
+        ));
     }
 
     #[test]
     fn test_origin_empty_host_fails_closed() {
         // Empty Host must not allow arbitrary origins.
-        assert!(!origin_allowed("https://attacker.com", ""));
-        assert!(!origin_allowed("", "example.com"));
+        assert!(!origin_allowed("https://attacker.com", "", "https"));
+        assert!(!origin_allowed("", "example.com", "http"));
+    }
+
+    #[test]
+    fn test_effective_request_scheme_trusts_only_proxy_peers() {
+        let proxy_networks: Vec<ipnetwork::IpNetwork> =
+            vec!["10.0.0.0/8".parse().expect("literal network parses")];
+        // Trusted peer: the forwarded proto wins over local TLS state.
+        assert_eq!(
+            effective_request_scheme(
+                "10.0.0.1",
+                Some("https"),
+                &proxy_networks,
+                SchemeFamily::Plain
+            ),
+            "https"
+        );
+        assert_eq!(
+            effective_request_scheme(
+                "10.0.0.1",
+                Some("http, https"),
+                &proxy_networks,
+                SchemeFamily::Secure
+            ),
+            "http"
+        );
+        assert_eq!(
+            effective_request_scheme(
+                "10.0.0.1",
+                Some("wss"),
+                &proxy_networks,
+                SchemeFamily::Plain
+            ),
+            "https"
+        );
+        // Untrusted peer: the header is ignored.
+        assert_eq!(
+            effective_request_scheme(
+                "8.8.8.8",
+                Some("https"),
+                &proxy_networks,
+                SchemeFamily::Plain
+            ),
+            "http"
+        );
+        assert_eq!(
+            effective_request_scheme(
+                "8.8.8.8",
+                Some("http"),
+                &proxy_networks,
+                SchemeFamily::Secure
+            ),
+            "https"
+        );
+        // Missing or unknown values fall back to local TLS state.
+        assert_eq!(
+            effective_request_scheme("10.0.0.1", None, &proxy_networks, SchemeFamily::Secure),
+            "https"
+        );
+        assert_eq!(
+            effective_request_scheme(
+                "10.0.0.1",
+                Some("bogus"),
+                &proxy_networks,
+                SchemeFamily::Plain
+            ),
+            "http"
+        );
+        assert_eq!(
+            effective_request_scheme("", None, &[], SchemeFamily::Plain),
+            "http"
+        );
+    }
+
+    #[test]
+    fn test_remove_client_from_rooms_cleans_membership() {
+        let state = crate::server::test_support::build_test_app_state();
+        state
+            .ws_rooms
+            .entry("room-a".to_string())
+            .or_default()
+            .insert("c1".to_string());
+        state
+            .ws_rooms
+            .entry("room-a".to_string())
+            .or_default()
+            .insert("c2".to_string());
+        state
+            .ws_rooms
+            .entry("room-b".to_string())
+            .or_default()
+            .insert("c1".to_string());
+        state
+            .ws_client_rooms
+            .entry("c1".to_string())
+            .or_default()
+            .insert("room-a".to_string());
+        state
+            .ws_client_rooms
+            .entry("c1".to_string())
+            .or_default()
+            .insert("room-b".to_string());
+
+        remove_client_from_rooms(&state, "c1");
+
+        assert!(state.ws_client_rooms.get("c1").is_none());
+        let room_a = state.ws_rooms.get("room-a").expect("room-a remains");
+        assert!(!room_a.contains("c1"));
+        assert!(room_a.contains("c2"));
+        drop(room_a);
+        assert!(state.ws_rooms.get("room-b").is_none());
+        // A second call is a no-op.
+        remove_client_from_rooms(&state, "c1");
+        assert!(state.ws_rooms.get("room-a").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_signal_ws_abort_wakes_subscribers() {
+        let signals: dashmap::DashMap<String, tokio::sync::broadcast::Sender<()>> =
+            dashmap::DashMap::new();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(1);
+        signals.insert("c1".to_string(), tx);
+        assert!(signal_ws_abort(&signals, "c1"));
+        assert!(rx.recv().await.is_ok());
+        assert!(!signal_ws_abort(&signals, "missing"));
     }
 
     #[test]

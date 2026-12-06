@@ -213,6 +213,120 @@ fn has_multiple_hard_links(file: &std::fs::File) -> std::io::Result<bool> {
     Ok(info.nNumberOfLinks > 1)
 }
 
+/// Open one path component relative to an open directory descriptor,
+/// passing a creation mode for `openat`.
+///
+/// The caller passes flags that include `O_NOFOLLOW`, so a symlink at
+/// this component makes the open fail instead of being followed. When
+/// the flags include `O_CREAT` the kernel needs a mode; without
+/// creation flags the mode is ignored, so one helper serves both the
+/// directory walk and the final file creation.
+#[cfg(unix)]
+fn openat_nofollow_mode(
+    dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::OsStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let c_name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: c_name is a valid NUL-terminated string that lives for
+    // the whole call, dir_fd is an open directory descriptor owned by
+    // the caller, and mode is the permission bits used only when
+    // flags requests creation.
+    let fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is a fresh descriptor just returned by openat and is
+    // not owned by anyone else, so wrapping it in a File is sound.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Write `data` inside the working directory without following any
+/// symlink in the path.
+///
+/// The caller canonicalizes the working directory and the parent
+/// directory and checks that the parent stays inside the working
+/// directory. That check alone resolves the path once; an ancestor
+/// directory swapped for a symlink afterwards would redirect a
+/// second resolution by name outside the working directory. This
+/// function opens the canonical working directory once and walks
+/// each parent component relative to the open directory handles
+/// with `O_NOFOLLOW`, then creates the file relative to the final
+/// directory handle. A swapped ancestor is refused by the kernel
+/// instead of followed, and the file that gets written is the file
+/// that was opened. A target with multiple hard links is refused
+/// before truncation, because writing through it could mutate a
+/// name outside the working directory.
+#[cfg(unix)]
+fn write_upload_confined(
+    canonical_cwd: &std::path::Path,
+    canonical_parent: &std::path::Path,
+    file_name: &std::ffi::OsStr,
+    data: &[u8],
+) -> Result<(), UploadWriteError> {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
+    let rel_parent = canonical_parent
+        .strip_prefix(canonical_cwd)
+        .map_err(|_| UploadWriteError::Io)?;
+    let mut components = Vec::new();
+    for component in rel_parent.components() {
+        match component {
+            std::path::Component::Normal(part) => components.push(part.to_os_string()),
+            std::path::Component::CurDir => {}
+            _ => return Err(UploadWriteError::Io),
+        }
+    }
+    let base = std::fs::File::open(canonical_cwd).map_err(|_| UploadWriteError::Io)?;
+    let mut current: Option<std::fs::File> = None;
+    for component in &components {
+        let parent_fd = match &current {
+            Some(dir) => dir.as_raw_fd(),
+            None => base.as_raw_fd(),
+        };
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY;
+        let dir = openat_nofollow_mode(parent_fd, component, flags, 0).map_err(|e| {
+            // A symlink opened with O_DIRECTORY reports ENOTDIR on
+            // Linux instead of ELOOP. Both mean the component is not
+            // a real directory the walk may descend into, so both
+            // refuse as a symlink escape.
+            if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+                UploadWriteError::Symlink
+            } else {
+                UploadWriteError::Io
+            }
+        })?;
+        current = Some(dir);
+    }
+    let parent_fd = match &current {
+        Some(dir) => dir.as_raw_fd(),
+        None => base.as_raw_fd(),
+    };
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut file = openat_nofollow_mode(parent_fd, file_name, flags, 0o666).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            UploadWriteError::Symlink
+        } else {
+            UploadWriteError::Io
+        }
+    })?;
+    // A hard link shares this inode with a name that may be outside
+    // the working directory. Refuse before writing through it.
+    let metadata = file.metadata().map_err(|_| UploadWriteError::Io)?;
+    if metadata.nlink() > 1 {
+        return Err(UploadWriteError::HardLink);
+    }
+    file.set_len(0).map_err(|_| UploadWriteError::Io)?;
+    file.write_all(data).map_err(|_| UploadWriteError::Io)
+}
+
 /// Write `data` to `target`, refusing to follow a symlink at the target.
 ///
 /// The parent directory is canonicalized and confined by the caller, but
@@ -223,6 +337,14 @@ fn has_multiple_hard_links(file: &std::fs::File) -> std::io::Result<bool> {
 /// time, so a symlink swapped in after the check is still refused
 /// instead of followed. On Windows the opened file is checked for
 /// being a reparse point before any bytes are written.
+///
+/// On Windows there is no handle-relative path walk here, so the
+/// working directory tree must not be writable by untrusted users:
+/// an ancestor directory swapped for a reparse point between the
+/// confinement check and the open could otherwise redirect the
+/// write. Unix uses the anchored walk in `write_upload_confined`
+/// instead of this by-name open.
+#[cfg(any(not(unix), test))]
 fn write_upload(target: &std::path::Path, data: &[u8]) -> Result<(), UploadWriteError> {
     use std::io::Write;
     if target
@@ -289,6 +411,48 @@ fn write_upload(target: &std::path::Path, data: &[u8]) -> Result<(), UploadWrite
     file.write_all(data).map_err(|_| UploadWriteError::Io)
 }
 
+/// Validate a save destination before any filesystem access.
+///
+/// Returns the Ring error message to report. A destination that ends
+/// in a separator names a directory, not a file, but path parsing
+/// still yields the last component as a file name, so without this
+/// check `dir/` would silently overwrite the file `dir`. A trailing
+/// `/.` names the directory itself the same way and is refused too.
+fn validate_save_path(path: &str) -> Result<(), &'static str> {
+    if path.as_bytes().contains(&0) {
+        return Err("Invalid path: NUL byte detected");
+    }
+    if path.ends_with('/') {
+        return Err("Invalid path: trailing separator not allowed");
+    }
+    #[cfg(windows)]
+    if path.ends_with('\\') {
+        return Err("Invalid path: trailing separator not allowed");
+    }
+    if path == "." || path.ends_with("/.") {
+        return Err("Invalid path: no file name");
+    }
+    #[cfg(windows)]
+    if path.ends_with("\\.") {
+        return Err("Invalid path: no file name");
+    }
+    for component in std::path::Path::new(path).components() {
+        match component {
+            std::path::Component::ParentDir => {
+                return Err("Invalid path: path traversal detected");
+            }
+            std::path::Component::RootDir => {
+                return Err("Invalid path: absolute paths not allowed");
+            }
+            std::path::Component::Prefix(_) => {
+                return Err("Invalid path: path prefix not allowed");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// bolt_req_file_save(server, index, path) → 1 on success
 bolt_func!(bolt_req_file_save, |p| {
     ring_check_paracount!(p, 3);
@@ -312,31 +476,13 @@ bolt_func!(bolt_req_file_save, |p| {
     let index = (idx_raw as usize) - 1;
     let path = ring_get_string!(p, 3);
 
-    // Prevent path traversal and absolute paths
-    let path_obj = std::path::Path::new(path);
-    for component in path_obj.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                ring_error!(p, "Invalid path: path traversal detected");
-                return;
-            }
-            std::path::Component::RootDir => {
-                ring_error!(p, "Invalid path: absolute paths not allowed");
-                return;
-            }
-            std::path::Component::Prefix(_) => {
-                ring_error!(p, "Invalid path: path prefix not allowed");
-                return;
-            }
-            _ => {}
-        }
-    }
-
-    // Reject NUL bytes in path
-    if path.as_bytes().contains(&0) {
-        ring_error!(p, "Invalid path: NUL byte detected");
+    // Prevent path traversal, absolute paths, NUL bytes, and
+    // directory-style destinations ending in a separator.
+    if let Err(message) = validate_save_path(path) {
+        ring_error!(p, message);
         return;
     }
+    let path_obj = std::path::Path::new(path);
 
     // Component checks alone do not stop a symlink inside
     // the working directory from pointing outside it. Canonicalize the
@@ -370,6 +516,7 @@ bolt_func!(bolt_req_file_save, |p| {
         ring_error!(p, "Invalid path: escapes the working directory");
         return;
     }
+    #[cfg(not(unix))]
     let target = canonical_parent.join(file_name);
 
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
@@ -389,7 +536,11 @@ bolt_func!(bolt_req_file_save, |p| {
     };
     // The server reference and request lock are gone before
     // ring_error! can re-enter user bytecode.
-    match write_upload(&target, &data) {
+    #[cfg(unix)]
+    let write_result = write_upload_confined(&canonical_cwd, &canonical_parent, file_name, &data);
+    #[cfg(not(unix))]
+    let write_result = write_upload(&target, &data);
+    match write_result {
         Ok(()) => ring_ret_number!(p, 1.0),
         Err(UploadWriteError::Symlink) => {
             ring_error!(p, "Invalid path: target is a symlink");
@@ -530,6 +681,210 @@ mod tests {
             "outside file must never be written through the symlink"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_upload_confined_plain_and_nested() {
+        let dir = std::env::temp_dir().join(format!("bolt-upload-confined-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let canonical_cwd = dir.canonicalize().unwrap();
+        let canonical_sub = dir.join("sub").canonicalize().unwrap();
+
+        // A bare file name writes directly inside the working directory.
+        assert!(
+            write_upload_confined(
+                &canonical_cwd,
+                &canonical_cwd,
+                std::ffi::OsStr::new("plain.txt"),
+                b"hello"
+            )
+            .is_ok()
+        );
+        assert_eq!(std::fs::read(dir.join("plain.txt")).unwrap(), b"hello");
+        // A nested parent writes inside the nested directory.
+        assert!(
+            write_upload_confined(
+                &canonical_cwd,
+                &canonical_sub,
+                std::ffi::OsStr::new("nested.txt"),
+                b"nested"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            std::fs::read(dir.join("sub").join("nested.txt")).unwrap(),
+            b"nested"
+        );
+        // Overwrite of a regular file still works.
+        assert!(
+            write_upload_confined(
+                &canonical_cwd,
+                &canonical_sub,
+                std::ffi::OsStr::new("nested.txt"),
+                b"again"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            std::fs::read(dir.join("sub").join("nested.txt")).unwrap(),
+            b"again"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_upload_confined_refuses_ancestor_symlink() {
+        let dir =
+            std::env::temp_dir().join(format!("bolt-upload-ancestor-{}", std::process::id()));
+        let outside = dir.join("outside");
+        let base_dir = dir.join("base");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(base_dir.join("sub")).unwrap();
+        std::fs::write(outside.join("target.txt"), b"original").unwrap();
+        let canonical_cwd = base_dir.canonicalize().unwrap();
+        let canonical_parent = base_dir.join("sub").canonicalize().unwrap();
+
+        // Swap the ancestor directory for a symlink to the outside
+        // directory after the confinement check has resolved it. A
+        // by-name open would follow the symlink and overwrite the
+        // outside file; the anchored walk must refuse instead.
+        std::fs::remove_dir_all(base_dir.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, base_dir.join("sub")).unwrap();
+        assert!(matches!(
+            write_upload_confined(
+                &canonical_cwd,
+                &canonical_parent,
+                std::ffi::OsStr::new("target.txt"),
+                b"pwned"
+            ),
+            Err(UploadWriteError::Symlink)
+        ));
+        assert_eq!(
+            std::fs::read(outside.join("target.txt")).unwrap(),
+            b"original",
+            "outside file must never be written through the ancestor symlink"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_upload_confined_swap_race_never_escapes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir =
+            std::env::temp_dir().join(format!("bolt-upload-ancestor-race-{}", std::process::id()));
+        let outside = dir.join("outside");
+        let base_dir = dir.join("base");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(base_dir.join("sub")).unwrap();
+        std::fs::write(outside.join("target.txt"), b"original").unwrap();
+        let canonical_cwd = base_dir.canonicalize().unwrap();
+        let canonical_parent = base_dir.join("sub").canonicalize().unwrap();
+
+        // Deterministic checks before the race starts: the real
+        // directory accepts the write, and a symlinked ancestor is
+        // refused. (Asserting these during the race would depend on
+        // thread scheduling; the race below only asserts no escape.)
+        assert!(
+            write_upload_confined(
+                &canonical_cwd,
+                &canonical_parent,
+                std::ffi::OsStr::new("target.txt"),
+                b"inside"
+            )
+            .is_ok()
+        );
+        std::fs::remove_dir_all(base_dir.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, base_dir.join("sub")).unwrap();
+        assert!(matches!(
+            write_upload_confined(
+                &canonical_cwd,
+                &canonical_parent,
+                std::ffi::OsStr::new("target.txt"),
+                b"pwned"
+            ),
+            Err(UploadWriteError::Symlink)
+        ));
+        std::fs::remove_file(base_dir.join("sub")).unwrap();
+        std::fs::create_dir_all(base_dir.join("sub")).unwrap();
+
+        // Swap the ancestor between a real directory and a symlink to
+        // the outside directory as fast as possible while writes run
+        // below.
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let stop = Arc::clone(&stop);
+            let sub = base_dir.join("sub");
+            let outside = outside.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::remove_dir_all(&sub);
+                    let _ = std::fs::create_dir_all(&sub);
+                    let _ = std::fs::remove_dir_all(&sub);
+                    let _ = std::os::unix::fs::symlink(&outside, &sub);
+                }
+            })
+        };
+
+        // During the race only the security property is asserted:
+        // a write may land inside the real directory or be refused,
+        // but the outside file must never change (checked below).
+        for _ in 0..2000 {
+            let _ = write_upload_confined(
+                &canonical_cwd,
+                &canonical_parent,
+                std::ffi::OsStr::new("target.txt"),
+                b"pwned",
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+
+        assert_eq!(
+            std::fs::read(outside.join("target.txt")).unwrap(),
+            b"original",
+            "outside file must never be written through the ancestor symlink"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_validate_save_path_rejects_trailing_separator() {
+        // A destination ending in a separator names a directory, but
+        // path parsing still yields a file name, so it must be
+        // refused instead of overwriting that file.
+        for bad in ["dir/", "dir/sub/", "./uploads/", "/"] {
+            assert_eq!(
+                validate_save_path(bad),
+                Err("Invalid path: trailing separator not allowed"),
+                "{bad:?} must be refused"
+            );
+        }
+        // A trailing "/." names the directory itself the same way.
+        assert!(validate_save_path("dir/.").is_err());
+        assert!(validate_save_path(".").is_err());
+        // Plain file destinations still pass.
+        for good in ["file.txt", "dir/file.txt", "./uploads/file.txt"] {
+            assert!(validate_save_path(good).is_ok(), "{good:?} must pass");
+        }
+        // Existing refusals keep their messages.
+        assert_eq!(
+            validate_save_path("../escape.txt"),
+            Err("Invalid path: path traversal detected")
+        );
+        assert_eq!(
+            validate_save_path("/abs.txt"),
+            Err("Invalid path: absolute paths not allowed")
+        );
+        assert_eq!(
+            validate_save_path("a\0b"),
+            Err("Invalid path: NUL byte detected")
+        );
     }
 
     #[test]

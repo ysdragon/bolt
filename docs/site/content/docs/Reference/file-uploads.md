@@ -48,7 +48,7 @@ f = $bolt.file(1)
 $bolt.fileSave(1, "./uploads/" + f[:name])
 ```
 
-**Security contract:** path traversal (`..`) and absolute paths are rejected. The parent directory is canonicalized and confined, and a symlink at the target path is refused at open time (`O_NOFOLLOW` on Unix, reparse-point check on Windows), so a symlink swapped in between the path check and the open is still refused instead of followed. Residual: a hard link to an outside file is still writable; that requires local write access to the upload directory.
+**Security contract:** path traversal (`..`) and absolute paths are rejected. The parent directory is canonicalized and confined to the working directory. On Unix the write is anchored to an open handle on the working directory and each parent component is opened relative to that handle without following symlinks, so an ancestor directory swapped for a symlink after the confinement check is refused instead of followed. On Windows the target is opened without following it and checked for being a reparse point before any bytes are written; because there is no handle-relative path walk on Windows, the working directory tree must not be writable by untrusted users. Targets with multiple hard links are also refused before truncation or writing.
 
 **Example: Handle file upload**
 ```ring

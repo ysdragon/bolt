@@ -57,6 +57,7 @@ _MODULE_PORTS = {
     "test_callback_panic": 8844,
     "test_route_schemas": 8845,
     "test_cron": 8846,
+    "test_error_abort": 8847,
 }
 
 

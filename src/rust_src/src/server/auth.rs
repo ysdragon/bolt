@@ -241,9 +241,13 @@ bolt_func!(bolt_csrf_token, |p| {
         };
         // Presence is not validity - an unverifiable cookie
         // must be treated as absent so a fresh, signed cookie is issued
-        // for the current session id.
-        let raw = crate::server::cookie_value(&cookie_header, "__Host-BOLTSESSION")
-            .or_else(|| crate::server::cookie_value(&cookie_header, "BOLTSESSION"));
+        // for the current session id. Only the name for the active
+        // cookie mode is read, matching the request pipeline.
+        let secure_mode = server.tls.enabled || server.config.force_secure_cookies;
+        let raw = crate::server::cookie_value(
+            &cookie_header,
+            crate::server::session_cookie_name(secure_mode),
+        );
         let has_session_cookie = match raw {
             Some(signed) => {
                 crate::server::sessions::verify_session_id(&signed, &server.session_secret)
@@ -259,12 +263,11 @@ bolt_func!(bolt_csrf_token, |p| {
                 ring_ret_string!(p, "");
                 return;
             };
-            let (cookie_name, secure_flag) =
-                if server.tls.enabled || server.config.force_secure_cookies {
-                    ("__Host-BOLTSESSION", "; Secure")
-                } else {
-                    ("BOLTSESSION", "")
-                };
+            let (cookie_name, secure_flag) = if secure_mode {
+                ("__Host-BOLTSESSION", "; Secure")
+            } else {
+                ("BOLTSESSION", "")
+            };
             let cookie_val =
                 format!("{cookie_name}={signed_id}; Path=/; HttpOnly; SameSite=Lax{secure_flag}");
             let mut response = server.current_response.lock();

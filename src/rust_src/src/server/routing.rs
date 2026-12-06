@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use super::{
     AppState, HttpServer, SseRouteDefinition, StaticRoute, WsRouteDefinition, check_openapi_ip,
-    compile_json_schema, handle_request, is_ip_allowed, resolve_client_ip,
+    compile_json_schema, handle_request, is_ip_allowed, parse_client_ip, resolve_client_ip,
 };
 use crate::HTTP_SERVER_TYPE;
 
@@ -484,6 +484,30 @@ fn is_catch_all_path(path: &str) -> bool {
         .is_some_and(|seg| seg.starts_with('{') && seg.ends_with(":.*}"))
 }
 
+/// True when the path can shadow a framework endpoint and must be
+/// registered after those endpoints, but before true catch-alls.
+///
+/// Any path whose first segment is a parameter or wildcard (starts
+/// with `{`) can match `/docs` or `/openapi.json` as a single
+/// segment, including regex segments such as `/{id:\d+}`. The check
+/// is deliberately conservative: it does not try to prove that a
+/// regex cannot match the framework names. Exact `/docs` and
+/// `/openapi.json` user paths collide directly, and user paths
+/// under `/docs/` collide with the docs UI mount. True catch-alls
+/// are excluded here because they form the last tier.
+fn is_deferred_path(path: &str) -> bool {
+    if is_catch_all_path(path) {
+        return false;
+    }
+    if path == "/docs" || path == "/openapi.json" || path.starts_with("/docs/") {
+        return true;
+    }
+    path.trim_start_matches('/')
+        .split('/')
+        .next()
+        .is_some_and(|seg| seg.starts_with('{'))
+}
+
 /// Register a single HTTP route on the app for the given method.
 fn register_http_route<T>(
     mut app: actix_web::App<T>,
@@ -635,9 +659,10 @@ where
 /// Register all user routes plus framework endpoints on the app.
 ///
 /// Registration order matters: actix matches routes in registration order,
-/// so catch-all routes (`/*`, `/*name`) are registered last to prevent them
-/// from shadowing framework endpoints (`OpenAPI` spec, docs UI) and static
-/// file mounts.
+/// so routes that can shadow framework endpoints are registered after
+/// them. First-segment parameter routes and exact framework-colliding
+/// paths form a deferred tier, and catch-all routes (`/*`, `/*name`) are
+/// registered last.
 #[expect(
     clippy::too_many_lines,
     reason = "route registration is kept in one place so ordering guarantees are visible"
@@ -664,10 +689,13 @@ where
         >,
 {
     let mut catch_all_routes: Vec<(&RouteDefinition, &Arc<RouteMeta>)> = Vec::new();
+    let mut deferred_routes: Vec<(&RouteDefinition, &Arc<RouteMeta>)> = Vec::new();
     let mut normal_routes: Vec<(&RouteDefinition, &Arc<RouteMeta>)> = Vec::new();
     for (route, meta) in routes.iter().zip(route_metas) {
         if is_catch_all_path(&route.path) {
             catch_all_routes.push((route, meta));
+        } else if is_deferred_path(&route.path) {
+            deferred_routes.push((route, meta));
         } else {
             normal_routes.push((route, meta));
         }
@@ -678,20 +706,30 @@ where
     }
 
     let mut catch_all_ws: Vec<&WsRouteDefinition> = Vec::new();
+    let mut deferred_ws: Vec<&WsRouteDefinition> = Vec::new();
     for ws_route in ws_routes {
         let path = convert_path_params(&ws_route.path);
         if is_catch_all_path(&path) {
             catch_all_ws.push(ws_route);
             continue;
         }
+        if is_deferred_path(&path) {
+            deferred_ws.push(ws_route);
+            continue;
+        }
         app = register_ws_route(app, &path, ws_route);
     }
 
     let mut catch_all_sse: Vec<&SseRouteDefinition> = Vec::new();
+    let mut deferred_sse: Vec<&SseRouteDefinition> = Vec::new();
     for sse_route in sse_routes {
         let path = convert_path_params(&sse_route.path);
         if is_catch_all_path(&path) {
             catch_all_sse.push(sse_route);
+            continue;
+        }
+        if is_deferred_path(&path) {
+            deferred_sse.push(sse_route);
             continue;
         }
         app = register_sse_route(app, &path);
@@ -705,7 +743,13 @@ where
         // The raw Files service bypassed IP allow/deny lists.
         // Guarded handler keeps the canonicalized path filter, index_file
         // and dotfile-hiding semantics, and answers GET + HEAD.
-        let mount = format!("{url_path}/{{bolt_static_path:.*}}");
+        // A root mount needs the single-slash form: joining "/" with
+        // "/{...}" would produce a double slash that matches nothing.
+        let mount = if url_path == "/" {
+            "/{bolt_static_path:.*}".to_string()
+        } else {
+            format!("{url_path}/{{bolt_static_path:.*}}")
+        };
         // Move (not clone) into the handler captures: neither value is
         // used again in this iteration (clippy redundant_clone).
         let dir_for_handler = dir_path;
@@ -719,13 +763,10 @@ where
                     .map(|a| a.ip().to_string())
                     .unwrap_or_default();
                 let ip_str = resolve_client_ip(&peer, req.headers(), &state.proxy_networks);
-                // Fail closed like check_openapi_ip. The
-                // old `if let Ok(ip) = parse` shape skipped the check
-                // entirely when the address did not parse (peer_addr
-                // defaults to "", which never parses).
-                let parsed_ip = ip_str
-                    .parse::<std::net::IpAddr>()
-                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                // Fail closed like check_openapi_ip: an unparseable
+                // address (peer_addr defaults to "") must still be
+                // checked instead of skipping the allow lists.
+                let parsed_ip = parse_client_ip(&ip_str);
                 if !is_ip_allowed(parsed_ip, &state.ip_whitelist, &state.ip_blacklist) {
                     return HttpResponse::Forbidden().body("Forbidden");
                 }
@@ -808,6 +849,23 @@ where
         app = app.service(
             utoipa_swagger_ui::SwaggerUi::new("/docs/{_:.*}").url("/openapi.json", spec_parsed),
         );
+    }
+
+    // Deferred routes are registered after framework endpoints so
+    // they cannot shadow them, but before true catch-alls so a
+    // specific parameter route still wins over a wildcard.
+    for (route, meta) in deferred_routes {
+        app = register_http_route(app, &route.method, &route.path, Arc::clone(meta));
+    }
+
+    for ws_route in deferred_ws {
+        let path = convert_path_params(&ws_route.path);
+        app = register_ws_route(app, &path, ws_route);
+    }
+
+    for sse_route in deferred_sse {
+        let path = convert_path_params(&sse_route.path);
+        app = register_sse_route(app, &path);
     }
 
     // Catch-all routes are registered last so they do not shadow
@@ -972,6 +1030,37 @@ mod tests {
         assert!(!is_catch_all_path("/users"));
         assert!(!is_catch_all_path("/users/{id}"));
         assert!(!is_catch_all_path(""));
+    }
+
+    #[test]
+    fn test_is_deferred_path_first_segment_param() {
+        assert!(is_deferred_path("/{id}"));
+        assert!(is_deferred_path("/{id}/posts"));
+        assert!(is_deferred_path("/{id:\\d+}"));
+        assert!(is_deferred_path("/{id:\\d{2}}"));
+    }
+
+    #[test]
+    fn test_is_deferred_path_framework_collisions() {
+        assert!(is_deferred_path("/docs"));
+        assert!(is_deferred_path("/openapi.json"));
+        assert!(is_deferred_path("/docs/guide"));
+        assert!(is_deferred_path("/docs/"));
+    }
+
+    #[test]
+    fn test_is_deferred_path_excludes_catch_alls_and_plain() {
+        // True catch-alls form the last tier, not the deferred tier.
+        assert!(!is_deferred_path("/{_:.*}"));
+        assert!(!is_deferred_path("/{path:.*}"));
+        // Plain paths and static-first paths cannot shadow the
+        // single-segment framework endpoints.
+        assert!(!is_deferred_path("/"));
+        assert!(!is_deferred_path("/users"));
+        assert!(!is_deferred_path("/users/{id}"));
+        assert!(!is_deferred_path("/files/{path:.*}"));
+        assert!(!is_deferred_path("/docsfoo"));
+        assert!(!is_deferred_path(""));
     }
 
     #[test]
@@ -1902,6 +1991,47 @@ mod tests {
             errors.iter().any(|e| e.contains("too many")),
             "cap failure must say why: {errors:?}"
         );
+    }
+
+    #[actix_web::test]
+    async fn test_root_static_mount_serves_files() {
+        use super::super::test_support::build_test_app_state;
+        use actix_web::App;
+
+        let dir = std::env::temp_dir().join(format!("bolt-root-static-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file.txt"), "hello").unwrap();
+        std::fs::write(dir.join("index.html"), "index").unwrap();
+
+        let static_routes = vec![StaticRoute {
+            url_path: "/".into(),
+            dir_path: dir.to_string_lossy().into_owned(),
+        }];
+        let state_data = web::Data::new(build_test_app_state());
+        let app = aw_test::init_service(build_route_app(
+            App::new().app_data(state_data),
+            &[],
+            &[],
+            &[],
+            &[],
+            &static_routes,
+            &None,
+        ))
+        .await;
+
+        let req = aw_test::TestRequest::get().uri("/file.txt").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "root mount must serve files");
+        let body = aw_test::read_body(resp).await;
+        assert_eq!(body, "hello");
+
+        let req = aw_test::TestRequest::get().uri("/").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "root mount must serve the index");
+        let body = aw_test::read_body(resp).await;
+        assert_eq!(body, "index");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

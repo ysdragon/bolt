@@ -96,6 +96,58 @@ unsafe impl Send for VmWork {}
 /// allows slowloris connections to pin workers indefinitely.
 const MAX_CLIENT_REQUEST_TIMEOUT_MS: u64 = 60_000;
 
+/// Capacity of the VM work channel, and the most items one VM loop
+/// iteration may receive before dispatching. Each receive frees a
+/// channel slot that actix workers can refill at once, so an
+/// unbounded drain under load would grow the batch without ever
+/// dispatching it. Capping receives at the channel capacity bounds
+/// one batch to what the channel can hold.
+const VM_DRAIN_CAP: usize = 256;
+
+/// Collect one batch of VM work: HTTP items form the batch, WebSocket
+/// and job items wait in `ws_backlog` for their per-iteration budget.
+/// Blocks for the first item only when the backlog is empty, then
+/// drains without blocking up to [`VM_DRAIN_CAP`] receives in total.
+/// Returns `None` when the channel is closed and nothing was
+/// collected. The boolean reports a shutdown signal: draining stops
+/// there, the caller still dispatches what was collected, and then
+/// exits its loop.
+fn collect_vm_work(
+    vm_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
+    ws_backlog: &mut VecDeque<VmWork>,
+) -> Option<(Vec<VmWork>, bool)> {
+    let mut http_batch: Vec<VmWork> = Vec::new();
+    let mut received = 0usize;
+
+    if ws_backlog.is_empty() {
+        match vm_rx.blocking_recv() {
+            Some(VmWork::Shutdown) => return Some((http_batch, true)),
+            Some(http @ VmWork::Http { .. }) => http_batch.push(http),
+            Some(ws @ VmWork::WsEvent { .. }) => ws_backlog.push_back(ws),
+            Some(job @ VmWork::Job { .. }) => ws_backlog.push_back(job),
+            None => return None,
+        }
+        received = 1;
+    }
+
+    let mut shutdown = false;
+    while received < VM_DRAIN_CAP {
+        match vm_rx.try_recv() {
+            Ok(VmWork::Shutdown) => {
+                shutdown = true;
+                break;
+            }
+            Ok(http @ VmWork::Http { .. }) => http_batch.push(http),
+            Ok(ws @ VmWork::WsEvent { .. }) => ws_backlog.push_back(ws),
+            Ok(job @ VmWork::Job { .. }) => ws_backlog.push_back(job),
+            Err(_) => break,
+        }
+        received += 1;
+    }
+
+    Some((http_batch, shutdown))
+}
+
 fn client_request_timeout_ms(request_timeout_ms: u64) -> u64 {
     request_timeout_ms.min(MAX_CLIENT_REQUEST_TIMEOUT_MS)
 }
@@ -174,6 +226,15 @@ bolt_func!(bolt_listen, |p| {
     }
     let port = port_f as u16;
 
+    // A listen started from a callback on the VM thread would try to
+    // join the very thread it runs on. Reject any listen while a VM
+    // thread owns the VM, even on a different idle server object,
+    // before the per-server check below.
+    if listen_in_progress() {
+        ring_error!(p, "bolt_listen: a server is already running");
+        return;
+    }
+
     // A second bolt_listen while one is active would spawn another VM
     // thread sharing the same VM. Reject it explicitly.
     // Read through a shared ref so no &mut alias is live across ring_error!
@@ -199,8 +260,61 @@ bolt_func!(bolt_listen, |p| {
         );
     }
 
+    // Snapshot every value the server task needs while the mutable
+    // borrow is live, then drop the borrow before the runtime starts.
+    // Ring callbacks on the VM thread read the server through the raw
+    // pointer, so no mutable alias may span the server run.
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
-    let start_failed = unsafe {
+    let (
+        host,
+        routes,
+        ws_routes,
+        sse_routes,
+        static_routes,
+        before_handlers,
+        after_handlers,
+        cors,
+        compression,
+        tls,
+        ws_broadcast_tx,
+        ws_clients,
+        ws_abort_signals,
+        ws_rooms,
+        ws_client_rooms,
+        ws_event,
+        error_handler,
+        sse_broadcast_channels,
+        server_shutdown_rx,
+        vm,
+        current_request,
+        current_response,
+        running,
+        openapi_spec,
+        body_size_limit,
+        ws_connection_count,
+        ws_per_ip_count,
+        ws_client_ips,
+        ws_max_connections,
+        ws_max_per_ip,
+        ws_message_rate_limit,
+        ws_event_aborted,
+        ws_dropped_count,
+        sse_subscriber_counts,
+        sse_max_subscribers,
+        job_registry,
+        job_registry_for_cancel,
+        ip_whitelist,
+        ip_blacklist,
+        request_timeout_ms,
+        proxy_whitelist,
+        session_secret,
+        csrf_secret,
+        csrf_auto_verify,
+        max_multipart_fields,
+        max_multipart_field_size,
+        request_id_uuid,
+        force_secure_cookies,
+    ) = unsafe {
         let server = &mut *ptr.cast::<HttpServer>();
         server.port = port;
         *server.running.lock() = true;
@@ -220,6 +334,7 @@ bolt_func!(bolt_listen, |p| {
         let tls = server.tls.clone();
         let ws_broadcast_tx = server.ws_broadcast_tx.clone();
         let ws_clients = Arc::clone(&server.ws_clients);
+        let ws_abort_signals = Arc::clone(&server.ws_abort_signals);
         let ws_rooms = Arc::clone(&server.ws_rooms);
         let ws_client_rooms = Arc::clone(&server.ws_client_rooms);
         let ws_event = Arc::clone(&server.ws_event);
@@ -259,6 +374,15 @@ bolt_func!(bolt_listen, |p| {
         let ip_whitelist = server.config.ip_whitelist.clone();
         let ip_blacklist = server.config.ip_blacklist.clone();
         let request_timeout_ms = server.config.request_timeout_ms;
+        let proxy_whitelist = server.config.proxy_whitelist.clone();
+        let session_secret = server.session_secret.clone();
+        let csrf_secret = server.csrf_secret.clone();
+        let csrf_auto_verify = server.config.csrf_auto_verify;
+        let max_multipart_fields = server.max_multipart_fields;
+        let max_multipart_field_size = server.max_multipart_field_size;
+        let request_id_uuid = server.config.request_id_uuid;
+        let force_secure_cookies = server.config.force_secure_cookies;
+        let job_registry_for_cancel = Arc::clone(&server.job_registry);
 
         let old_cache = Arc::clone(&server.cache);
         server.cache = Arc::new(
@@ -283,72 +407,130 @@ bolt_func!(bolt_listen, |p| {
             server.sessions.insert((*k).clone(), Arc::clone(&v));
         }
 
-        // Close the env gate BEFORE System::new() spawns
-        // threads (the old store(false) ran after, leaving a window
-        // where set_var could race worker-thread env reads).
-        crate::modules::env::close_env_gate();
-        let system = actix_web::rt::System::new();
-        super::SERVER_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
-        let result = system.block_on(async {
-            run_server(
-                host,
-                port,
-                routes,
-                ws_routes,
-                sse_routes,
-                static_routes,
-                before_handlers,
-                after_handlers,
-                cors,
-                compression,
-                tls,
-                ws_broadcast_tx,
-                ws_clients,
-                ws_rooms,
-                ws_client_rooms,
-                ws_event,
-                error_handler,
-                sse_broadcast_channels,
-                server_shutdown_rx,
-                vm,
-                current_request,
-                current_response,
-                running,
-                openapi_spec,
-                body_size_limit,
-                ip_whitelist,
-                ip_blacklist,
-                server.config.proxy_whitelist.clone(),
-                request_timeout_ms,
-                server.session_secret.clone(),
-                server.csrf_secret.clone(),
-                server.config.csrf_auto_verify,
-                server.max_multipart_fields,
-                server.max_multipart_field_size,
-                ws_connection_count,
-                ws_per_ip_count,
-                ws_client_ips,
-                ws_max_connections,
-                ws_max_per_ip,
-                ws_message_rate_limit,
-                ws_event_aborted,
-                ws_dropped_count,
-                sse_subscriber_counts,
-                sse_max_subscribers,
-                server.config.request_id_uuid,
-                job_registry,
-            )
-            .await
-        });
-        // Stop every job timer once the server is down, whichever way
-        // run_server returned, so no timer outlives the VM thread.
-        server.job_registry.cancel_all();
-        // Stopped (or failed to start): allow reconfiguration before the
-        // next listen.
-        super::SERVER_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
-
-        result.is_err()
+        (
+            host,
+            routes,
+            ws_routes,
+            sse_routes,
+            static_routes,
+            before_handlers,
+            after_handlers,
+            cors,
+            compression,
+            tls,
+            ws_broadcast_tx,
+            ws_clients,
+            ws_abort_signals,
+            ws_rooms,
+            ws_client_rooms,
+            ws_event,
+            error_handler,
+            sse_broadcast_channels,
+            server_shutdown_rx,
+            vm,
+            current_request,
+            current_response,
+            running,
+            openapi_spec,
+            body_size_limit,
+            ws_connection_count,
+            ws_per_ip_count,
+            ws_client_ips,
+            ws_max_connections,
+            ws_max_per_ip,
+            ws_message_rate_limit,
+            ws_event_aborted,
+            ws_dropped_count,
+            sse_subscriber_counts,
+            sse_max_subscribers,
+            job_registry,
+            job_registry_for_cancel,
+            ip_whitelist,
+            ip_blacklist,
+            request_timeout_ms,
+            proxy_whitelist,
+            session_secret,
+            csrf_secret,
+            csrf_auto_verify,
+            max_multipart_fields,
+            max_multipart_field_size,
+            request_id_uuid,
+            force_secure_cookies,
+        )
     };
+
+    // Close the env gate before the runtime spawns threads, so a
+    // late set_var cannot race worker-thread env reads.
+    crate::modules::env::close_env_gate();
+    let system = actix_web::rt::System::new();
+    super::SERVER_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = system.block_on(async {
+        run_server(
+            host,
+            port,
+            routes,
+            ws_routes,
+            sse_routes,
+            static_routes,
+            before_handlers,
+            after_handlers,
+            cors,
+            compression,
+            tls,
+            ws_broadcast_tx,
+            ws_clients,
+            ws_abort_signals,
+            ws_rooms,
+            ws_client_rooms,
+            ws_event,
+            error_handler,
+            sse_broadcast_channels,
+            server_shutdown_rx,
+            vm,
+            current_request,
+            current_response,
+            running,
+            openapi_spec,
+            body_size_limit,
+            ip_whitelist,
+            ip_blacklist,
+            proxy_whitelist,
+            request_timeout_ms,
+            session_secret,
+            csrf_secret,
+            csrf_auto_verify,
+            max_multipart_fields,
+            max_multipart_field_size,
+            ws_connection_count,
+            ws_per_ip_count,
+            ws_client_ips,
+            ws_max_connections,
+            ws_max_per_ip,
+            ws_message_rate_limit,
+            ws_event_aborted,
+            ws_dropped_count,
+            sse_subscriber_counts,
+            sse_max_subscribers,
+            request_id_uuid,
+            force_secure_cookies,
+            job_registry,
+        )
+        .await
+    });
+    // Stop every job timer once the server is down, whichever way
+    // run_server returned, so no timer outlives the VM thread. A
+    // failed listen keeps the job definitions so a retry on another
+    // port still has its schedule; only a clean shutdown clears
+    // the registry.
+    let start_failed = result.is_err();
+    if start_failed {
+        job_registry_for_cancel.cancel_timers();
+    } else {
+        job_registry_for_cancel.cancel_all();
+    }
+    // Stopped (or failed to start): allow reconfiguration before the
+    // next listen.
+    super::SERVER_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
 
     if start_failed {
         // SAFETY: the &mut server alias is dropped before
@@ -389,6 +571,13 @@ fn call_vm_function(vm_ptr: *mut c_void, name: &str) {
     if bytes.contains(&0) {
         return;
     }
+    // A handled error leaves the flag set, so clear it here or the
+    // next callback in the same dispatch would have its errors
+    // suppressed. The VM sets the flag again before it runs the
+    // error handler, so clearing before a nested call does not hide
+    // an outer error.
+    // SAFETY: `vm_ptr` is the live VM on the VM thread.
+    unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
     if bytes.len() < STACK_NAME_MAX {
         let mut buffer = [0u8; STACK_NAME_MAX];
         buffer[..bytes.len()].copy_from_slice(bytes);
@@ -414,14 +603,35 @@ fn call_vm_function(vm_ptr: *mut c_void, name: &str) {
     }
 }
 
+/// True when the callback that just ran left the VM in an error
+/// state. `call_vm_function` clears the flag before each callback,
+/// so checking right after a call attributes the error to that
+/// callback alone. Dispatch uses this to stop instead of running
+/// later middleware or the handler after a failure: the VM already
+/// ran the error handler for the failing callback, and continuing
+/// would let a broken guard pass traffic through.
+fn vm_error_active(vm_ptr: *mut c_void) -> bool {
+    // SAFETY: `vm_ptr` is the live VM on the VM thread.
+    unsafe { super::bolt_vm_error_active(vm_ptr) != 0 }
+}
+
 /// Only invoke the error handler when the handler produced no response at
-/// all — headers-only responses are legitimate and must not be replaced.
+/// all: headers-only responses are legitimate and must not be replaced.
 #[expect(
     clippy::ref_option,
     reason = "the response is borrowed to avoid cloning the pending body"
 )]
 fn should_run_error_handler(resp: &Option<PendingResponse>) -> bool {
     resp.is_none()
+}
+
+/// True while a VM thread owns the VM: a server is listening or a
+/// previous VM thread handle is still stored. `bolt_listen` checks
+/// this process-wide state before the per-server running flag so a
+/// callback on the VM thread cannot start a second listen on an
+/// idle server object and deadlock joining itself.
+fn listen_in_progress() -> bool {
+    super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) || vm_thread_lock().is_some()
 }
 
 /// Lock `VM_THREAD` without failing on poison: the guarded data
@@ -456,6 +666,7 @@ async fn run_server(
     tls_config: TlsConfig,
     ws_broadcast_tx: tokio::sync::broadcast::Sender<String>,
     ws_clients: Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>>,
+    ws_abort_signals: Arc<DashMap<String, tokio::sync::broadcast::Sender<()>>>,
     ws_rooms: Arc<DashMap<String, HashSet<String>>>,
     ws_client_rooms: Arc<DashMap<String, HashSet<String>>>,
     ws_event: Arc<Mutex<Option<WsEventContext>>>,
@@ -488,6 +699,7 @@ async fn run_server(
     sse_subscriber_counts: Arc<DashMap<String, usize>>,
     sse_max_subscribers: usize,
     request_id_uuid: bool,
+    force_secure_cookies: bool,
     job_registry: Arc<JobRegistry>,
 ) -> Result<(), std::io::Error> {
     use rustls_pemfile::{certs, ec_private_keys, pkcs8_private_keys, rsa_private_keys};
@@ -513,6 +725,7 @@ async fn run_server(
         Ok(metas) => Arc::new(metas),
         Err(message) => {
             eprintln!("[bolt] {message}");
+            *running.lock() = false;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 message,
@@ -520,7 +733,7 @@ async fn run_server(
         }
     };
 
-    let (vm_tx, mut vm_rx) = tokio::sync::mpsc::channel::<VmWork>(256);
+    let (vm_tx, mut vm_rx) = tokio::sync::mpsc::channel::<VmWork>(VM_DRAIN_CAP);
     // Dedicated sender for the teardown signal; outlives AppState.
     let vm_tx_shutdown = vm_tx.clone();
     let vm_thread_handle = {
@@ -534,36 +747,18 @@ async fn run_server(
 
         let vm_ptr = vm.lock().0 as usize;
 
-        std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("bolt-vm".into())
             .spawn(move || {
                 let vm_ptr = vm_ptr as *mut c_void;
                 let mut ws_backlog: VecDeque<VmWork> = VecDeque::new();
 
                 'vm_loop: loop {
-                    let mut http_batch: Vec<VmWork> = Vec::new();
-
-                    if ws_backlog.is_empty() {
-                        match vm_rx.blocking_recv() {
-                            Some(work) => match work {
-                                VmWork::Shutdown => break 'vm_loop,
-                                http @ VmWork::Http { .. } => http_batch.push(http),
-                                ws @ VmWork::WsEvent { .. } => ws_backlog.push_back(ws),
-                                job @ VmWork::Job { .. } => ws_backlog.push_back(job),
-                            },
-                            None => break 'vm_loop,
-                        }
-                    }
-
-                    loop {
-                        match vm_rx.try_recv() {
-                            Ok(VmWork::Shutdown) => break 'vm_loop,
-                            Ok(http @ VmWork::Http { .. }) => http_batch.push(http),
-                            Ok(ws @ VmWork::WsEvent { .. }) => ws_backlog.push_back(ws),
-                            Ok(job @ VmWork::Job { .. }) => ws_backlog.push_back(job),
-                            Err(_) => break,
-                        }
-                    }
+                    let Some((http_batch, shutdown)) =
+                        collect_vm_work(&mut vm_rx, &mut ws_backlog)
+                    else {
+                        break 'vm_loop;
+                    };
 
                     for work in http_batch {
                         if let VmWork::Http {
@@ -608,6 +803,10 @@ async fn run_server(
 
                                     for bh in &before_handlers {
                                         call_vm_function(vm_ptr, bh);
+                                        if vm_error_active(vm_ptr) {
+                                            aborted = true;
+                                            break;
+                                        }
                                         {
                                             let guard = current_response.lock();
                                             if let Some(ref res) = *guard
@@ -622,6 +821,10 @@ async fn run_server(
                                     if !aborted {
                                         for bh in &meta.before_middleware {
                                             call_vm_function(vm_ptr, bh);
+                                            if vm_error_active(vm_ptr) {
+                                                aborted = true;
+                                                break;
+                                            }
                                             {
                                                 let guard = current_response.lock();
                                                 if let Some(ref res) = *guard
@@ -636,14 +839,26 @@ async fn run_server(
 
                                     if !aborted {
                                         call_vm_function(vm_ptr, handler_name);
+                                        if vm_error_active(vm_ptr) {
+                                            aborted = true;
+                                        }
                                     }
 
                                     if !aborted {
                                         for ah in &meta.after_middleware {
                                             call_vm_function(vm_ptr, ah);
+                                            if vm_error_active(vm_ptr) {
+                                                aborted = true;
+                                                break;
+                                            }
                                         }
-                                        for ah in &after_handlers {
-                                            call_vm_function(vm_ptr, ah);
+                                        if !aborted {
+                                            for ah in &after_handlers {
+                                                call_vm_function(vm_ptr, ah);
+                                                if vm_error_active(vm_ptr) {
+                                                    break;
+                                                }
+                                            }
                                         }
                                     }
 
@@ -680,7 +895,7 @@ async fn run_server(
                     // Budget of up to 8 WS events per loop iteration
                     // so a WS flood cannot starve HTTP work indefinitely.
                     // (Events dropped at the reader's try_send are counted in
-                    // ws_dropped_count — silent drops are observable there.)
+                    // ws_dropped_count: silent drops are observable there.)
                     for _ in 0..8 {
                         let Some(work) = ws_backlog.pop_front() else {
                             break;
@@ -707,10 +922,7 @@ async fn run_server(
                                             unsafe { super::bolt_vm_clear_error_flag(vm_ptr) };
                                             *current_response.lock() = None;
                                             call_vm_function(vm_ptr, &handler_name_clone);
-                                            // SAFETY: same live VM pointer as above.
-                                            let errored =
-                                                unsafe { super::bolt_vm_error_active(vm_ptr) }
-                                                    != 0;
+                                            let errored = vm_error_active(vm_ptr);
                                             *current_response.lock() = None;
                                             errored
                                         }),
@@ -751,6 +963,16 @@ async fn run_server(
                                 ctx,
                                 done_tx,
                             } => {
+                            // The handshake side already timed out and
+                            // dropped its receiver, so running middleware
+                            // or the handler now would cause side effects
+                            // for a connection that was refused.
+                            if done_tx
+                                .as_ref()
+                                .is_some_and(tokio::sync::oneshot::Sender::is_closed)
+                            {
+                                continue;
+                            }
                             let handler_name_clone = handler_name.clone();
                             let ws_path = ctx.path.clone();
                             // Effective because the release profile uses panic=unwind
@@ -774,6 +996,10 @@ async fn run_server(
 
                                     for bh in &before_handlers {
                                         call_vm_function(vm_ptr, bh);
+                                        if vm_error_active(vm_ptr) {
+                                            aborted = true;
+                                            break;
+                                        }
                                         if *ws_event_aborted_for_vm.lock() {
                                             aborted = true;
                                             *ws_event_aborted_for_vm.lock() = false;
@@ -796,6 +1022,10 @@ async fn run_server(
                                         for (hn, bh) in &rd.before_middleware {
                                             if hn == &handler_name_clone {
                                                 call_vm_function(vm_ptr, bh);
+                                                if vm_error_active(vm_ptr) {
+                                                    aborted = true;
+                                                    break;
+                                                }
                                                 if *ws_event_aborted_for_vm.lock() {
                                                     aborted = true;
                                                     *ws_event_aborted_for_vm.lock() = false;
@@ -817,6 +1047,9 @@ async fn run_server(
 
                                     if !aborted {
                                         call_vm_function(vm_ptr, &handler_name_clone);
+                                        if vm_error_active(vm_ptr) {
+                                            aborted = true;
+                                        }
                                         // The handler may abort its own event
                                         // via wsEventAbort.
                                         if *ws_event_aborted_for_vm.lock() {
@@ -830,21 +1063,39 @@ async fn run_server(
                                             for (hn, ah) in &rd.after_middleware {
                                                 if hn == &handler_name_clone {
                                                     call_vm_function(vm_ptr, ah);
+                                                    if vm_error_active(vm_ptr) {
+                                                        aborted = true;
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
-                                        for ah in &after_handlers {
-                                            call_vm_function(vm_ptr, ah);
+                                        if !aborted {
+                                            for ah in &after_handlers {
+                                                call_vm_function(vm_ptr, ah);
+                                                if vm_error_active(vm_ptr) {
+                                                    break;
+                                                }
+                                            }
                                         }
                                     }
 
                                     *ws_event_for_vm.lock() = None;
                                     *current_response.lock() = None;
+                                    // After middleware may abort the
+                                    // event, and that flag must not leak
+                                    // into later http or job callbacks
+                                    // that broadcast to ws clients.
+                                    *ws_event_aborted_for_vm.lock() = false;
                                 }));
                             if result.is_err() {
                                 eprintln!("[bolt] VM panic in WS handler: {handler_name}");
                                 *ws_event_for_vm.lock() = None;
                             }
+                            // Clear the abort flag on the panic path
+                            // too, since the cleanup inside the closure
+                            // did not run when it unwound.
+                            *ws_event_aborted_for_vm.lock() = false;
                             if let Some(done_tx) = done_tx {
                                 let _ = done_tx.send(());
                             }
@@ -852,97 +1103,135 @@ async fn run_server(
                             _ => {}
                         }
                     }
+
+                    if shutdown {
+                        break 'vm_loop;
+                    }
                 }
             })
-            .expect("Failed to spawn VM thread")
+        {
+            Ok(handle) => handle,
+            Err(e) => {
+                // No VM thread exists yet, so there is nothing to
+                // join. Restore the flags bolt_listen set so the
+                // caller can retry instead of seeing a stuck server.
+                *running.lock() = false;
+                super::SERVER_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+                return Err(e);
+            }
+        }
     };
     *vm_thread_lock() = Some(vm_thread_handle);
 
-    // Start timers for jobs registered before listen; jobs added at
-    // runtime spawn through the stored handle and channel.
-    let runtime_handle = tokio::runtime::Handle::current();
-    job_registry.attach(&runtime_handle, &vm_tx);
+    // Every exit after the VM thread spawns funnels through the
+    // teardown below: TLS and bind failures break out of this block
+    // with an error instead of returning early and leaking the
+    // thread blocked on the work channel.
+    let serve_result: Result<(), std::io::Error> = 'serve: {
+        // Start timers for jobs registered before listen; jobs added at
+        // runtime spawn through the stored handle and channel.
+        let runtime_handle = tokio::runtime::Handle::current();
+        job_registry.attach(&runtime_handle, &vm_tx);
 
-    let state = AppState {
-        sse_broadcast_channels,
-        vm_tx,
-        ws_broadcast_tx,
-        ws_clients,
-        ws_rooms,
-        ws_client_rooms,
-        ip_whitelist,
-        ip_blacklist,
-        proxy_networks,
-        body_size_limit: Arc::clone(&body_size_limit),
-        session_secret,
-        csrf_secret,
-        csrf_auto_verify,
-        max_multipart_fields,
-        max_multipart_field_size,
-        ws_connection_count,
-        ws_per_ip_count,
-        ws_client_ips,
-        ws_max_connections,
-        ws_max_per_ip,
-        ws_message_rate_limit,
-        sse_routes: sse_routes.clone(),
-        ws_dropped_count,
-        sse_subscriber_counts,
-        sse_max_subscribers,
-        request_timeout_ms,
-        request_id_uuid,
-    };
+        let state = AppState {
+            sse_broadcast_channels,
+            vm_tx,
+            ws_broadcast_tx,
+            ws_clients,
+            ws_abort_signals,
+            ws_rooms,
+            ws_client_rooms,
+            ip_whitelist,
+            ip_blacklist,
+            proxy_networks,
+            body_size_limit: Arc::clone(&body_size_limit),
+            session_secret,
+            csrf_secret,
+            csrf_auto_verify,
+            max_multipart_fields,
+            max_multipart_field_size,
+            ws_connection_count,
+            ws_per_ip_count,
+            ws_client_ips,
+            ws_max_connections,
+            ws_max_per_ip,
+            ws_message_rate_limit,
+            sse_routes: sse_routes.clone(),
+            ws_dropped_count,
+            sse_subscriber_counts,
+            sse_max_subscribers,
+            request_timeout_ms,
+            request_id_uuid,
+            tls_enabled: tls_config.enabled,
+            secure_cookies: tls_config.enabled || force_secure_cookies,
+        };
 
-    let limiters_clone = Arc::clone(&route_metas);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(300));
-        loop {
-            interval.tick().await;
-            for meta in limiters_clone.iter() {
-                if let Some(limiter) = meta.limiter.get() {
-                    limiter.retain_recent();
-                    if limiter.len() > MAX_LIMITER_KEYS {
-                        eprintln!(
-                            "[bolt] Rate limiter for '{}' has {} keys (cap {}), consider tightening window",
-                            meta.handler_name,
-                            limiter.len(),
-                            MAX_LIMITER_KEYS
-                        );
+        let limiters_clone = Arc::clone(&route_metas);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            loop {
+                interval.tick().await;
+                for meta in limiters_clone.iter() {
+                    if let Some(limiter) = meta.limiter.get() {
+                        limiter.retain_recent();
+                        if limiter.len() > MAX_LIMITER_KEYS {
+                            eprintln!(
+                                "[bolt] Rate limiter for '{}' has {} keys (cap {}), consider tightening window",
+                                meta.handler_name,
+                                limiter.len(),
+                                MAX_LIMITER_KEYS
+                            );
+                        }
                     }
                 }
+                super::rate_limit::rate_limit_cleanup_ip_map();
             }
-            super::rate_limit::rate_limit_cleanup_ip_map();
-        }
-    });
+        });
 
-    let state_data = web::Data::new(state.clone());
+        let state_data = web::Data::new(state.clone());
 
-    let server = ActixHttpServer::new(move || {
-        let app = App::new()
-            .app_data(state_data.clone())
-            .app_data(web::PayloadConfig::new(100 * 1024 * 1024));
+        let server = ActixHttpServer::new(move || {
+            let app = App::new()
+                .app_data(state_data.clone())
+                .app_data(web::PayloadConfig::new(100 * 1024 * 1024));
 
-        let app = build_route_app(
-            app,
-            &routes,
-            &route_metas,
-            &ws_routes,
-            &sse_routes,
-            &static_routes,
-            &openapi_spec_clone,
-        );
+            let app = build_route_app(
+                app,
+                &routes,
+                &route_metas,
+                &ws_routes,
+                &sse_routes,
+                &static_routes,
+                &openapi_spec_clone,
+            );
 
-        let cors = if cors_config.enabled {
-            let has_wildcard = cors_config.origins.iter().any(|o| o == "*");
-            if cors_config.origins.is_empty() || has_wildcard {
-                // Wildcard CORS stays restricted to standard
-                // methods/headers (allow_any_method/header let browsers
-                // preflight arbitrary verbs like PURGE with any header).
-                Cors::default()
-                    .allow_any_origin()
-                    .send_wildcard()
-                    .allowed_methods(vec![
-                        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
+            let cors = if cors_config.enabled {
+                let has_wildcard = cors_config.origins.iter().any(|o| o == "*");
+                if cors_config.origins.is_empty() || has_wildcard {
+                    // Wildcard CORS stays restricted to standard
+                    // methods/headers (allow_any_method/header let browsers
+                    // preflight arbitrary verbs like PURGE with any header).
+                    Cors::default()
+                        .allow_any_origin()
+                        .send_wildcard()
+                        .allowed_methods(vec![
+                            "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
+                        ])
+                        .allowed_headers(vec![
+                            header::CONTENT_TYPE,
+                            header::AUTHORIZATION,
+                            header::ACCEPT,
+                            header::HeaderName::from_static("x-csrf-token"),
+                            header::HeaderName::from_static("x-requested-with"),
+                        ])
+                        .block_on_origin_mismatch(false)
+                } else {
+                    let mut cors = Cors::default();
+                    for origin in &cors_config.origins {
+                        cors = cors.allowed_origin(origin);
+                    }
+                    cors.allowed_methods(vec![
+                        "GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD",
                     ])
                     .allowed_headers(vec![
                         header::CONTENT_TYPE,
@@ -952,259 +1241,255 @@ async fn run_server(
                         header::HeaderName::from_static("x-requested-with"),
                     ])
                     .block_on_origin_mismatch(false)
+                    .max_age(3600)
+                }
             } else {
-                let mut cors = Cors::default();
-                for origin in &cors_config.origins {
-                    cors = cors.allowed_origin(origin);
-                }
-                cors.allowed_methods(vec![
-                    "GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD",
-                ])
-                .allowed_headers(vec![header::CONTENT_TYPE, header::AUTHORIZATION])
-                .block_on_origin_mismatch(false)
-                .max_age(3600)
-            }
-        } else {
-            Cors::default()
-        };
+                Cors::default()
+            };
 
-        let cors = if cors_config.credentials {
-            cors.supports_credentials()
-        } else {
-            cors
-        };
+            let cors = if cors_config.credentials {
+                cors.supports_credentials()
+            } else {
+                cors
+            };
 
-        // Build security headers middleware
-        let mut default_headers = actix_web::middleware::DefaultHeaders::new()
-            .add(("X-Content-Type-Options", "nosniff"))
-            .add(("X-Frame-Options", "DENY"))
-            .add(("Referrer-Policy", "strict-origin-when-cross-origin"))
-            .add((
-                "Permissions-Policy",
-                "geolocation=(), microphone=(), camera=()",
-            ));
+            // Build security headers middleware
+            let mut default_headers = actix_web::middleware::DefaultHeaders::new()
+                .add(("X-Content-Type-Options", "nosniff"))
+                .add(("X-Frame-Options", "DENY"))
+                .add(("Referrer-Policy", "strict-origin-when-cross-origin"))
+                .add((
+                    "Permissions-Policy",
+                    "geolocation=(), microphone=(), camera=()",
+                ));
 
-        if tls_config.enabled {
-            default_headers = default_headers.add((
-                "Strict-Transport-Security",
-                "max-age=31536000; includeSubDomains",
-            ));
-        }
-
-        app.wrap(default_headers)
-            .wrap(Condition::new(compression, Compress::default()))
-            .wrap(Condition::new(cors_config.enabled, cors))
-            .wrap(actix_web::middleware::from_fn(docs_ip_guard))
-    })
-    .keep_alive(Duration::from_secs(75))
-    .client_request_timeout(Duration::from_millis(client_request_timeout_ms(
-        request_timeout_ms,
-    )))
-    .h1_allow_half_closed(false);
-
-    let addr = format!("{host}:{port}");
-
-    let running_for_signal = Arc::clone(&running);
-
-    let shutdown_future = async move {
-        #[cfg(unix)]
-        let terminate = async {
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("Failed to install SIGTERM handler")
-                .recv()
-                .await;
-        };
-
-        #[cfg(not(unix))]
-        let terminate = std::future::pending::<()>();
-
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                println!("\n[bolt] Received Ctrl+C, shutting down...");
-            }
-            () = terminate => {
-                println!("\n[bolt] Received SIGTERM, shutting down...");
-            }
-            () = async {
-                let _ = server_shutdown_rx.recv().await;
-            } => {
-                println!("[bolt] Shutdown requested, stopping...");
-            }
-        }
-        *running_for_signal.lock() = false;
-    };
-
-    if tls_config.enabled && (tls_config.cert_path.is_empty() || tls_config.key_path.is_empty()) {
-        *running.lock() = false;
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "TLS enabled but certificate/key path is empty; refusing to serve plaintext",
-        ));
-    }
-
-    if tls_config.enabled && !tls_config.cert_path.is_empty() && !tls_config.key_path.is_empty() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let cert_file = match std::fs::File::open(&tls_config.cert_path) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("\n[error] Failed to load TLS certificates");
-                eprintln!("        Cert: {}", tls_config.cert_path);
-                eprintln!("        {e}\n");
-                *running.lock() = false;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("Failed to load TLS certificates: {e}"),
+            if tls_config.enabled {
+                default_headers = default_headers.add((
+                    "Strict-Transport-Security",
+                    "max-age=31536000; includeSubDomains",
                 ));
             }
-        };
 
-        let cert_chain: Vec<rustls::pki_types::CertificateDer<'_>> =
-            certs(&mut BufReader::new(cert_file))
-                .filter_map(Result::ok)
-                .collect();
+            app.wrap(default_headers)
+                .wrap(Condition::new(compression, Compress::default()))
+                .wrap(Condition::new(cors_config.enabled, cors))
+                .wrap(actix_web::middleware::from_fn(docs_ip_guard))
+        })
+        .keep_alive(Duration::from_secs(75))
+        .client_request_timeout(Duration::from_millis(client_request_timeout_ms(
+            request_timeout_ms,
+        )))
+        .h1_allow_half_closed(false);
 
-        let Ok(key_bytes) = std::fs::read(&tls_config.key_path) else {
-            eprintln!(
-                "\n[error] Failed to read TLS key: {}\n",
-                tls_config.key_path
-            );
-            *running.lock() = false;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Failed to read TLS key file",
-            ));
-        };
+        let addr = format!("{host}:{port}");
 
-        let mut keys: Vec<rustls::pki_types::PrivateKeyDer<'_>> = Vec::new();
+        let running_for_signal = Arc::clone(&running);
 
-        for key in pkcs8_private_keys(&mut std::io::Cursor::new(&key_bytes)).flatten() {
-            keys.push(rustls::pki_types::PrivateKeyDer::Pkcs8(key));
-        }
+        let shutdown_future = async move {
+            #[cfg(unix)]
+            let terminate = async {
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("Failed to install SIGTERM handler")
+                    .recv()
+                    .await;
+            };
 
-        if keys.is_empty() {
-            for key in rsa_private_keys(&mut std::io::Cursor::new(&key_bytes)).flatten() {
-                keys.push(rustls::pki_types::PrivateKeyDer::Pkcs1(key));
-            }
-        }
+            #[cfg(not(unix))]
+            let terminate = std::future::pending::<()>();
 
-        if keys.is_empty() {
-            for key in ec_private_keys(&mut std::io::Cursor::new(&key_bytes)).flatten() {
-                keys.push(rustls::pki_types::PrivateKeyDer::Sec1(key));
-            }
-        }
-
-        if keys.is_empty() {
-            eprintln!(
-                "\n[error] No valid private keys found in {}\n",
-                tls_config.key_path
-            );
-            *running.lock() = false;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "No valid private keys found",
-            ));
-        }
-
-        let tls_config = match rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(cert_chain, keys.remove(0))
-        {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("\n[error] Failed to build TLS config: {e}\n");
-                *running.lock() = false;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("Failed to build TLS config: {e}"),
-                ));
-            }
-        };
-
-        println!("[bolt] HTTPS server running on https://{host}:{port}");
-
-        let server_handle: actix_web::dev::Server = match server.bind_rustls_0_23(&addr, tls_config)
-        {
-            Ok(s) => s.run(),
-            Err(e) => {
-                eprintln!("\n[error] Failed to bind HTTPS server on {addr}");
-                eprintln!("        {e}\n");
-                *running.lock() = false;
-                return Err(e);
-            }
-        };
-
-        tokio::select! {
-            result = server_handle => {
-                if let Err(e) = result {
-                    eprintln!("[error] HTTPS server: {e}");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    println!("\n[bolt] Received Ctrl+C, shutting down...");
+                }
+                () = terminate => {
+                    println!("\n[bolt] Received SIGTERM, shutting down...");
+                }
+                () = async {
+                    let _ = server_shutdown_rx.recv().await;
+                } => {
+                    println!("[bolt] Shutdown requested, stopping...");
                 }
             }
-            () = shutdown_future => {
-                println!("[bolt] Shutdown complete");
-            }
-        }
-    } else {
-        println!("[bolt] Server running on http://{host}:{port}");
+            *running_for_signal.lock() = false;
+        };
 
-        let server_handle: actix_web::dev::Server = match server.bind(&addr) {
-            Ok(s) => s.run(),
-            Err(e) => {
-                match e.kind() {
-                    std::io::ErrorKind::AddrInUse => {
-                        eprintln!("\n[error] Port {port} is already in use.");
-                        #[cfg(target_os = "windows")]
-                        {
-                            eprintln!("        Try: netstat -ano | findstr :{}", port);
-                            eprintln!("        Then: taskkill /PID <PID> /F");
-                            eprintln!("        Or use a different port.\n");
+        if tls_config.enabled && (tls_config.cert_path.is_empty() || tls_config.key_path.is_empty())
+        {
+            break 'serve Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "TLS enabled but certificate/key path is empty; refusing to serve plaintext",
+            ));
+        }
+
+        if tls_config.enabled && !tls_config.cert_path.is_empty() && !tls_config.key_path.is_empty()
+        {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+            let cert_file = match std::fs::File::open(&tls_config.cert_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("\n[error] Failed to load TLS certificates");
+                    eprintln!("        Cert: {}", tls_config.cert_path);
+                    eprintln!("        {e}\n");
+                    break 'serve Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Failed to load TLS certificates: {e}"),
+                    ));
+                }
+            };
+
+            let cert_chain: Vec<rustls::pki_types::CertificateDer<'_>> =
+                certs(&mut BufReader::new(cert_file))
+                    .filter_map(Result::ok)
+                    .collect();
+
+            let Ok(key_bytes) = std::fs::read(&tls_config.key_path) else {
+                eprintln!(
+                    "\n[error] Failed to read TLS key: {}\n",
+                    tls_config.key_path
+                );
+                break 'serve Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Failed to read TLS key file",
+                ));
+            };
+
+            let mut keys: Vec<rustls::pki_types::PrivateKeyDer<'_>> = Vec::new();
+
+            for key in pkcs8_private_keys(&mut std::io::Cursor::new(&key_bytes)).flatten() {
+                keys.push(rustls::pki_types::PrivateKeyDer::Pkcs8(key));
+            }
+
+            if keys.is_empty() {
+                for key in rsa_private_keys(&mut std::io::Cursor::new(&key_bytes)).flatten() {
+                    keys.push(rustls::pki_types::PrivateKeyDer::Pkcs1(key));
+                }
+            }
+
+            if keys.is_empty() {
+                for key in ec_private_keys(&mut std::io::Cursor::new(&key_bytes)).flatten() {
+                    keys.push(rustls::pki_types::PrivateKeyDer::Sec1(key));
+                }
+            }
+
+            if keys.is_empty() {
+                eprintln!(
+                    "\n[error] No valid private keys found in {}\n",
+                    tls_config.key_path
+                );
+                break 'serve Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "No valid private keys found",
+                ));
+            }
+
+            let tls_config = match rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(cert_chain, keys.remove(0))
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("\n[error] Failed to build TLS config: {e}\n");
+                    break 'serve Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Failed to build TLS config: {e}"),
+                    ));
+                }
+            };
+
+            println!("[bolt] HTTPS server running on https://{host}:{port}");
+
+            let server_handle: actix_web::dev::Server =
+                match server.bind_rustls_0_23(&addr, tls_config) {
+                    Ok(s) => s.run(),
+                    Err(e) => {
+                        eprintln!("\n[error] Failed to bind HTTPS server on {addr}");
+                        eprintln!("        {e}\n");
+                        break 'serve Err(e);
+                    }
+                };
+
+            tokio::select! {
+                result = server_handle => {
+                    if let Err(e) = result {
+                        eprintln!("[error] HTTPS server: {e}");
+                    }
+                }
+                () = shutdown_future => {
+                    println!("[bolt] Shutdown complete");
+                }
+            }
+        } else {
+            println!("[bolt] Server running on http://{host}:{port}");
+
+            let server_handle: actix_web::dev::Server = match server.bind(&addr) {
+                Ok(s) => s.run(),
+                Err(e) => {
+                    match e.kind() {
+                        std::io::ErrorKind::AddrInUse => {
+                            eprintln!("\n[error] Port {port} is already in use.");
+                            #[cfg(target_os = "windows")]
+                            {
+                                eprintln!("        Try: netstat -ano | findstr :{}", port);
+                                eprintln!("        Then: taskkill /PID <PID> /F");
+                                eprintln!("        Or use a different port.\n");
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            {
+                                eprintln!(
+                                    "        Try: kill $(lsof -t -i:{port}) or use a different port.\n"
+                                );
+                            }
                         }
-                        #[cfg(not(target_os = "windows"))]
-                        {
+                        std::io::ErrorKind::PermissionDenied => {
                             eprintln!(
-                                "        Try: kill $(lsof -t -i:{port}) or use a different port.\n"
+                                "\n[error] Permission denied. Ports below 1024 require root.\n"
                             );
                         }
+                        _ => {
+                            eprintln!("\n[error] Failed to bind server on {addr}");
+                            eprintln!("        {e}\n");
+                        }
                     }
-                    std::io::ErrorKind::PermissionDenied => {
-                        eprintln!("\n[error] Permission denied. Ports below 1024 require root.\n");
-                    }
-                    _ => {
-                        eprintln!("\n[error] Failed to bind server on {addr}");
-                        eprintln!("        {e}\n");
-                    }
+                    break 'serve Err(e);
                 }
-                *running.lock() = false;
-                return Err(e);
-            }
-        };
+            };
 
-        tokio::select! {
-            result = server_handle => {
-                if let Err(e) = result {
-                    eprintln!("[error] Server: {e}");
+            tokio::select! {
+                result = server_handle => {
+                    if let Err(e) = result {
+                        eprintln!("[error] Server: {e}");
+                    }
                 }
-            }
-            () = shutdown_future => {
-                println!("[bolt] Shutdown complete");
+                () = shutdown_future => {
+                    println!("[bolt] Shutdown complete");
+                }
             }
         }
-    }
+        Ok(())
+    };
 
     // Stop job timers before the VM thread goes away so no tick can
-    // queue work for a thread that is about to exit.
-    job_registry.cancel_all();
+    // queue work for a thread that is about to exit. A failed serve
+    // keeps the job definitions for a retry; a clean shutdown
+    // clears the registry.
+    if serve_result.is_ok() {
+        job_registry.cancel_all();
+    } else {
+        job_registry.cancel_timers();
+    }
 
     // Deterministic VM teardown: tell the VM thread to stop and
-    // WAIT for it before returning to Ring — the VM is not thread-safe and the
-    // main thread resumes using it as soon as bolt_listen returns.
+    // wait for it before returning to Ring, because the VM is not
+    // thread-safe and the main thread resumes using it as soon as
+    // bolt_listen returns.
     let _ = vm_tx_shutdown.send(VmWork::Shutdown).await;
     let prev_vm_thread = take_previous_vm_thread(&mut vm_thread_lock());
     if let Some(h) = prev_vm_thread {
         let _ = h.join();
     }
     *running.lock() = false;
-    Ok(())
+    serve_result
 }
 
 // ========================================
@@ -1266,6 +1551,9 @@ mod tests {
     use super::*;
     use actix_web::{App, test as aw_test, web};
 
+    /// Serializes tests that touch the process-wide VM thread slot.
+    static VM_THREAD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_free_null_is_noop() {
         // must not crash on null
@@ -1292,6 +1580,230 @@ mod tests {
             body: ResponseBody::Bytes(Vec::new()),
             only_headers: true,
         })));
+    }
+
+    #[test]
+    fn test_listen_in_progress_detects_active_vm() {
+        let _guard = VM_THREAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A callback running on the VM thread must not start a
+        // second listen: the process-wide guard has to see both the
+        // started flag and a live VM thread handle.
+        let saved_started = super::super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst);
+        super::super::SERVER_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let prev = take_previous_vm_thread(&mut vm_thread_lock());
+            assert!(prev.is_none(), "no VM thread should be running in tests");
+        }
+        assert!(!listen_in_progress());
+
+        *vm_thread_lock() = Some(std::thread::spawn(|| {}));
+        assert!(listen_in_progress(), "live VM thread must block listen");
+        let handle = take_previous_vm_thread(&mut vm_thread_lock());
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+        assert!(!listen_in_progress());
+
+        super::super::SERVER_STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(listen_in_progress(), "started flag must block listen");
+        super::super::SERVER_STARTED.store(saved_started, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[actix_web::test]
+    async fn test_bind_failure_joins_vm_thread_and_clears_running() {
+        let _guard = VM_THREAD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Occupy a port so the actix bind fails after the VM thread
+        // has spawned. The failure must still stop and join the VM
+        // thread, clear the running flag, and keep job definitions
+        // for a retry.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy a test port");
+        let port = listener.local_addr().expect("listener addr").port();
+        let running = Arc::new(Mutex::new(true));
+        let job_registry = Arc::new(JobRegistry::new());
+        let job_id = job_registry
+            .register(None, 60, "job".to_string())
+            .expect("under the job cap");
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+
+        let result = run_server(
+            "127.0.0.1".to_string(),
+            port,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            CorsConfig::default(),
+            false,
+            TlsConfig::default(),
+            tokio::sync::broadcast::channel(10).0,
+            Arc::new(DashMap::new()),
+            Arc::new(DashMap::new()),
+            Arc::new(DashMap::new()),
+            Arc::new(DashMap::new()),
+            Arc::new(Mutex::new(None)),
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+            shutdown_rx,
+            Arc::new(Mutex::new(VmPtr(std::ptr::null_mut()))),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::clone(&running),
+            None,
+            Arc::new(std::sync::atomic::AtomicUsize::new(1024)),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            30_000,
+            String::new(),
+            None,
+            false,
+            100,
+            1024,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(DashMap::new()),
+            Arc::new(DashMap::new()),
+            100,
+            10,
+            100,
+            Arc::new(Mutex::new(false)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(DashMap::new()),
+            100,
+            false,
+            false,
+            Arc::clone(&job_registry),
+        )
+        .await;
+
+        assert!(result.is_err(), "bind on an occupied port must fail");
+        assert!(!*running.lock(), "running flag must be cleared");
+        assert!(
+            vm_thread_lock().is_none(),
+            "VM thread must be stopped and joined after a bind failure"
+        );
+        assert!(
+            job_registry.contains(job_id),
+            "failed listen must keep job definitions"
+        );
+        drop(listener);
+    }
+
+    #[test]
+    fn test_collect_vm_work_caps_receives_per_iteration() {
+        // Under load the drain must stop at the cap and dispatch
+        // instead of refilling forever as workers free channel slots.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(512);
+        for i in 0..300u64 {
+            tx.try_send(VmWork::Job {
+                handler_name: "job".to_string(),
+                job_id: i + 1,
+                done_tx: None,
+            })
+            .expect("test channel holds 300 items");
+        }
+        let mut backlog: VecDeque<VmWork> = VecDeque::new();
+        let (batch, shutdown) = collect_vm_work(&mut rx, &mut backlog).expect("channel open");
+        assert!(batch.is_empty(), "job work goes to the backlog");
+        assert!(!shutdown);
+        assert_eq!(backlog.len(), VM_DRAIN_CAP);
+
+        // The next iteration drains the rest without blocking.
+        let (batch, shutdown) = collect_vm_work(&mut rx, &mut backlog).expect("channel open");
+        assert!(batch.is_empty());
+        assert!(!shutdown);
+        assert_eq!(backlog.len(), 300);
+    }
+
+    #[test]
+    fn test_collect_vm_work_reports_shutdown_and_stops_draining() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        tx.try_send(VmWork::Job {
+            handler_name: "job".to_string(),
+            job_id: 1,
+            done_tx: None,
+        })
+        .expect("send job");
+        tx.try_send(VmWork::Shutdown).expect("send shutdown");
+        tx.try_send(VmWork::Job {
+            handler_name: "job".to_string(),
+            job_id: 2,
+            done_tx: None,
+        })
+        .expect("send job after shutdown");
+        let mut backlog: VecDeque<VmWork> = VecDeque::new();
+        let (batch, shutdown) = collect_vm_work(&mut rx, &mut backlog).expect("channel open");
+        assert!(batch.is_empty());
+        assert!(shutdown, "shutdown must be reported to the loop");
+        assert_eq!(backlog.len(), 1, "work after shutdown stays queued");
+        assert!(
+            matches!(rx.try_recv(), Ok(VmWork::Job { job_id: 2, .. })),
+            "drain must stop at shutdown"
+        );
+    }
+
+    #[test]
+    fn test_collect_vm_work_closed_channel_returns_none() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        drop(tx);
+        let mut backlog: VecDeque<VmWork> = VecDeque::new();
+        assert!(collect_vm_work(&mut rx, &mut backlog).is_none());
+    }
+
+    #[test]
+    fn test_collect_vm_work_splits_http_batch_from_backlog() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        let ctx = RequestContext {
+            id: 1,
+            request_id: "req-1".to_string(),
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            uri: "/".to_string(),
+            params: HashMap::new(),
+            query: std::sync::OnceLock::new(),
+            form: HashMap::new(),
+            headers: actix_web::http::header::HeaderMap::new(),
+            cookie_header: String::new(),
+            body: Vec::new(),
+            handler_name: "h".to_string(),
+            files: Vec::new(),
+            session_id: String::new(),
+            peer_addr: "127.0.0.1".to_string(),
+            client_ip: "127.0.0.1".to_string(),
+        };
+        let meta = Arc::new(RouteMeta {
+            handler_name: "h".to_string(),
+            constraints: Vec::new(),
+            rate_limit: None,
+            before_middleware: Vec::new(),
+            after_middleware: Vec::new(),
+            limiter: std::sync::OnceLock::new(),
+            body_validator: None,
+            params_validator: None,
+        });
+        tx.try_send(VmWork::Http {
+            ctx,
+            meta,
+            response_tx,
+        })
+        .expect("send http");
+        tx.try_send(VmWork::Job {
+            handler_name: "job".to_string(),
+            job_id: 1,
+            done_tx: None,
+        })
+        .expect("send job");
+        let mut backlog: VecDeque<VmWork> = VecDeque::new();
+        let (batch, shutdown) = collect_vm_work(&mut rx, &mut backlog).expect("channel open");
+        assert!(!shutdown);
+        assert_eq!(batch.len(), 1, "http work forms the batch");
+        assert_eq!(backlog.len(), 1, "job work waits in the backlog");
     }
 
     #[test]
@@ -1408,6 +1920,59 @@ mod tests {
         assert_eq!(resp.status(), 503);
 
         let req = aw_test::TestRequest::get().uri("/files/a/b").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 503);
+    }
+
+    #[actix_web::test]
+    async fn test_first_segment_param_registered_after_framework_endpoints() {
+        // A first-segment parameter route matches single-segment
+        // framework paths, so it must not shadow them even when it
+        // is listed first.
+        let routes = vec![RouteDefinition {
+            method: "GET".into(),
+            path: "/{id}".into(),
+            handler_name: "by_id".into(),
+            description: None,
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
+        }];
+        let spec = r#"{"openapi":"3.1.0","info":{"title":"Bolt API","version":"1.0.0"}}"#;
+
+        let route_metas = build_route_metas(&routes).expect("test routes have valid schemas");
+        let state_data = web::Data::new(build_test_app_state());
+        let app = aw_test::init_service(build_route_app(
+            App::new().app_data(state_data),
+            &routes,
+            &route_metas,
+            &[],
+            &[],
+            &[],
+            &Some(spec.to_string()),
+        ))
+        .await;
+
+        // Framework endpoints win over the parameter route.
+        let req = aw_test::TestRequest::get().uri("/docs").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 302);
+
+        let req = aw_test::TestRequest::get()
+            .uri("/openapi.json")
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200);
+
+        // The parameter route still handles other single-segment
+        // paths. It dispatches to the VM, which is absent in tests,
+        // so the handler yields 503, proving the route matched.
+        let req = aw_test::TestRequest::get().uri("/123").to_request();
         let resp = aw_test::call_service(&app, req).await;
         assert_eq!(resp.status(), 503);
     }

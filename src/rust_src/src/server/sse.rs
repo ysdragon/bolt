@@ -455,6 +455,16 @@ bolt_func!(bolt_sse_filter_params, |p| {
 
 /// bolt_sse_max_subscribers(server, max) → set max concurrent SSE subscribers per route
 bolt_func!(bolt_sse_max_subscribers, |p| {
+    // The limit is copied into AppState at listen time, so changing
+    // it while the server runs would silently have no effect.
+    if super::SERVER_STARTED.load(std::sync::atomic::Ordering::SeqCst) {
+        ring_error!(
+            p,
+            "configuration cannot change after the server has started"
+        );
+        return;
+    }
+
     ring_check_paracount!(p, 2);
     ring_check_cpointer!(p, 1);
     ring_check_number!(p, 2);

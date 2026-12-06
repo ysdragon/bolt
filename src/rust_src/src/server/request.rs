@@ -30,7 +30,6 @@ use ring_lang_rs::{
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -151,22 +150,82 @@ pub(crate) fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
         })
 }
 
+/// Cookie name carrying the session id for the active cookie mode.
+///
+/// Secure mode (TLS or forced secure cookies) uses the `__Host-` name,
+/// which browsers only accept together with the Secure flag; plain mode
+/// uses the bare name because browsers reject `__Host-` cookies without
+/// Secure. Reading only the mode-appropriate name keeps a sibling
+/// subdomain from planting a plain-name cookie that secure mode would
+/// then honor, and keeps a cleared secure cookie from being revived by
+/// a leftover plain one.
+pub(crate) fn session_cookie_name(secure_cookies: bool) -> &'static str {
+    if secure_cookies {
+        "__Host-BOLTSESSION"
+    } else {
+        "BOLTSESSION"
+    }
+}
+
+/// Resolve the session id from a raw `Cookie` header for the active mode.
+///
+/// Only the mode-appropriate cookie name is read (see
+/// [`session_cookie_name`]). A missing or unverifiable cookie yields a
+/// fresh id, so a planted or forged value never becomes the session.
+pub(crate) fn session_id_from_cookies(
+    cookie_header: &str,
+    secret: &str,
+    secure_cookies: bool,
+) -> String {
+    match cookie_value(cookie_header, session_cookie_name(secure_cookies)) {
+        Some(signed) => super::sessions::verify_session_id(&signed, secret)
+            .unwrap_or_else(super::sessions::generate_session_id),
+        None => super::sessions::generate_session_id(),
+    }
+}
+
 /// Minimal header access shared by request headers and the temporary maps
 /// built by non-HTTP paths. Keeps `resolve_client_ip` generic without
 /// allocating a `HashMap` copy of every header.
 pub(crate) trait HeaderLookup {
     fn header(&self, name: &str) -> Option<&str>;
+
+    /// All values for `name` joined as one comma-separated list.
+    ///
+    /// Proxies may send a list header such as `X-Forwarded-For` as
+    /// several lines instead of one comma-joined line. Reading only
+    /// the first line would drop the hops added by later proxies, so
+    /// list headers must go through this joined view. Values that
+    /// are not valid header text are skipped.
+    fn header_joined(&self, name: &str) -> Option<Cow<'_, str>>;
 }
 
 impl HeaderLookup for HeaderMap {
     fn header(&self, name: &str) -> Option<&str> {
         self.get(name).and_then(|value| value.to_str().ok())
     }
+
+    fn header_joined(&self, name: &str) -> Option<Cow<'_, str>> {
+        let values: Vec<&str> = self
+            .get_all(name)
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        match values.len() {
+            0 => None,
+            1 => Some(Cow::Borrowed(values[0])),
+            _ => Some(Cow::Owned(values.join(", "))),
+        }
+    }
 }
 
 impl HeaderLookup for HashMap<String, String> {
     fn header(&self, name: &str) -> Option<&str> {
         self.get(name).map(std::string::String::as_str)
+    }
+
+    fn header_joined(&self, name: &str) -> Option<Cow<'_, str>> {
+        self.get(name)
+            .map(|value| Cow::Borrowed(value.as_str()))
     }
 }
 
@@ -193,7 +252,7 @@ pub(crate) fn resolve_client_ip<H: HeaderLookup>(
     let is_trusted = peer_ip.is_some_and(|ip| proxy_networks.iter().any(|net| net.contains(ip)));
 
     if is_trusted {
-        if let Some(forwarded) = headers.header("x-forwarded-for") {
+        if let Some(forwarded) = headers.header_joined("x-forwarded-for") {
             let mut client_ip = peer_addr.to_string();
             // Walk right-to-left: the rightmost entries were added by the
             // closest (and therefore trusted) proxies.
@@ -228,6 +287,20 @@ pub(crate) fn resolve_client_ip<H: HeaderLookup>(
     }
 
     peer_addr.to_string()
+}
+
+/// Parse a resolved client address for allow-list checks.
+///
+/// Unparseable input (including the empty string used when the peer
+/// address is unknown) falls back to the unspecified address, which
+/// matches no allow-list entry in practice and therefore fails
+/// closed when a whitelist is configured. The address is parsed as
+/// written: IPv6 loopback stays IPv6 so `::1/128` entries work, and
+/// the allow check itself bridges loopback to `127.0.0.1` entries.
+pub(crate) fn parse_client_ip(client_ip_str: &str) -> std::net::IpAddr {
+    client_ip_str
+        .parse::<std::net::IpAddr>()
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
 }
 
 static REQUEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -309,17 +382,7 @@ pub(crate) async fn handle_request(
     let client_ip_str = resolve_client_ip(&peer_addr, req.headers(), &state.proxy_networks);
 
     if !state.ip_whitelist.is_empty() || !state.ip_blacklist.is_empty() {
-        let parsed_ip = if client_ip_str == "::1" {
-            std::net::IpAddr::from_str("127.0.0.1").unwrap_or_else(|_| {
-                std::net::IpAddr::from_str("0.0.0.0").expect("literal IP address always parses")
-            })
-        } else {
-            client_ip_str
-                .parse::<std::net::IpAddr>()
-                .unwrap_or_else(|_| {
-                    std::net::IpAddr::from_str("0.0.0.0").expect("literal IP address always parses")
-                })
-        };
+        let parsed_ip = parse_client_ip(&client_ip_str);
 
         if !is_ip_allowed(parsed_ip, &state.ip_whitelist, &state.ip_blacklist) {
             return HttpResponse::Forbidden()
@@ -521,17 +584,12 @@ pub(crate) async fn handle_request(
         (body_vec, Vec::new(), form)
     };
 
-    // Read and verify signed session ID to prevent fixation attacks
-    let session_id = {
-        let raw_cookie = cookie_value(&cookie_header, "__Host-BOLTSESSION")
-            .or_else(|| cookie_value(&cookie_header, "BOLTSESSION"));
-
-        match raw_cookie {
-            Some(signed) => super::sessions::verify_session_id(&signed, &state.session_secret)
-                .unwrap_or_else(super::sessions::generate_session_id),
-            None => super::sessions::generate_session_id(),
-        }
-    };
+    // Read and verify the signed session ID to prevent fixation
+    // attacks. Only the cookie name for the active mode is read, so a
+    // plain-name cookie planted by a sibling subdomain is never
+    // honored in secure mode.
+    let session_id =
+        session_id_from_cookies(&cookie_header, &state.session_secret, state.secure_cookies);
 
     let method = req.method().to_string();
     let matched_path = req.match_pattern().unwrap_or_default();
@@ -1164,6 +1222,31 @@ mod tests {
     }
 
     #[test]
+    fn test_session_cookie_secure_mode_ignores_plain_cookie() {
+        let secret = "test-secret";
+        let id = super::super::sessions::generate_session_id();
+        let signed = super::super::sessions::sign_session_id(&id, secret).unwrap();
+        let header = format!("BOLTSESSION={signed}");
+        // Secure mode reads only the __Host- name, so a validly signed
+        // plain cookie (plantable by a sibling subdomain) is ignored and
+        // a fresh id is issued instead.
+        assert_ne!(session_id_from_cookies(&header, secret, true), id);
+        // Plain mode still accepts the plain cookie.
+        assert_eq!(session_id_from_cookies(&header, secret, false), id);
+    }
+
+    #[test]
+    fn test_session_cookie_secure_mode_accepts_host_cookie() {
+        let secret = "test-secret";
+        let id = super::super::sessions::generate_session_id();
+        let signed = super::super::sessions::sign_session_id(&id, secret).unwrap();
+        let header = format!("__Host-BOLTSESSION={signed}");
+        assert_eq!(session_id_from_cookies(&header, secret, true), id);
+        // Plain mode reads only the bare name.
+        assert_ne!(session_id_from_cookies(&header, secret, false), id);
+    }
+
+    #[test]
     fn test_request_context_creation() {
         let ctx = RequestContext {
             id: 1,
@@ -1335,6 +1418,60 @@ mod tests {
         assert_eq!(
             resolve_client_ip("10.0.0.1", &headers, &proxy_networks),
             "203.0.113.7"
+        );
+    }
+
+    #[test]
+    fn test_resolve_client_ip_joins_repeated_xff_lines() {
+        // Two forwarded-for lines: the second line carries the
+        // newer chain. Walking only the first line would resolve
+        // to the older client address.
+        let mut headers = HeaderMap::new();
+        headers.append(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("198.51.100.9, 10.0.0.9"),
+        );
+        headers.append(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.7, 10.0.0.8"),
+        );
+        let proxy_networks = parse_proxy_networks(&["10.0.0.0/8".to_string()]);
+        assert_eq!(
+            resolve_client_ip("10.0.0.1", &headers, &proxy_networks),
+            "203.0.113.7",
+            "second line rightmost non-trusted address must win"
+        );
+        // An untrusted peer still cannot inject forwarded headers.
+        assert_eq!(
+            resolve_client_ip("8.8.8.8", &headers, &proxy_networks),
+            "8.8.8.8"
+        );
+    }
+
+    #[test]
+    fn test_parse_client_ip_keeps_ipv6_loopback() {
+        // IPv6 loopback must stay IPv6 so ::1/128 allow-list entries
+        // can match; the allow check bridges it to 127.0.0.1 entries.
+        assert_eq!(
+            parse_client_ip("::1"),
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(
+            parse_client_ip("127.0.0.1"),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            parse_client_ip("203.0.113.7"),
+            "203.0.113.7".parse::<std::net::IpAddr>().unwrap()
+        );
+        // Unknown or garbage input fails closed to unspecified.
+        assert_eq!(
+            parse_client_ip(""),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(
+            parse_client_ip("not-an-ip"),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
         );
     }
 

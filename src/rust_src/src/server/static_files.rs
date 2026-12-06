@@ -17,9 +17,7 @@ use ring_lang_rs::{
     ring_api_getcpointer, ring_check_cpointer, ring_check_paracount, ring_check_string, ring_error,
     ring_get_string, ring_ret_number,
 };
-use std::str::FromStr;
-
-use super::{AppState, HttpServer, resolve_client_ip};
+use super::{AppState, HttpServer, parse_client_ip, resolve_client_ip};
 use crate::HTTP_SERVER_TYPE;
 
 /// Static file route
@@ -72,17 +70,7 @@ pub(crate) fn check_openapi_ip(req: &HttpRequest, state: &AppState) -> Option<Ht
         return None;
     }
 
-    let parsed_ip = if client_ip_str == "::1" {
-        std::net::IpAddr::from_str("127.0.0.1").unwrap_or_else(|_| {
-            std::net::IpAddr::from_str("0.0.0.0").expect("literal IP address always parses")
-        })
-    } else {
-        client_ip_str
-            .parse::<std::net::IpAddr>()
-            .unwrap_or_else(|_| {
-                std::net::IpAddr::from_str("0.0.0.0").expect("literal IP address always parses")
-            })
-    };
+    let parsed_ip = parse_client_ip(&client_ip_str);
 
     if !is_ip_allowed(parsed_ip, &state.ip_whitelist, &state.ip_blacklist) {
         return Some(HttpResponse::Forbidden().body("Forbidden"));
