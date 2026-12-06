@@ -1149,7 +1149,7 @@ Register SSE endpoint for clients to subscribe.
 @sse("/events")
 ```
 
-SSE admission counts against the global per-IP rate limiter (`$bolt.rateLimit()`): each subscriber connection is admitted through the same tracked-identity table that `$bolt.checkRateLimit()` uses, so rapid reconnects cannot churn connections without bound. Because the table is finite (see `setRateLimitCap()`), a flood of distinct SSE client identities can fill it; while it is full, previously untracked HTTP clients are denied by `checkRateLimit()` until expired entries are reclaimed by the periodic cleanup. This fail-closed behavior is intentional. Size the cap with SSE traffic in mind when both features are used.
+When enabled, SSE admission counts against the global per-IP rate limiter (`$bolt.rateLimit()`): each subscriber connection is admitted through the same tracked-identity table that `$bolt.checkRateLimit()` uses, so rapid reconnects cannot churn connections without bound. A rate-limited subscriber receives a 429 Too Many Requests response from `handle_sse`, distinct from the 503 returned when the `sseMaxSubscribers` limit is reached. Until `$bolt.rateLimit()` enables the limiter, SSE connections neither consume quota nor populate the table. Because the table is finite (see `setRateLimitCap()`), a flood of distinct SSE client identities can fill it; while it is full, previously untracked HTTP clients are denied by `checkRateLimit()` until expired entries are reclaimed by the periodic cleanup. This fail-closed behavior is intentional. Size the cap with SSE traffic in mind when both features are used.
 
 ### $bolt.sseFilterParams(cPath)
 Enable param-based event filtering for an SSE route. When enabled, subscribers only receive events whose params match their route params. Off by default.
@@ -2016,7 +2016,7 @@ line terminators (LF, CR, U+2028, U+2029) emitted as escape sequences.
 
 ```ring
 escaped = s.escapeJs("hello 'world'" + nl + "newline")
-# Returns: "hello \'world\' \n newline"
+# Returns: "hello \'world\' \x0A newline"
 ```
 
 ### s.escapeJsDq(cInput)

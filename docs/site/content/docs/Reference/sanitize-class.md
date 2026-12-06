@@ -47,7 +47,7 @@ Escape string for safe use in single-quoted JavaScript string literals.
 
 ```ring
 escaped = s.escapeJs("hello 'world'" + nl + "newline")
-# Returns: "hello \'world\' \n newline"
+# Returns: "hello \'world\' \x0A newline"
 ```
 
 ### s.escapeJsDq(cInput)

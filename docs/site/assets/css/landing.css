@@ -360,8 +360,10 @@ body.landing svg.ic {
   height: auto;
   will-change: transform;
 }
-/* Set by landing.js when an animated element leaves the viewport. */
-.anim-off {
+/* Set by landing.js when an animated element leaves the viewport.
+   The compound selectors outrank the animation shorthands on the
+   same elements, which would otherwise reset the play state. */
+.rings svg.anim-off, .livewire.anim-off {
   animation-play-state: paused;
 }
 @media (prefers-reduced-motion: no-preference) {

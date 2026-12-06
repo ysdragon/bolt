@@ -21,6 +21,24 @@ def test_free_after_stop_releases_server(tmp_path):
     # handler, so the trailing block runs exactly once, on the main
     # thread after SIGTERM stops the server and bolt_listen returns.
     port = 8977
+    # Prove the port is free before spawning, so the TCP readiness
+    # probe below can only be answered by this child. Without this,
+    # a stale listener on the port could make readiness pass while
+    # the spawned server fails to bind. Mirrors the port-free proof
+    # conftest.py applies to module servers.
+    deadline = time.monotonic() + 5
+    while True:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", port))
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise AssertionError(
+                        f"port {port} already in use before server start"
+                    )
+        time.sleep(0.1)
     env = os.environ.copy()
     env["BOLT_TEST_PORT"] = str(port)
     script = tmp_path / "free_probe.ring"
@@ -49,6 +67,7 @@ def test_free_after_stop_releases_server(tmp_path):
     try:
         ready = False
         for _ in range(40):
+            assert proc.poll() is None, "server exited before becoming ready"
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=1):
                     ready = True

@@ -46,6 +46,8 @@ if hash.verifyArgon2("mypassword", hashed)
 ok
 
 # Bcrypt
+# Bcrypt passwords must be at most 71 bytes: a password of 72 bytes or
+# more raises an error when hashing and never verifies.
 hashed = hash.bcrypt("mypassword")
 if hash.verifyBcrypt("mypassword", hashed)
     # Password correct
@@ -204,7 +206,7 @@ escaped = s.escapeAttr('x onerror=alert(1)')
 
 # Escape for JavaScript string literals
 escaped = s.escapeJs("hello 'world'" + nl + "newline")
-# Returns: "hello \'world\' \n newline"
+# Returns: "hello \'world\' \x0A newline"
 
 # Escape for double-quoted JavaScript string literals
 escaped = s.escapeJsDq('hello "world"')
