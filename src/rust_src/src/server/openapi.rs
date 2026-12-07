@@ -637,6 +637,21 @@ pub(crate) fn generate_openapi_spec(
 
     for route in routes {
         let shape = openapi_operation_shape(&route.path);
+
+        // Resolve the OpenAPI method first: an unsupported method
+        // is skipped, so it must not claim the first spelling for
+        // the shape or the operation key.
+        let http_method = match route.method.to_uppercase().as_str() {
+            "GET" => HttpMethod::Get,
+            "POST" => HttpMethod::Post,
+            "PUT" => HttpMethod::Put,
+            "DELETE" => HttpMethod::Delete,
+            "PATCH" => HttpMethod::Patch,
+            "HEAD" => HttpMethod::Head,
+            "OPTIONS" => HttpMethod::Options,
+            _ => continue,
+        };
+
         let operation_key = (route.method.to_uppercase(), shape.clone());
         if !seen_operations.insert(operation_key) {
             continue;
@@ -675,17 +690,6 @@ pub(crate) fn generate_openapi_spec(
 
         let operation = op_builder.build();
 
-        let http_method = match route.method.to_uppercase().as_str() {
-            "GET" => HttpMethod::Get,
-            "POST" => HttpMethod::Post,
-            "PUT" => HttpMethod::Put,
-            "DELETE" => HttpMethod::Delete,
-            "PATCH" => HttpMethod::Patch,
-            "HEAD" => HttpMethod::Head,
-            "OPTIONS" => HttpMethod::Options,
-            _ => continue,
-        };
-
         let path_item = PathItem::new(http_method, operation);
         paths_builder = paths_builder.path(path_key, path_item);
     }
@@ -717,7 +721,9 @@ pub(crate) fn generate_openapi_spec(
 /// is skipped; distinct methods on one path stay separate operations.
 /// A method registered under a later spelling of a shape has its
 /// schemas attached to the operation under the first spelling, which
-/// is the path key the generated document publishes.
+/// is the path key the generated document publishes. An unsupported
+/// method is skipped before it can claim a spelling, same as in the
+/// generation pass.
 fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
     if routes.iter().all(|route| {
         route.body_schema.is_none()
@@ -735,6 +741,17 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
     let mut first_spelling: HashMap<String, String> = HashMap::new();
 
     for route in routes {
+        // Resolve the method first: an unsupported method has no
+        // operation in the document, so it must not claim the
+        // first spelling for the shape.
+        let method = route.method.to_lowercase();
+        if !matches!(
+            method.as_str(),
+            "get" | "post" | "put" | "delete" | "patch" | "head" | "options"
+        ) {
+            continue;
+        }
+
         let shape = openapi_operation_shape(&route.path);
         let operation_key = (route.method.to_uppercase(), shape.clone());
         if !seen_operations.insert(operation_key) {
@@ -746,7 +763,6 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
             .or_insert_with(|| route.path.clone())
             .clone();
 
-        let method = route.method.to_lowercase();
         let Some(operation) = doc
             .get_mut("paths")
             .and_then(|paths| paths.get_mut(&path_key))
@@ -779,7 +795,17 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
         if let Some(schema_text) = &route.params_schema
             && let Ok(schema) = serde_json::from_str::<serde_json::Value>(schema_text)
         {
-            inject_parameter_schemas(operation, &schema);
+            // A route merged under a later spelling names its path
+            // values after its own placeholders, while the document
+            // publishes the first spelling's names, so property
+            // names are renamed positionally onto the published
+            // names. When the two spellings name different numbers
+            // of parameters there is no sound mapping, so the params
+            // schema is skipped rather than attached to the wrong
+            // parameter.
+            if let Some(rename) = params_schema_rename(&route.path, &path_key) {
+                inject_parameter_schemas(operation, &schema, &rename);
+            }
         }
 
         if !route.response_schemas.is_empty() {
@@ -1265,6 +1291,22 @@ fn find_anchor<'a>(
     }
 }
 
+/// Positional rename of a route's path-parameter names onto the
+/// published path key's names: the route's placeholders in order
+/// map to the published key's placeholders in order. Returns `None`
+/// when the two spellings name different numbers of parameters,
+/// which only happens for an anonymous wildcard spelling, so the
+/// caller skips the params schema instead of attaching it to the
+/// wrong parameter.
+fn params_schema_rename(route_path: &str, published_path: &str) -> Option<HashMap<String, String>> {
+    let route_params = extract_path_params(route_path);
+    let published_params = extract_path_params(published_path);
+    if route_params.len() != published_params.len() {
+        return None;
+    }
+    Some(route_params.into_iter().zip(published_params).collect())
+}
+
 /// Attach params-schema properties to an operation's parameters.
 ///
 /// A property whose name matches a path parameter already in the
@@ -1276,10 +1318,14 @@ fn find_anchor<'a>(
 /// schema are inlined first (see [`resolve_local_refs`]) so
 /// references into the schema's own definitions resolve in the
 /// generated document. A schema that cannot be inlined safely is
-/// omitted rather than emitted with a dangling reference.
+/// omitted rather than emitted with a dangling reference. Property
+/// and required names are renamed through `rename` before matching,
+/// so a route merged under another spelling's path key still lands
+/// its path-parameter schemas on the published names.
 fn inject_parameter_schemas(
     operation: &mut serde_json::Map<String, serde_json::Value>,
     schema: &serde_json::Value,
+    rename: &HashMap<String, String>,
 ) {
     let parameters = operation
         .entry("parameters")
@@ -1311,6 +1357,29 @@ fn inject_parameter_schemas(
     collect_param_schema_parts(&resolved, &mut properties, &mut required);
     if properties.is_empty() && required.is_empty() {
         return;
+    }
+
+    // Rename path-parameter properties onto the published
+    // spelling's names. The rename happens here, after the schema
+    // is resolved and its parts collected, so properties carried by
+    // a root $ref or an allOf member are renamed too. If two
+    // properties would land on one name, the schema cannot be
+    // attributed safely, so it is skipped whole.
+    if !rename.is_empty() {
+        let mut renamed = serde_json::Map::with_capacity(properties.len());
+        for (name, property_schema) in properties {
+            let target = rename.get(&name).cloned().unwrap_or(name);
+            if renamed.contains_key(&target) {
+                return;
+            }
+            renamed.insert(target, property_schema);
+        }
+        properties = renamed;
+        for name in &mut required {
+            if let Some(target) = rename.get(name.as_str()) {
+                *name = target.clone();
+            }
+        }
     }
 
     for (name, property_schema) in &properties {
@@ -1494,7 +1563,7 @@ mod tests {
             "type": "object",
             "properties": {"id": {"type": "string", "pattern": "^[0-9]+$"}}
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -1529,7 +1598,7 @@ mod tests {
                 "verbose": {"$ref": "#/$defs/flag"}
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -1817,7 +1886,7 @@ mod tests {
                 }
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -1852,7 +1921,7 @@ mod tests {
             "type": "object",
             "required": ["id", "q"]
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -1903,7 +1972,7 @@ mod tests {
                 }
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -1949,7 +2018,7 @@ mod tests {
                 }
             ]
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -1989,7 +2058,7 @@ mod tests {
                 "verbose": {"$ref": "#/definitions/flag"}
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -2024,7 +2093,7 @@ mod tests {
                 "verbose": {"$ref": "#/$defs/flag"}
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -2053,7 +2122,7 @@ mod tests {
                 "verbose": {"$ref": "#/$defs/flag", "description": "verbosity"}
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -2083,7 +2152,7 @@ mod tests {
                 "payload": {"$ref": "#/$defs/obj", "properties": {"y": {"type": "integer"}}}
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -2178,7 +2247,7 @@ mod tests {
                 "verbose": {"$ref": "#/$defs/loop"}
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -2200,7 +2269,7 @@ mod tests {
                 "verbose": {"$ref": "#/$defs/missing"}
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -2224,7 +2293,7 @@ mod tests {
                 "verbose": {"$ref": "#flag"}
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -2260,7 +2329,7 @@ mod tests {
             "properties": {"verbose": {"$ref": "#/$defs/d0"}}
         });
         let mut operation = serde_json::Map::new();
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -2502,7 +2571,7 @@ mod tests {
                 "verbose": {"$ref": "#/$defs/a%20b"}
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -2533,7 +2602,7 @@ mod tests {
                 "verbose": {"$ref": "#/definitions/a%20b"}
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -2566,7 +2635,7 @@ mod tests {
                 "verbose": {"$ref": "#/$defs/a%7E1b"}
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -2596,7 +2665,7 @@ mod tests {
                 "level": {"$ref": "#/$defs/a%"}
             }
         });
-        inject_parameter_schemas(&mut operation, &schema);
+        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
 
         let parameters = operation["parameters"]
             .as_array()
@@ -3006,6 +3075,182 @@ mod tests {
 
         let spec = generate_openapi_spec(&routes, "API", "1.0", "");
         assert!(!spec.contains("\"/trace\""));
+    }
+
+    #[test]
+    fn test_generate_openapi_spec_unsupported_method_does_not_claim_first_spelling() {
+        // An unsupported method is skipped by the document, so it
+        // must not claim the first spelling for the shape: the
+        // TRACE route on /u/{name} registers before GET /u/{id},
+        // and the GET must still publish under /u/{id}.
+        let routes = [
+            plain_route("TRACE", "/u/{name}", "Trace route"),
+            plain_route("GET", "/u/{id}", "Get route"),
+        ];
+
+        let spec = generate_openapi_spec(&routes, "API", "1.0", "");
+        let doc: serde_json::Value =
+            serde_json::from_str(&spec).expect("generated spec is valid JSON");
+        assert!(
+            doc["paths"].get("/u/{name}").is_none(),
+            "an unsupported method must not claim the first spelling: {}",
+            doc["paths"]
+        );
+        assert_eq!(
+            doc["paths"]["/u/{id}"]["get"]["description"].as_str(),
+            Some("Get route")
+        );
+    }
+
+    #[test]
+    fn test_inject_route_schemas_unsupported_method_does_not_claim_first_spelling() {
+        // Same claim-before-check hazard inside the schema
+        // injection pass: the document already publishes /u/{id},
+        // so a TRACE route on /u/{name} must not steer the GET
+        // schemas to a path key that does not exist.
+        let spec =
+            r#"{"paths":{"/u/{id}":{"get":{"responses":{"200":{"description":"Success"}}}}}}"#;
+        let routes = [
+            RouteDefinition {
+                body_schema: Some(
+                    "{\"type\":\"object\",\"properties\":{\"traced\":{\"type\":\"string\"}}}"
+                        .into(),
+                ),
+                ..plain_route("TRACE", "/u/{name}", "Trace route")
+            },
+            RouteDefinition {
+                body_schema: Some(
+                    "{\"type\":\"object\",\"properties\":{\"got\":{\"type\":\"string\"}}}".into(),
+                ),
+                ..plain_route("GET", "/u/{id}", "Get route")
+            },
+        ];
+
+        let out = inject_route_schemas(spec, &routes);
+        let doc: serde_json::Value =
+            serde_json::from_str(&out).expect("injected spec is valid JSON");
+        let body_schema =
+            &doc["paths"]["/u/{id}"]["get"]["requestBody"]["content"]["application/json"]["schema"];
+        assert!(
+            body_schema["properties"].get("got").is_some(),
+            "the GET body schema must land under the published path key: {body_schema}"
+        );
+    }
+
+    #[test]
+    fn test_generate_openapi_spec_shadowed_spelling_params_schema_remaps_to_first_spelling() {
+        // POST /u/{name} merges under the first spelling /u/{id},
+        // and its params schema names the path value `name`. The
+        // schema must land on the published path parameter `id`,
+        // not as a stray required query parameter named `name`,
+        // since the runtime validates the path value under `name`.
+        let routes = [
+            plain_route("GET", "/u/{id}", "Get route"),
+            RouteDefinition {
+                params_schema: Some(
+                    "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"integer\"}},\"required\":[\"name\"]}"
+                        .into(),
+                ),
+                ..plain_route("POST", "/u/{name}", "Post route")
+            },
+        ];
+
+        let spec = generate_openapi_spec(&routes, "API", "1.0", "");
+        let doc: serde_json::Value =
+            serde_json::from_str(&spec).expect("generated spec is valid JSON");
+        let post_params = doc["paths"]["/u/{id}"]["post"]["parameters"]
+            .as_array()
+            .expect("post parameters");
+        assert_eq!(
+            post_params.len(),
+            1,
+            "merged post declares one parameter, the published path parameter: {post_params:?}"
+        );
+        assert_eq!(post_params[0]["name"].as_str(), Some("id"));
+        assert_eq!(post_params[0]["in"].as_str(), Some("path"));
+        assert_eq!(
+            post_params[0]["schema"]["type"].as_str(),
+            Some("integer"),
+            "the params schema must land on the published path parameter"
+        );
+        assert!(
+            !post_params
+                .iter()
+                .any(|param| param["name"].as_str() == Some("name")),
+            "no stray query parameter named after the shadowed spelling: {post_params:?}"
+        );
+    }
+
+    #[test]
+    fn test_generate_openapi_spec_params_schema_skipped_when_placeholder_counts_differ() {
+        // GET /f/{id:.*} and POST /f/{_:.*} share a shape, but the
+        // anonymous wildcard spelling names no parameter, so its
+        // placeholders cannot be mapped onto the published ones.
+        // The params schema is skipped whole rather than attached
+        // to the wrong parameter.
+        let routes = [
+            plain_route("GET", "/f/{id:.*}", "Get route"),
+            RouteDefinition {
+                params_schema: Some(
+                    "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}"
+                        .into(),
+                ),
+                ..plain_route("POST", "/f/{_:.*}", "Post route")
+            },
+        ];
+
+        let spec = generate_openapi_spec(&routes, "API", "1.0", "");
+        let doc: serde_json::Value =
+            serde_json::from_str(&spec).expect("generated spec is valid JSON");
+        let post_params = doc["paths"]["/f/{id:.*}"]["post"]["parameters"]
+            .as_array()
+            .expect("post parameters");
+        assert_eq!(
+            post_params.len(),
+            1,
+            "only the published path parameter remains when the params schema is skipped: {post_params:?}"
+        );
+        assert_eq!(post_params[0]["name"].as_str(), Some("id"));
+        assert!(
+            post_params[0].get("schema").is_none(),
+            "no schema is attached to a parameter it does not describe"
+        );
+    }
+
+    #[test]
+    fn test_generate_openapi_spec_params_schema_skipped_on_rename_collision() {
+        // The POST names its path value `name` and also declares a
+        // query parameter `id`; renaming `name` onto the published
+        // `id` would merge the two, so the params schema is skipped
+        // whole rather than attributing one schema to the other
+        // parameter.
+        let routes = [
+            plain_route("GET", "/u/{id}", "Get route"),
+            RouteDefinition {
+                params_schema: Some(
+                    "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"integer\"},\"id\":{\"type\":\"string\"}},\"required\":[\"name\"]}"
+                        .into(),
+                ),
+                ..plain_route("POST", "/u/{name}", "Post route")
+            },
+        ];
+
+        let spec = generate_openapi_spec(&routes, "API", "1.0", "");
+        let doc: serde_json::Value =
+            serde_json::from_str(&spec).expect("generated spec is valid JSON");
+        let post_params = doc["paths"]["/u/{id}"]["post"]["parameters"]
+            .as_array()
+            .expect("post parameters");
+        assert_eq!(
+            post_params.len(),
+            1,
+            "only the published path parameter remains when the params schema is skipped: {post_params:?}"
+        );
+        assert_eq!(post_params[0]["name"].as_str(), Some("id"));
+        assert!(
+            post_params[0].get("schema").is_none(),
+            "no schema is attached when the rename would collide"
+        );
     }
 
     #[test]
