@@ -67,7 +67,12 @@ def test_free_after_stop_releases_server(tmp_path):
     try:
         ready = False
         for _ in range(40):
-            assert proc.poll() is None, "server exited before becoming ready"
+            if proc.poll() is not None:
+                _, err = proc.communicate(timeout=5)
+                raise AssertionError(
+                    "server exited before becoming ready: "
+                    f"{err.decode(errors='replace')[:500]}"
+                )
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=1):
                     ready = True

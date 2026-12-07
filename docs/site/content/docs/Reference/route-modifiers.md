@@ -4,6 +4,17 @@ weight: 3
 summary: "Parameter constraints, descriptions, tags, prefixes, and per-route middleware"
 ---
 
+Route modifiers act on the last route registered on the server in this
+process. A failed registration leaves the target untouched, and a
+registration that is not an HTTP app route clears it: after `@static`,
+`@sse`, or `enableDocs()` every modifier is skipped, because there is no
+route to modify. After `@ws`, `before()` and `after()` target the
+WebSocket route's message handler, while `where()`, `whereAll()`,
+`routeRateLimit()`, and the schema modifiers (`describe()`, `tag()`,
+`schema()`, `schemaParams()`, `schemaResponse()`) are skipped. Only one
+live server per process is supported, so the last-route target is kept
+in process state, not per server instance.
+
 ### where(cParamName, cPattern)
 Add regex constraint to route parameter.
 

@@ -1,4 +1,87 @@
+import asyncio
+
+import pytest
 from conftest import unwrap
+
+try:
+    import websockets
+
+    HAS_WS = True
+except ImportError:
+    HAS_WS = False
+
+
+def test_where_after_static_does_not_bind_to_previous_route(client):
+    # The where() call follows @static("/public3"): it must be
+    # skipped, not applied to the previous route /where-static/:id.
+    r = client.get("/where-static/abc")
+    assert r.status_code == 200
+    assert unwrap(r.json())["status"] == "where-static"
+
+    r = client.get("/where-static/123")
+    assert r.status_code == 200
+
+
+def test_where_after_sse_does_not_bind_to_previous_route(client):
+    # The where() call follows @sse("/events2"): it must be
+    # skipped, not applied to the previous route /where-sse/:id.
+    r = client.get("/where-sse/abc")
+    assert r.status_code == 200
+    assert unwrap(r.json())["status"] == "where-sse"
+
+    r = client.get("/where-sse/123")
+    assert r.status_code == 200
+
+
+def test_before_after_static_does_not_bind_to_previous_route(client):
+    # The before() call follows @static("/public4"): it must be
+    # skipped, not applied to the previous route /before-static.
+    r = client.get("/before-static")
+    assert r.status_code == 200
+    assert unwrap(r.json())["status"] == "before-static"
+    assert "X-Targeting-Before" not in r.headers
+
+
+def test_before_after_docs_does_not_bind_to_previous_route(client):
+    # The before() call follows enableDocs(): it must be skipped,
+    # not applied to the previous route /docs-target.
+    r = client.post("/docs-target", json={})
+    assert r.status_code == 200
+    assert unwrap(r.json())["status"] == "docs-target"
+    assert "X-Targeting-Before" not in r.headers
+
+
+def test_rate_limit_after_static_does_not_bind_to_previous_route(client):
+    # The routeRateLimit() call follows @static("/public5"): it
+    # must be skipped, not applied to the previous route
+    # /limit-static, so a second request is not throttled.
+    r = client.get("/limit-static")
+    assert r.status_code == 200
+    r = client.get("/limit-static")
+    assert r.status_code == 200
+    assert unwrap(r.json())["status"] == "limit-static"
+
+
+@pytest.mark.skipif(not HAS_WS, reason="websockets not installed")
+def test_before_after_ws_still_targets_ws_route(bolt_server):
+    # The before() call follows @ws("/chat"): unlike the static,
+    # SSE and docs cases it must still attach, to the WebSocket
+    # route itself, so the guard runs on message events.
+    async def _test():
+        url = f"ws://{bolt_server.replace('http://', '')}/chat"
+        async with websockets.connect(url) as ws:
+            await ws.send("hello")
+            seen = set()
+            try:
+                while len(seen) < 2:
+                    msg = await asyncio.wait_for(ws.recv(), timeout=3)
+                    seen.add(msg)
+            except asyncio.TimeoutError:
+                pass
+            assert "guard-ran" in seen
+            assert "hello" in seen
+
+    asyncio.run(_test())
 
 
 def test_schema_after_normal_route_attaches(client):
@@ -91,8 +174,11 @@ def test_schema_after_static_does_not_attach_to_previous_route(client):
 
 
 def test_schema_after_duplicate_route_keeps_first_schema(client):
-    # /seq is registered twice. The second schema() must land on
-    # the second registration, not replace the first route's schema.
+    # /seq is registered twice, each registration followed by its own
+    # schema() call. Only the first registration serves requests, so
+    # the second registration and its schema are never reached over
+    # HTTP: the first schema (requiring name) is the one enforced,
+    # and it is also the one the published document describes.
     r = client.post("/seq", json={"name": "ada"})
     assert r.status_code == 200
     assert unwrap(r.json())["which"] == "first"
@@ -103,3 +189,9 @@ def test_schema_after_duplicate_route_keeps_first_schema(client):
 
     r = client.post("/seq", json={})
     assert r.status_code == 400
+
+    r = client.get("/openapi.json")
+    assert r.status_code == 200
+    spec = r.json()
+    schema = spec["paths"]["/seq"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+    assert schema["required"] == ["name"]

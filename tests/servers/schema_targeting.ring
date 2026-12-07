@@ -22,6 +22,8 @@ new Bolt() {
 
     schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
 
+    before("wsTargetingGuard")
+
     @post("/docs-target", func {
         $bolt.json([:status = "docs-target"])
     })
@@ -30,6 +32,8 @@ new Bolt() {
     setDocsInfo("Targeting API", "1.0.0", "API for schema targeting tests")
 
     schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
+
+    before("setTargetingHeader")
 
     @post("/seq", func {
         $bolt.json([:which = "first"])
@@ -66,7 +70,45 @@ new Bolt() {
         $bolt.json([:status = "after-static"])
     })
     schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
+
+    @get("/where-static/:id", func {
+        $bolt.json([:status = "where-static"])
+    })
+
+    @static("/public3", "tests/static_test")
+
+    where("id", "[0-9]+")
+
+    @get("/where-sse/:id", func {
+        $bolt.json([:status = "where-sse"])
+    })
+
+    @sse("/events2")
+
+    where("id", "[0-9]+")
+
+    @get("/before-static", func {
+        $bolt.json([:status = "before-static"])
+    })
+
+    @static("/public4", "tests/static_test")
+
+    before("setTargetingHeader")
+
+    @get("/limit-static", func {
+        $bolt.json([:status = "limit-static"])
+    })
+
+    @static("/public5", "tests/static_test")
+
+    routeRateLimit(1, 60)
 }
 
 func chat_on_message()
-    ? "chat message"
+    $bolt.wsSendTo($bolt.wsClientId(), $bolt.wsEventMessage())
+
+func setTargetingHeader()
+    $bolt.setHeader("X-Targeting-Before", "applied")
+
+func wsTargetingGuard()
+    $bolt.wsSendTo($bolt.wsClientId(), "guard-ran")

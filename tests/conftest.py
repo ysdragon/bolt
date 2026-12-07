@@ -60,6 +60,8 @@ _MODULE_PORTS = {
     "test_cron": 8846,
     "test_error_abort": 8847,
     "test_secure_cookies": 8848,
+    "test_error_recovery_meta": 8849,
+    "test_ws_connect_gate": 8850,
 }
 
 

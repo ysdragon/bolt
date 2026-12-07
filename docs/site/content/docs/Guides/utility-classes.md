@@ -202,11 +202,11 @@ escaped = s.escapeHtml('<div>Hello & goodbye</div>')
 
 # Escape for HTML attributes (stricter)
 escaped = s.escapeAttr('x onerror=alert(1)')
-# Returns: "x onerror&#x3D;alert(1)"
+# Returns: "x&#x20;onerror&#x3D;alert&#x28;1&#x29;"
 
 # Escape for JavaScript string literals
 escaped = s.escapeJs("hello 'world'" + nl + "newline")
-# Returns: "hello \'world\' \x0A newline"
+# Returns: "hello \'world\'\x0Anewline"
 
 # Escape for double-quoted JavaScript string literals
 escaped = s.escapeJsDq('hello "world"')
