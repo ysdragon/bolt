@@ -127,8 +127,15 @@ pub(crate) enum WsDispatchOutcome {
     Failed,
     /// The dispatch produced a response instead of upgrading: a
     /// before-middleware or handler rejection such as forbidden.
-    /// The handshake refuses with this status and body.
-    Answered { status: u16, body: Vec<u8> },
+    /// The handshake refuses with this status, body, and headers.
+    /// The body keeps its original shape: a file body is carried
+    /// as a path, not read into bytes, so the handshake can serve
+    /// the file the same way the HTTP response builder does.
+    Answered {
+        status: u16,
+        body: ResponseBody,
+        headers: HashMap<String, String>,
+    },
 }
 
 /// A response produced during a WebSocket event dispatch, kept so
@@ -136,7 +143,8 @@ pub(crate) enum WsDispatchOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AnsweredResponse {
     status: u16,
-    body: Vec<u8>,
+    body: ResponseBody,
+    headers: HashMap<String, String>,
 }
 
 /// End state of one WebSocket event dispatch, as seen by the
@@ -153,19 +161,20 @@ struct WsDispatchState {
 /// real answer rather than header or cookie metadata staged alone.
 /// A response built only from header or cookie touches carries
 /// `only_headers` and must not refuse the upgrade: handlers that
-/// merely set a header or cookie still connect.
+/// merely set a header or cookie still connect. The staged body
+/// keeps its shape and the staged headers travel with it: a file
+/// body used to be replaced here with empty bytes, so a connect
+/// handler that answered with a file looked like a successful
+/// empty rejection instead of the file it sent.
 fn take_answered_response(current: &mut Option<PendingResponse>) -> Option<AnsweredResponse> {
     let response = current.take()?;
     if response.only_headers {
         return None;
     }
-    let body = match response.body {
-        ResponseBody::Bytes(bytes) => bytes,
-        ResponseBody::File(_) => Vec::new(),
-    };
     Some(AnsweredResponse {
         status: response.status,
-        body,
+        body: response.body,
+        headers: response.headers,
     })
 }
 
@@ -184,6 +193,7 @@ fn ws_connect_outcome(state: WsDispatchState) -> WsDispatchOutcome {
         WsDispatchOutcome::Answered {
             status: answered.status,
             body: answered.body,
+            headers: answered.headers,
         }
     } else if !state.handler_ran {
         WsDispatchOutcome::Skipped
@@ -333,19 +343,33 @@ fn collect_vm_work(
     ws_backlog: &mut VecDeque<VmWork>,
     wakeup: &VmWakeup,
 ) -> Option<(Vec<VmWork>, bool)> {
-    collect_vm_work_with_idle_wait(http_rx, deferred_rx, ws_backlog, wakeup, VM_IDLE_WAIT)
+    collect_vm_work_with_idle_wait(
+        http_rx,
+        deferred_rx,
+        ws_backlog,
+        wakeup,
+        VM_IDLE_WAIT,
+        &mut || {},
+    )
 }
 
 /// Same as `collect_vm_work` with an explicit idle wait. The wait
 /// is only a fallback for a missed wakeup, so tests pass a wait far
 /// longer than their assertion deadline: a notify failure must make
 /// the test time out instead of passing on the fallback poll.
+/// `on_idle_wait` runs each time the collector enters the idle
+/// wait, after both queues were observed empty, so a test can wait
+/// for that signal before enqueueing instead of guessing with a
+/// sleep: work queued before the collector starts would be found
+/// by the first channel read and would pass without the wakeup
+/// ever being exercised.
 fn collect_vm_work_with_idle_wait(
     http_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
     deferred_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
     ws_backlog: &mut VecDeque<VmWork>,
     wakeup: &VmWakeup,
     idle_wait: Duration,
+    on_idle_wait: &mut impl FnMut(),
 ) -> Option<(Vec<VmWork>, bool)> {
     use tokio::sync::mpsc::error::TryRecvError;
 
@@ -405,6 +429,7 @@ fn collect_vm_work_with_idle_wait(
         // fallback timeout passes, then check both channels again.
         // A blocking receive can only wait on a single channel, and
         // work may arrive on either one.
+        on_idle_wait();
         wakeup.wait(idle_wait);
     }
 }
@@ -423,15 +448,26 @@ fn collect_vm_work_with_idle_wait(
 /// reader task queueing its disconnect event while sockets close);
 /// the window is measured from the first empty read, so a wakeup
 /// that carries no deferred work does not cut it short, and the
-/// queue is checked again after every wakeup. A closed channel
-/// ends the drain at once because nothing more can arrive.
+/// queue is checked again after every wakeup. The bounds travel
+/// as one `DrainLimits` value so the drain keeps seven or fewer
+/// parameters: `grace` is the one window, capped by `deadline`;
+/// production passes the short shutdown grace, while tests pass a
+/// long window so the enqueue step after the grace signal cannot
+/// race the window end under load. A closed channel ends the
+/// drain at once because nothing more can arrive.
 /// `on_grace_wait` runs each time the drain enters the grace wait.
+#[derive(Debug, Clone, Copy)]
+struct DrainLimits {
+    deadline: std::time::Instant,
+    grace: Duration,
+    cap: usize,
+}
+
 fn drain_deferred_on_shutdown(
     deferred_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
     ws_backlog: &mut VecDeque<VmWork>,
     wakeup: &VmWakeup,
-    deadline: std::time::Instant,
-    cap: usize,
+    limits: DrainLimits,
     dispatch: &mut impl FnMut(VmWork),
     on_grace_wait: &mut impl FnMut(),
 ) -> usize {
@@ -464,7 +500,7 @@ fn drain_deferred_on_shutdown(
             }
         }
 
-        if dispatched >= cap || std::time::Instant::now() >= deadline {
+        if dispatched >= limits.cap || std::time::Instant::now() >= limits.deadline {
             break;
         }
         if let Some(work) = ws_backlog.pop_front() {
@@ -481,10 +517,10 @@ fn drain_deferred_on_shutdown(
             break;
         }
         let now = std::time::Instant::now();
-        if now >= deadline {
+        if now >= limits.deadline {
             break;
         }
-        let end = *grace_end.get_or_insert_with(|| now + SHUTDOWN_DRAIN_GRACE.min(deadline - now));
+        let end = *grace_end.get_or_insert_with(|| now + limits.grace.min(limits.deadline - now));
         if now >= end {
             break;
         }
@@ -567,19 +603,39 @@ fn request_stop(server: &HttpServer) {
 /// record stays until reader cleanup finishes, so it covers that
 /// path too. A record in either map with no reader behind it can
 /// only delay the wait until the deadline, never past it.
+///
+/// The abort records are collected and signalled again on every
+/// pass, not once up front: a handshake accepted before shutdown
+/// can still reach its insert after the wait starts, because the
+/// actix server is only dropped when the shutdown select wins and
+/// no step joins the workers before this wait runs, so a snapshot
+/// taken at entry can miss a client admitted during the wait. That
+/// client would otherwise sit unsignalled until the deadline while
+/// the loop condition already sees its record. Each client is
+/// signalled exactly once: the broadcast channel holds one message,
+/// so signalling the same client every pass would evict the
+/// unread signal and leave its reader with a lagged error instead
+/// of the stop message. A signal that finds no subscriber yet is
+/// retried on the next pass.
 async fn wait_for_ws_disconnects(
     abort_signals: &Arc<DashMap<String, tokio::sync::broadcast::Sender<()>>>,
     clients: &Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>>,
     deadline: std::time::Instant,
 ) {
-    let client_ids: Vec<String> = abort_signals
-        .iter()
-        .map(|entry| entry.key().clone())
-        .collect();
-    for client_id in &client_ids {
-        signal_ws_abort(abort_signals, client_id);
-    }
-    while !clients.is_empty() || !abort_signals.is_empty() {
+    let mut signalled: HashSet<String> = HashSet::new();
+    loop {
+        let client_ids: Vec<String> = abort_signals
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        for client_id in &client_ids {
+            if !signalled.contains(client_id) && signal_ws_abort(abort_signals, client_id) {
+                signalled.insert(client_id.clone());
+            }
+        }
+        if clients.is_empty() && abort_signals.is_empty() {
+            break;
+        }
         if std::time::Instant::now() >= deadline {
             break;
         }
@@ -1095,6 +1151,29 @@ fn should_run_error_handler(resp: &Option<PendingResponse>) -> bool {
 /// server no longer accepts. Without any recovery metadata or
 /// session cookie to keep, the response is dropped entirely and
 /// the caller produces the 500.
+/// Order the cookies that survive a VM error by application write
+/// order, so for each session cookie name the last write is sent
+/// last. `all` holds every cookie in write order; `recovery` is
+/// the recovery-written subset, which may hold a cookie that never
+/// reached `all`. Anything in neither group is dropped.
+fn ordered_surviving_cookies(all: &[String], recovery: &[String]) -> Vec<String> {
+    let mut ordered: Vec<String> = Vec::new();
+    for cookie in all
+        .iter()
+        .filter(|cookie| is_session_cookie(cookie) || recovery.contains(*cookie))
+    {
+        if !ordered.contains(cookie) {
+            ordered.push(cookie.clone());
+        }
+    }
+    for cookie in recovery {
+        if !ordered.contains(cookie) {
+            ordered.push(cookie.clone());
+        }
+    }
+    ordered
+}
+
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "the single bool is the dispatch error outcome being applied"
@@ -1112,17 +1191,21 @@ fn discard_response_on_vm_error(
         // written while the error flag was active, plus committed
         // session cookies: headers and ordinary cookies staged by
         // the failed response must not leak onto the recovery
-        // answer. A session cookie set during recovery is already
-        // in the recovery list, so it is not added twice.
-        let mut cookies = r.recovery_cookies.clone();
-        for cookie in r.cookies.iter().filter(|cookie| is_session_cookie(cookie)) {
-            if !cookies.contains(cookie) {
-                cookies.push(cookie.clone());
-            }
+        // answer. Surviving cookies follow application write
+        // order, so a session id written during recovery is sent
+        // after the stale id it replaced. A recovery body with no
+        // cache policy of its own must not be cached.
+        let mut headers = r.recovery_headers.clone();
+        if !headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("cache-control"))
+        {
+            headers.insert("Cache-Control".to_string(), "no-store".to_string());
         }
+        let cookies = ordered_surviving_cookies(&r.cookies, &r.recovery_cookies);
         return Some(PendingResponse {
             status: r.status,
-            headers: r.recovery_headers.clone(),
+            headers,
             cookies,
             body: r.body,
             only_headers: r.only_headers,
@@ -1145,24 +1228,21 @@ fn discard_response_on_vm_error(
     // Keep only the metadata written while the error flag was
     // active, plus committed session cookies: headers and ordinary
     // cookies staged by the failed response must not leak onto
-    // the fallback. A session cookie set during recovery is
-    // already in the recovery list, so it is not added twice.
+    // the fallback. Surviving cookies follow application write
+    // order, so a session id written during recovery is sent
+    // after the stale id it replaced.
     let mut headers = if r.meta_after_error {
         r.recovery_headers
     } else {
         HashMap::new()
     };
     set_plain_text_error_headers(&mut headers);
-    let mut cookies = if r.meta_after_error {
-        r.recovery_cookies
+    let recovery_cookies: &[String] = if r.meta_after_error {
+        &r.recovery_cookies
     } else {
-        Vec::new()
+        &[]
     };
-    for cookie in session_cookies {
-        if !cookies.contains(&cookie) {
-            cookies.push(cookie);
-        }
-    }
+    let cookies = ordered_surviving_cookies(&r.cookies, recovery_cookies);
     Some(PendingResponse {
         status: 500,
         headers,
@@ -1751,8 +1831,11 @@ async fn run_server(
                             &mut vm_deferred_rx,
                             &mut ws_backlog,
                             &VM_WAKEUP,
-                            deadline,
-                            SHUTDOWN_DRAIN_CAP,
+                            DrainLimits {
+                                deadline,
+                                grace: SHUTDOWN_DRAIN_GRACE,
+                                cap: SHUTDOWN_DRAIN_CAP,
+                            },
                             &mut |work| match work {
                                 http @ VmWork::Http { .. } => dispatch_http(http),
                                 other => dispatch_deferred(other),
@@ -2487,6 +2570,145 @@ mod tests {
     }
 
     #[test]
+    fn test_discard_recovery_body_sends_last_session_write_last() {
+        // The handler wrote a session id before the error, then
+        // recovery wrote a newer id for the same name. The last
+        // application write must be sent last, or the client
+        // keeps the stale id the server already replaced.
+        let mut recovery_headers = HashMap::new();
+        recovery_headers.insert("X-Recovery".to_string(), "yes".to_string());
+        recovery_headers.insert("Content-Type".to_string(), "application/json".to_string());
+        let recovered = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: vec![
+                "BOLTSESSION=old.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
+                "BOLTSESSION=new.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
+            ],
+            body: ResponseBody::Bytes(b"{\"recovered\":true}".to_vec()),
+            only_headers: false,
+            locked: false,
+            body_after_error: true,
+            meta_after_error: true,
+            recovery_headers,
+            recovery_cookies: vec![
+                "BOLTSESSION=new.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
+            ],
+        };
+        let kept =
+            discard_response_on_vm_error(true, Some(recovered)).expect("recovery body must stand");
+        assert_eq!(
+            kept.cookies,
+            vec![
+                "BOLTSESSION=old.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
+                "BOLTSESSION=new.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
+            ],
+            "last session write must be sent last, got: {:?}",
+            kept.cookies
+        );
+    }
+
+    #[test]
+    fn test_discard_fallback_sends_last_session_write_last() {
+        // Same ordering rule on the fallback 500: a session id
+        // written during recovery must not be followed by the
+        // stale id staged before the error.
+        let mut recovery_headers = HashMap::new();
+        recovery_headers.insert("X-Recovery".to_string(), "yes".to_string());
+        let stale = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: vec![
+                "BOLTSESSION=old.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
+                "BOLTSESSION=new.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
+            ],
+            body: ResponseBody::Bytes(b"stale".to_vec()),
+            only_headers: false,
+            locked: false,
+            body_after_error: false,
+            meta_after_error: true,
+            recovery_headers,
+            recovery_cookies: vec![
+                "BOLTSESSION=new.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
+            ],
+        };
+        let fallback =
+            discard_response_on_vm_error(true, Some(stale)).expect("fallback must be produced");
+        assert_eq!(fallback.status, 500);
+        assert_eq!(
+            fallback.cookies,
+            vec![
+                "BOLTSESSION=old.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
+                "BOLTSESSION=new.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
+            ],
+            "last session write must be sent last, got: {:?}",
+            fallback.cookies
+        );
+    }
+
+    #[test]
+    fn test_discard_recovery_body_defaults_cache_control_no_store() {
+        // A recovery body with no cache policy of its own must
+        // not be cached: default to no-store.
+        let mut recovery_headers = HashMap::new();
+        recovery_headers.insert("Content-Type".to_string(), "application/json".to_string());
+        let recovered = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            body: ResponseBody::Bytes(b"{\"recovered\":true}".to_vec()),
+            only_headers: false,
+            locked: false,
+            body_after_error: true,
+            meta_after_error: true,
+            recovery_headers,
+            recovery_cookies: Vec::new(),
+        };
+        let kept =
+            discard_response_on_vm_error(true, Some(recovered)).expect("recovery body must stand");
+        assert_eq!(
+            kept.headers.get("Cache-Control").map(String::as_str),
+            Some("no-store"),
+            "recovery body without a cache policy must default to no-store, got: {:?}",
+            kept.headers
+        );
+    }
+
+    #[test]
+    fn test_discard_recovery_body_keeps_explicit_cache_policy() {
+        // A cache policy set during recovery wins over the
+        // default, whatever its header casing.
+        let mut recovery_headers = HashMap::new();
+        recovery_headers.insert("Content-Type".to_string(), "application/json".to_string());
+        recovery_headers.insert("cache-control".to_string(), "no-cache".to_string());
+        let recovered = PendingResponse {
+            status: 200,
+            headers: HashMap::new(),
+            cookies: Vec::new(),
+            body: ResponseBody::Bytes(b"{\"recovered\":true}".to_vec()),
+            only_headers: false,
+            locked: false,
+            body_after_error: true,
+            meta_after_error: true,
+            recovery_headers,
+            recovery_cookies: Vec::new(),
+        };
+        let kept =
+            discard_response_on_vm_error(true, Some(recovered)).expect("recovery body must stand");
+        assert_eq!(
+            kept.headers.get("cache-control").map(String::as_str),
+            Some("no-cache"),
+            "explicit recovery cache policy must survive, got: {:?}",
+            kept.headers
+        );
+        assert!(
+            !kept.headers.contains_key("Cache-Control"),
+            "default must not be added next to an explicit policy, got: {:?}",
+            kept.headers
+        );
+    }
+
+    #[test]
     fn test_discard_keeps_recovery_header_without_stale_body() {
         // The handler set a body and a header before the error,
         // then recovery code added only a header. The stale body
@@ -2731,7 +2953,8 @@ mod tests {
         let forbidden = || {
             Some(AnsweredResponse {
                 status: 403,
-                body: b"Forbidden".to_vec(),
+                body: ResponseBody::Bytes(b"Forbidden".to_vec()),
+                headers: HashMap::new(),
             })
         };
         assert_eq!(
@@ -2757,7 +2980,8 @@ mod tests {
             ws_connect_outcome(state(true, false, forbidden())),
             WsDispatchOutcome::Answered {
                 status: 403,
-                body: b"Forbidden".to_vec(),
+                body: ResponseBody::Bytes(b"Forbidden".to_vec()),
+                headers: HashMap::new(),
             },
             "a handler rejection response answers the handshake"
         );
@@ -2765,15 +2989,83 @@ mod tests {
             ws_connect_outcome(state(false, false, forbidden())),
             WsDispatchOutcome::Answered {
                 status: 403,
-                body: b"Forbidden".to_vec(),
+                body: ResponseBody::Bytes(b"Forbidden".to_vec()),
+                headers: HashMap::new(),
             },
             "a before-middleware rejection response answers the handshake"
+        );
+        let mut rejection_headers = HashMap::new();
+        rejection_headers.insert("X-Deny-Reason".to_string(), "not-allowed".to_string());
+        assert_eq!(
+            ws_connect_outcome(state(
+                true,
+                false,
+                Some(AnsweredResponse {
+                    status: 403,
+                    body: ResponseBody::Bytes(b"Forbidden".to_vec()),
+                    headers: rejection_headers.clone(),
+                }),
+            )),
+            WsDispatchOutcome::Answered {
+                status: 403,
+                body: ResponseBody::Bytes(b"Forbidden".to_vec()),
+                headers: rejection_headers,
+            },
+            "a rejection response carries its headers to the handshake"
+        );
+        assert_eq!(
+            ws_connect_outcome(state(
+                true,
+                false,
+                Some(AnsweredResponse {
+                    status: 200,
+                    body: ResponseBody::File("tests/static_test/hello.txt".to_string()),
+                    headers: HashMap::new(),
+                }),
+            )),
+            WsDispatchOutcome::Answered {
+                status: 200,
+                body: ResponseBody::File("tests/static_test/hello.txt".to_string()),
+                headers: HashMap::new(),
+            },
+            "a file rejection response keeps its file path instead of empty bytes"
         );
         assert_eq!(
             ws_connect_outcome(state(true, true, forbidden())),
             WsDispatchOutcome::Failed,
             "a VM error discards a staged response"
         );
+    }
+
+    #[test]
+    fn test_take_answered_response_carries_file_and_headers() {
+        // A file body staged by a connect handler must reach the
+        // handshake as a file path, not as empty bytes, and the
+        // headers staged with it must travel alongside it.
+        let mut headers = HashMap::new();
+        headers.insert("Content-Type".to_string(), "text/plain".to_string());
+        headers.insert("X-Deny-Reason".to_string(), "not-allowed".to_string());
+        let mut current = Some(PendingResponse {
+            status: 200,
+            headers: headers.clone(),
+            cookies: Vec::new(),
+            body: ResponseBody::File("tests/static_test/hello.txt".to_string()),
+            only_headers: false,
+            locked: false,
+            body_after_error: false,
+            meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
+        });
+        assert_eq!(
+            take_answered_response(&mut current),
+            Some(AnsweredResponse {
+                status: 200,
+                body: ResponseBody::File("tests/static_test/hello.txt".to_string()),
+                headers,
+            })
+        );
+        assert!(current.is_none(), "the staged response is consumed");
     }
 
     #[test]
@@ -3077,11 +3369,18 @@ mod tests {
         // here is far longer than the two-second assertion below,
         // so the fallback poll cannot stand in for a missed
         // wakeup: if notify fails to wake the collector, the
-        // assertion times out instead of passing late.
+        // assertion times out instead of passing late. The
+        // producer waits for the collector to signal it entered
+        // the idle wait, after observing both queues empty, before
+        // enqueueing: a fixed sleep lets the job land before the
+        // collector starts, and then the first channel read finds
+        // it and the test passes without the wakeup ever being
+        // exercised.
         let (_http_tx, mut http_rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let wakeup = Arc::new(VmWakeup::new());
         let (result_tx, result_rx) = std::sync::mpsc::channel::<(usize, bool)>();
+        let (idle_tx, idle_rx) = std::sync::mpsc::channel::<()>();
         let thread_wakeup = Arc::clone(&wakeup);
         let handle = std::thread::spawn(move || {
             let mut backlog: VecDeque<VmWork> = VecDeque::new();
@@ -3091,14 +3390,19 @@ mod tests {
                 &mut backlog,
                 &thread_wakeup,
                 Duration::from_secs(10),
+                &mut || {
+                    let _ = idle_tx.send(());
+                },
             )
             .expect("channel open");
             let _ = result_tx.send((backlog.len(), collected.1));
         });
 
-        // Give the collector time to reach its blocking wait, then
-        // enqueue one job and notify, the way producers do.
-        std::thread::sleep(Duration::from_millis(20));
+        // The collector observed both queues empty and is blocked
+        // in its wait before anything is enqueued.
+        idle_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("collector must reach its idle wait");
         tx.try_send(VmWork::Job {
             handler_name: "job".to_string(),
             job_id: 1,
@@ -3144,8 +3448,11 @@ mod tests {
             &mut rx,
             &mut backlog,
             &VmWakeup::new(),
-            std::time::Instant::now() + Duration::from_secs(5),
-            SHUTDOWN_DRAIN_CAP,
+            DrainLimits {
+                deadline: std::time::Instant::now() + Duration::from_secs(5),
+                grace: SHUTDOWN_DRAIN_GRACE,
+                cap: SHUTDOWN_DRAIN_CAP,
+            },
             &mut |work| {
                 if let VmWork::Job { job_id, .. } = work {
                     dispatched_ids.push(job_id);
@@ -3176,8 +3483,11 @@ mod tests {
             &mut rx,
             &mut backlog,
             &VmWakeup::new(),
-            std::time::Instant::now() + Duration::from_secs(5),
-            3,
+            DrainLimits {
+                deadline: std::time::Instant::now() + Duration::from_secs(5),
+                grace: SHUTDOWN_DRAIN_GRACE,
+                cap: 3,
+            },
             &mut |_| count += 1,
             &mut || {},
         );
@@ -3190,10 +3500,13 @@ mod tests {
             &mut rx,
             &mut backlog,
             &VmWakeup::new(),
-            std::time::Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .expect("one second before now exists"),
-            SHUTDOWN_DRAIN_CAP,
+            DrainLimits {
+                deadline: std::time::Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .expect("one second before now exists"),
+                grace: SHUTDOWN_DRAIN_GRACE,
+                cap: SHUTDOWN_DRAIN_CAP,
+            },
             &mut |_| count += 1,
             &mut || {},
         );
@@ -3211,6 +3524,12 @@ mod tests {
         // test waits for the drain to signal it reached the grace
         // wait before enqueueing, so the job cannot land before
         // the first queue read and pass as already-queued work.
+        // The drain here runs with a two-second test grace window
+        // instead of the 50 ms production window, so the enqueue
+        // step after the grace signal cannot race the window end
+        // under load: a pause over 50 ms would otherwise let the
+        // drain exit before the job lands and fail the test for
+        // scheduling reasons, not for a missed enqueue.
         let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let wakeup = Arc::new(VmWakeup::new());
         let thread_wakeup = Arc::clone(&wakeup);
@@ -3222,8 +3541,11 @@ mod tests {
                 &mut rx,
                 &mut backlog,
                 &thread_wakeup,
-                std::time::Instant::now() + Duration::from_secs(5),
-                SHUTDOWN_DRAIN_CAP,
+                DrainLimits {
+                    deadline: std::time::Instant::now() + Duration::from_secs(5),
+                    grace: Duration::from_secs(2),
+                    cap: SHUTDOWN_DRAIN_CAP,
+                },
                 &mut |_| {},
                 &mut || {
                     let _ = grace_tx.send(());
@@ -3271,18 +3593,21 @@ mod tests {
             // The bare notify is issued here, on the drain thread
             // itself, on the first grace entry: the drain is
             // running at that point, so the notify cannot miss the
-            // 50 ms window. Issuing it from the test thread after
-            // the first signal leaves the same scheduling gap the
-            // old 15 ms sleep had: a pause over 50 ms lets the
-            // drain exit before the notify lands, and the second
-            // signal never comes.
+            // two-second test grace window. Issuing it from the
+            // test thread after the first signal leaves the same
+            // scheduling gap the old 15 ms sleep had: a pause over
+            // the window lets the drain exit before the notify
+            // lands, and the second signal never comes.
             let mut bare_notified = false;
             let dispatched = drain_deferred_on_shutdown(
                 &mut rx,
                 &mut backlog,
                 &thread_wakeup,
-                std::time::Instant::now() + Duration::from_secs(5),
-                SHUTDOWN_DRAIN_CAP,
+                DrainLimits {
+                    deadline: std::time::Instant::now() + Duration::from_secs(5),
+                    grace: Duration::from_secs(2),
+                    cap: SHUTDOWN_DRAIN_CAP,
+                },
                 &mut |_| {},
                 &mut || {
                     let _ = grace_tx.send(());
@@ -3332,7 +3657,9 @@ mod tests {
         // the grace wait return at once and drop a late enqueue.
         // The test waits for the drain to signal it reached the
         // grace wait, which proves the stale flag was cleared,
-        // before enqueueing.
+        // before enqueueing. The drain runs with a two-second
+        // test grace window, as in the late-enqueue test, so the
+        // enqueue after the signal cannot race the window end.
         let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let wakeup = Arc::new(VmWakeup::new());
         // Pre-seed a stale flag: a notify with no wait, as
@@ -3348,8 +3675,11 @@ mod tests {
                 &mut rx,
                 &mut backlog,
                 &thread_wakeup,
-                std::time::Instant::now() + Duration::from_secs(5),
-                SHUTDOWN_DRAIN_CAP,
+                DrainLimits {
+                    deadline: std::time::Instant::now() + Duration::from_secs(5),
+                    grace: Duration::from_secs(2),
+                    cap: SHUTDOWN_DRAIN_CAP,
+                },
                 &mut |_| {},
                 &mut || {
                     let _ = grace_tx.send(());
@@ -3377,6 +3707,60 @@ mod tests {
         assert_eq!(
             dispatched, 1,
             "late enqueue must be delivered despite a stale wakeup flag"
+        );
+    }
+
+    #[test]
+    fn test_drain_deferred_on_shutdown_grace_window_expiry_ends_drain() {
+        // The distinct expiry case, kept separate from the
+        // late-enqueue tests: with nothing enqueued, the drain
+        // ends when the grace window runs out, not when the
+        // five-second deadline runs out. This pins the window
+        // itself as the exit, so a drain that waited out the
+        // deadline instead would fail the elapsed bound below.
+        // The channel stays open here, so a closed channel
+        // cannot end the drain early and stand in for expiry.
+        let (_tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        let wakeup = Arc::new(VmWakeup::new());
+        let thread_wakeup = Arc::clone(&wakeup);
+        let (grace_tx, grace_rx) = std::sync::mpsc::channel::<()>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<usize>();
+        let handle = std::thread::spawn(move || {
+            let mut backlog: VecDeque<VmWork> = VecDeque::new();
+            let dispatched = drain_deferred_on_shutdown(
+                &mut rx,
+                &mut backlog,
+                &thread_wakeup,
+                DrainLimits {
+                    deadline: std::time::Instant::now() + Duration::from_secs(5),
+                    grace: SHUTDOWN_DRAIN_GRACE,
+                    cap: SHUTDOWN_DRAIN_CAP,
+                },
+                &mut |_| {},
+                &mut || {
+                    let _ = grace_tx.send(());
+                },
+            );
+            let _ = result_tx.send(dispatched);
+        });
+
+        let start = std::time::Instant::now();
+        grace_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain must reach its grace wait");
+        let dispatched = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain must finish after its grace window");
+        let elapsed = start.elapsed();
+        handle.join().expect("drain thread");
+        assert_eq!(dispatched, 0, "nothing enqueued means nothing dispatched");
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "drain must wait out its grace window, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "drain must end at grace expiry, not at its deadline, took {elapsed:?}"
         );
     }
 
@@ -3525,6 +3909,73 @@ mod tests {
             abort_rx.try_recv().expect("abort must be signalled"),
             (),
             "the close-requested reader must get the stop signal"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_wait_for_ws_disconnects_signals_client_admitted_during_wait() {
+        // A client admitted after the wait starts must still get
+        // the stop signal: admission inserts into the abort map
+        // with no gate against shutdown, so a snapshot taken at
+        // entry can miss it. The wait keeps one client present
+        // from the start so it is inside its loop when the second
+        // client arrives; a one-time snapshot would leave the
+        // late client unsignalled even though the wait sees its
+        // record and only returns after both readers finish.
+        let abort_signals: Arc<DashMap<String, tokio::sync::broadcast::Sender<()>>> =
+            Arc::new(DashMap::new());
+        let clients: Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>> =
+            Arc::new(DashMap::new());
+        let (abort_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+        let mut first_rx = abort_tx.subscribe();
+        abort_signals.insert("c1".to_string(), abort_tx);
+        let (client_tx, _client_rx) = tokio::sync::mpsc::channel::<WsOutMessage>(1);
+        clients.insert("c1".to_string(), client_tx);
+
+        let abort_for_task = Arc::clone(&abort_signals);
+        let clients_for_task = Arc::clone(&clients);
+        let late_rx = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (late_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+            let late_rx = late_tx.subscribe();
+            abort_for_task.insert("c2".to_string(), late_tx);
+            let (late_client_tx, _late_client_rx) = tokio::sync::mpsc::channel::<WsOutMessage>(1);
+            clients_for_task.insert("c2".to_string(), late_client_tx);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            abort_for_task.remove("c2");
+            clients_for_task.remove("c2");
+            late_rx
+        });
+        let abort_for_task = Arc::clone(&abort_signals);
+        let clients_for_task = Arc::clone(&clients);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            abort_for_task.remove("c1");
+            clients_for_task.remove("c1");
+        });
+
+        let start = std::time::Instant::now();
+        wait_for_ws_disconnects(
+            &abort_signals,
+            &clients,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "wait must return when the readers finish, not at its deadline, took {elapsed:?}"
+        );
+        assert_eq!(
+            first_rx.try_recv().expect("abort must be signalled"),
+            (),
+            "the client present at entry must get the stop signal"
+        );
+        let mut late_rx = late_rx.await.expect("admission task");
+        assert_eq!(
+            late_rx.try_recv().expect("abort must be signalled"),
+            (),
+            "the client admitted during the wait must get the stop signal"
         );
     }
 

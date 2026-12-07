@@ -923,8 +923,9 @@ where
 /// registered after the mount. A path with a dot component
 /// still claims the path, so the handler answers 404 instead
 /// of letting a later route serve a hidden or traversing path.
-/// A directory claims the path only when it has an index file,
-/// matching the handler. The guard avoids canonicalization:
+/// A directory claims the path only when it has a regular
+/// index file, matching the handler, which can only open a
+/// regular file. The guard avoids canonicalization:
 /// the handler still canonicalizes and checks containment
 /// before serving, so for ordinary paths the guard only needs
 /// existence, not a resolved path.
@@ -945,11 +946,11 @@ fn static_mount_claims(dir: &str, rel: &str) -> bool {
     // only when the directory holds one, whatever the
     // configured path itself is.
     if rel.is_empty() {
-        return std::path::Path::new(dir).join("index.html").exists();
+        return std::path::Path::new(dir).join("index.html").is_file();
     }
     let full = std::path::Path::new(dir).join(&rel);
     match std::fs::metadata(&full) {
-        Ok(meta) if meta.is_dir() => full.join("index.html").exists(),
+        Ok(meta) if meta.is_dir() => full.join("index.html").is_file(),
         Ok(_) => true,
         Err(_) => false,
     }
@@ -2587,6 +2588,72 @@ mod tests {
         assert!(!static_mount_claims(&without_index.to_string_lossy(), ""));
         assert!(!static_mount_claims(&file_dir.to_string_lossy(), ""));
         assert!(!static_mount_claims(&missing.to_string_lossy(), ""));
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn test_static_mount_claims_requires_regular_index_file() {
+        // The handler serves an index only when it opens as a
+        // file, so the guard must claim a directory only when
+        // its index.html is a regular file. A directory or a
+        // symlink to a directory named index.html must not
+        // claim, or the mount would shadow a later route with
+        // a 404 instead of falling through to it.
+        let base =
+            std::env::temp_dir().join(format!("bolt-static-index-file-{}", std::process::id()));
+        let dir_index = base.join("dir-index");
+        std::fs::create_dir_all(dir_index.join("sub")).unwrap();
+        std::fs::create_dir_all(dir_index.join("index.html")).unwrap();
+        std::fs::create_dir_all(dir_index.join("sub").join("index.html")).unwrap();
+        let dir_str = dir_index.to_string_lossy().into_owned();
+        assert!(!static_mount_claims(&dir_str, ""));
+        assert!(!static_mount_claims(&dir_str, "sub"));
+
+        let file_index = base.join("file-index");
+        std::fs::create_dir_all(file_index.join("sub")).unwrap();
+        std::fs::write(file_index.join("index.html"), "index").unwrap();
+        std::fs::write(file_index.join("sub").join("index.html"), "subindex").unwrap();
+        let file_str = file_index.to_string_lossy().into_owned();
+        assert!(static_mount_claims(&file_str, ""));
+        assert!(static_mount_claims(&file_str, "sub"));
+
+        #[cfg(unix)]
+        {
+            let outside =
+                std::env::temp_dir().join(format!("bolt-static-index-out-{}", std::process::id()));
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("real.html"), "index").unwrap();
+            std::fs::create_dir_all(outside.join("real-dir")).unwrap();
+
+            let link_file = base.join("link-file");
+            std::fs::create_dir_all(link_file.join("sub")).unwrap();
+            std::os::unix::fs::symlink(outside.join("real.html"), link_file.join("index.html"))
+                .unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("real.html"),
+                link_file.join("sub").join("index.html"),
+            )
+            .unwrap();
+            let link_file_str = link_file.to_string_lossy().into_owned();
+            assert!(static_mount_claims(&link_file_str, ""));
+            assert!(static_mount_claims(&link_file_str, "sub"));
+
+            let link_dir = base.join("link-dir");
+            std::fs::create_dir_all(link_dir.join("sub")).unwrap();
+            std::os::unix::fs::symlink(outside.join("real-dir"), link_dir.join("index.html"))
+                .unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("real-dir"),
+                link_dir.join("sub").join("index.html"),
+            )
+            .unwrap();
+            let link_dir_str = link_dir.to_string_lossy().into_owned();
+            assert!(!static_mount_claims(&link_dir_str, ""));
+            assert!(!static_mount_claims(&link_dir_str, "sub"));
+
+            std::fs::remove_dir_all(&outside).unwrap();
+        }
 
         std::fs::remove_dir_all(&base).unwrap();
     }

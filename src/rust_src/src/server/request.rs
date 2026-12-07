@@ -417,7 +417,7 @@ const BLOCKED_RESPONSE_HEADERS: &[&str] = &[
 /// True when a handler-supplied response header must not be copied
 /// onto the wire response. Header names compare case-insensitively,
 /// matching HTTP semantics.
-fn is_blocked_response_header(key: &str) -> bool {
+pub(crate) fn is_blocked_response_header(key: &str) -> bool {
     BLOCKED_RESPONSE_HEADERS
         .iter()
         .any(|blocked| key.eq_ignore_ascii_case(blocked))

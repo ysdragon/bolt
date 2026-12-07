@@ -19,7 +19,10 @@
     clippy::cast_precision_loss,
     reason = "WebSocket indices and rate values are validated before conversion"
 )]
-use actix_web::{HttpRequest, HttpResponse};
+use actix_web::{
+    HttpRequest, HttpResponse, Responder,
+    http::header::{HeaderName, HeaderValue},
+};
 use std::collections::HashMap;
 
 use crate::HTTP_SERVER_TYPE;
@@ -31,7 +34,10 @@ use ring_lang_rs::{
 
 use base64::Engine;
 
-use super::{AppState, HttpServer, VmWork, WsDispatchOutcome, convert_path_params};
+use super::{
+    AppState, HttpServer, ResponseBody, VmWork, WsDispatchOutcome, convert_path_params,
+    is_blocked_response_header,
+};
 
 /// WebSocket route definition
 #[derive(Debug, Clone)]
@@ -340,6 +346,26 @@ async fn next_writer_event(
     }
 }
 
+/// Headers from a connect rejection that may be copied onto the
+/// handshake refusal, after the same filtering the HTTP response
+/// builder applies: blocked names are dropped and unparseable
+/// names or values are dropped instead of failing the response.
+fn filtered_answered_headers(headers: &HashMap<String, String>) -> Vec<(HeaderName, HeaderValue)> {
+    headers
+        .iter()
+        .filter(|(name, _)| !is_blocked_response_header(name))
+        .filter_map(|(name, value)| {
+            match (
+                HeaderName::try_from(name.as_str()),
+                HeaderValue::from_str(value),
+            ) {
+                (Ok(name), Ok(value)) => Some((name, value)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single cohesive WebSocket connection loop; splitting would obscure lifecycle ordering"
@@ -536,10 +562,39 @@ pub(crate) async fn handle_websocket(
             Ok(Some(WsDispatchOutcome::Skipped)) => {
                 return Ok(HttpResponse::Forbidden().body("Forbidden"));
             }
-            Ok(Some(WsDispatchOutcome::Answered { status, body })) => {
+            Ok(Some(WsDispatchOutcome::Answered {
+                status,
+                body,
+                headers,
+            })) => {
                 let status = actix_web::http::StatusCode::from_u16(status)
                     .unwrap_or(actix_web::http::StatusCode::FORBIDDEN);
-                return Ok(HttpResponse::build(status).body(body));
+                let filtered = filtered_answered_headers(&headers);
+                match body {
+                    ResponseBody::Bytes(bytes) => {
+                        let mut builder = HttpResponse::build(status);
+                        for (name, value) in filtered {
+                            builder.insert_header((name, value));
+                        }
+                        return Ok(builder.body(bytes));
+                    }
+                    ResponseBody::File(path) => match actix_files::NamedFile::open(&path) {
+                        Ok(named_file) => {
+                            let mut resp = named_file
+                                .customize()
+                                .with_status(status)
+                                .respond_to(&req)
+                                .map_into_boxed_body();
+                            for (name, value) in filtered {
+                                resp.headers_mut().insert(name, value);
+                            }
+                            return Ok(resp);
+                        }
+                        Err(_) => {
+                            return Ok(HttpResponse::NotFound().body("File not found"));
+                        }
+                    },
+                }
             }
             _ => {
                 return Ok(HttpResponse::ServiceUnavailable()
@@ -1663,9 +1718,43 @@ bolt_func!(bolt_ws_dropped_count, |p| {
 mod tests {
     use super::{
         HashMap, SchemeFamily, WriterEvent, WsEventContext, WsOutMessage, effective_request_scheme,
-        next_writer_event, origin_allowed, release_ws_admission, release_ws_client,
-        remove_client_from_rooms, signal_ws_abort,
+        filtered_answered_headers, next_writer_event, origin_allowed, release_ws_admission,
+        release_ws_client, remove_client_from_rooms, signal_ws_abort,
     };
+
+    #[test]
+    fn test_filtered_answered_headers_keeps_custom_and_drops_blocked() {
+        let mut headers = HashMap::new();
+        headers.insert("X-Deny-Reason".to_string(), "not-allowed".to_string());
+        headers.insert(
+            "Content-Type".to_string(),
+            "text/plain; charset=utf-8".to_string(),
+        );
+        headers.insert("Content-Length".to_string(), "5".to_string());
+        headers.insert("X-Request-Id".to_string(), "forged".to_string());
+        headers.insert("Bad Name".to_string(), "value".to_string());
+        let filtered = filtered_answered_headers(&headers);
+        let names: Vec<&str> = filtered.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(
+            names.contains(&"x-deny-reason"),
+            "custom header must reach the client"
+        );
+        assert!(names.contains(&"content-type"));
+        assert!(
+            !names.contains(&"content-length"),
+            "blocked header must be dropped"
+        );
+        assert!(
+            !names.contains(&"x-request-id"),
+            "blocked header must be dropped"
+        );
+        assert_eq!(filtered.len(), 2, "unparseable header name must be dropped");
+        let reason = filtered
+            .iter()
+            .find(|(name, _)| name.as_str() == "x-deny-reason")
+            .map(|(_, value)| value.to_str().expect("header value is plain text"));
+        assert_eq!(reason, Some("not-allowed"));
+    }
 
     #[test]
     fn test_origin_exact_host_allowed() {

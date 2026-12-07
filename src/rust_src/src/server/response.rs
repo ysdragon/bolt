@@ -35,6 +35,7 @@ use ring_lang_rs::{
 
 /// Enum responsebody.
 #[non_exhaustive]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ResponseBody {
     /// Bytes(vec<u8>),.
     Bytes(Vec<u8>),

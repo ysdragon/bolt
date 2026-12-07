@@ -77,7 +77,11 @@ jobs:
       run: cargo test
 
   # The pytest integration suite must run in CI, against the
-  # committed prebuilt engine and a pinned Ring (v1.28).
+  # freshly built engine and a pinned Ring (v1.28). It builds the
+  # engine from source instead of using the committed prebuilt in
+  # lib/linux/amd64: that prebuilt is only refreshed by a manual
+  # main.yml dispatch, so it can lag the source and miss a new
+  # native function, which fails every server at startup.
   integration:
     runs-on: ubuntu-latest
 
@@ -117,6 +121,29 @@ jobs:
         mkdir -p "$(dirname "$RING_BIN")/load"
         echo "load \"$PWD/lib.ring\"" > "$(dirname "$RING_BIN")/load/bolt.ring"
 
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache cargo registry and build
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          src/rust_src/target
+        key: ${{ runner.os }}-cargo-${{ hashFiles('src/rust_src/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-
+
+    - name: Set RING environment variable
+      run: echo "RING=$(pwd)/ring" >> $GITHUB_ENV
+
+    - name: Build engine from source
+      working-directory: src/rust_src
+      env:
+        LD_LIBRARY_PATH: ${{ env.RING_LIB }}
+      run: cargo build --release
+
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
@@ -125,15 +152,15 @@ jobs:
     - name: Install test deps
       run: pip install -r tests/requirements.txt
 
-    - name: Run integration suite against committed prebuilt
+    - name: Run integration suite against freshly built engine
       working-directory: tests
       env:
-        LD_LIBRARY_PATH: ${{ github.workspace }}/lib/linux/amd64:${{ env.RING_LIB }}
+        LD_LIBRARY_PATH: ${{ github.workspace }}/src/rust_src/target/release:${{ env.RING_LIB }}
         RING_CMD: ${{ env.RING_BIN }}
       run: python -m pytest -q
 
   # Builds the engine with the test-only panic hook and runs the
-  # callback-panic suite that the prebuilt job would otherwise skip.
+  # callback-panic suite that the plain-build job would otherwise skip.
   callback-panic:
     runs-on: ubuntu-latest
 

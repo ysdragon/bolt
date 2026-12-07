@@ -1318,10 +1318,15 @@ fn params_schema_rename(route_path: &str, published_path: &str) -> Option<HashMa
 /// schema are inlined first (see [`resolve_local_refs`]) so
 /// references into the schema's own definitions resolve in the
 /// generated document. A schema that cannot be inlined safely is
-/// omitted rather than emitted with a dangling reference. Property
-/// and required names are renamed through `rename` before matching,
-/// so a route merged under another spelling's path key still lands
-/// its path-parameter schemas on the published names.
+/// omitted rather than emitted with a dangling reference. Each
+/// property is classified against the source route before any
+/// renaming: the rename map's keys are the route's path
+/// parameters, so a property named by a key is a path parameter
+/// and only path parameters are renamed onto the published
+/// spelling's names. A query parameter keeps its own name even
+/// when it matches a published path name, and parameters are
+/// matched by (name, location), so a published path `id` and a
+/// query `id` coexist as distinct parameters.
 fn inject_parameter_schemas(
     operation: &mut serde_json::Map<String, serde_json::Value>,
     schema: &serde_json::Value,
@@ -1353,61 +1358,42 @@ fn inject_parameter_schemas(
     // allOf for that parameter instead of the later one overwriting
     // the earlier. Required is the union across members.
     let mut properties = serde_json::Map::new();
-    let mut required: Vec<String> = Vec::new();
-    collect_param_schema_parts(&resolved, &mut properties, &mut required);
-    if properties.is_empty() && required.is_empty() {
+    let mut required_names: Vec<String> = Vec::new();
+    collect_param_schema_parts(&resolved, &mut properties, &mut required_names);
+    if properties.is_empty() && required_names.is_empty() {
         return;
     }
 
-    // Rename path-parameter properties onto the published
-    // spelling's names. The rename happens here, after the schema
-    // is resolved and its parts collected, so properties carried by
-    // a root $ref or an allOf member are renamed too. If two
-    // properties would land on one name, the schema cannot be
+    // Classify each name against the source route before
+    // renaming, and project properties and required names onto
+    // the published spelling. When two path parameters would
+    // land on one published name the schema cannot be
     // attributed safely, so it is skipped whole.
-    if !rename.is_empty() {
-        let mut renamed = serde_json::Map::with_capacity(properties.len());
-        for (name, property_schema) in properties {
-            let target = rename.get(&name).cloned().unwrap_or(name);
-            if renamed.contains_key(&target) {
-                return;
-            }
-            renamed.insert(target, property_schema);
-        }
-        properties = renamed;
-        for name in &mut required {
-            if let Some(target) = rename.get(name.as_str()) {
-                *name = target.clone();
-            }
-        }
-    }
+    let Some((projected, required)) =
+        project_param_schema_parts(properties, required_names, rename)
+    else {
+        return;
+    };
 
-    for (name, property_schema) in &properties {
+    for (name, location, property_schema) in &projected {
         let Some(resolved) = resolve_local_refs(property_schema, schema) else {
             continue;
         };
         // Match on (name, in): a path parameter and a query parameter
         // can share a name, and the schema must land on the entry it
-        // describes. Path entries come from the route path itself;
-        // query entries are the ones added here.
-        let matches = |param: &serde_json::Value, location: &str| {
-            param.get("name").and_then(serde_json::Value::as_str) == Some(name)
-                && param.get("in").and_then(serde_json::Value::as_str) == Some(location)
-        };
-        let existing_index = parameters
-            .iter()
-            .position(|param| matches(param, "path"))
-            .or_else(|| parameters.iter().position(|param| matches(param, "query")));
-        let existing = existing_index
-            .and_then(|index| parameters.get_mut(index))
-            .and_then(serde_json::Value::as_object_mut);
-        if let Some(existing) = existing {
+        // describes. The property's location was classified against
+        // the source route above, so only the entry in that
+        // location is matched.
+        if let Some(existing) = find_parameter(parameters, name, location) {
             existing.insert("schema".to_string(), resolved);
         } else {
             parameters.push(serde_json::json!({
                 "name": name,
-                "in": "query",
-                "required": required.iter().any(|item| item == name),
+                "in": location,
+                "required": *location == "path"
+                    || required.iter().any(
+                        |(item, item_location)| *item_location == "query" && item == name
+                    ),
                 "schema": resolved,
             }));
         }
@@ -1415,24 +1401,16 @@ fn inject_parameter_schemas(
 
     // A required name without a properties entry is still a
     // parameter the runtime expects. Document it with the string
-    // type parameters carry at runtime, reusing a path entry of
-    // the same name when one exists.
-    for name in &required {
-        if properties.contains_key(name) {
+    // type parameters carry at runtime, reusing an entry of the
+    // same name and location when one exists.
+    for (name, location) in &required {
+        if projected
+            .iter()
+            .any(|(item, item_location, _)| item_location == location && item == name)
+        {
             continue;
         }
-        let matches = |param: &serde_json::Value, location: &str| {
-            param.get("name").and_then(serde_json::Value::as_str) == Some(name.as_str())
-                && param.get("in").and_then(serde_json::Value::as_str) == Some(location)
-        };
-        let existing_index = parameters
-            .iter()
-            .position(|param| matches(param, "path"))
-            .or_else(|| parameters.iter().position(|param| matches(param, "query")));
-        let existing = existing_index
-            .and_then(|index| parameters.get_mut(index))
-            .and_then(serde_json::Value::as_object_mut);
-        if let Some(existing) = existing {
+        if let Some(existing) = find_parameter(parameters, name, location) {
             existing
                 .entry("schema".to_string())
                 .or_insert_with(|| serde_json::json!({"type": "string"}));
@@ -1440,11 +1418,95 @@ fn inject_parameter_schemas(
         } else {
             parameters.push(serde_json::json!({
                 "name": name,
-                "in": "query",
+                "in": location,
                 "required": true,
                 "schema": {"type": "string"},
             }));
         }
+    }
+}
+
+/// Find the operation parameter with a name and location.
+///
+/// A path parameter and a query parameter can share a name, so
+/// matching on the name alone would land a schema on the entry
+/// it does not describe.
+fn find_parameter<'a>(
+    parameters: &'a mut [serde_json::Value],
+    name: &str,
+    location: &str,
+) -> Option<&'a mut serde_json::Map<String, serde_json::Value>> {
+    parameters
+        .iter_mut()
+        .find(|param| {
+            param.get("name").and_then(serde_json::Value::as_str) == Some(name)
+                && param.get("in").and_then(serde_json::Value::as_str) == Some(location)
+        })
+        .and_then(serde_json::Value::as_object_mut)
+}
+
+/// A projected parameter: its published name, its location
+/// (`"path"` or `"query"`), and its schema.
+type ProjectedParam = (String, &'static str, serde_json::Value);
+
+/// A projected required name: its published name and its location.
+type ProjectedRequired = (String, &'static str);
+
+/// Project a params schema's properties and required names onto
+/// the published spelling.
+///
+/// Each name is classified against the source route before any
+/// renaming: the rename map's keys are the route's path
+/// parameters, so a name keyed there is a path parameter and
+/// only path parameters are renamed onto the published
+/// spelling's names. A query parameter keeps its own name even
+/// when it matches a published path name. The rename happens
+/// here, after the schema is resolved and its parts collected,
+/// so names carried by a root `$ref` or an `allOf` member are
+/// renamed too. The result is keyed by (name, location), so a
+/// renamed path parameter and a query parameter that share the
+/// published name coexist as distinct parameters. Returns
+/// `None` when two path parameters would land on one published
+/// name, which cannot be attributed safely.
+fn project_param_schema_parts(
+    properties: serde_json::Map<String, serde_json::Value>,
+    required_names: Vec<String>,
+    rename: &HashMap<String, String>,
+) -> Option<(Vec<ProjectedParam>, Vec<ProjectedRequired>)> {
+    let mut projected: Vec<ProjectedParam> = Vec::with_capacity(properties.len());
+    for (name, property_schema) in properties {
+        let (target, location) = project_param_name(name, rename);
+        if location == "path"
+            && projected
+                .iter()
+                .any(|(other, other_location, _)| *other_location == "path" && *other == target)
+        {
+            return None;
+        }
+        projected.push((target, location, property_schema));
+    }
+    let mut required: Vec<ProjectedRequired> = Vec::new();
+    for name in required_names {
+        let projected_name = project_param_name(name, rename);
+        if !required.contains(&projected_name) {
+            required.push(projected_name);
+        }
+    }
+    Some((projected, required))
+}
+
+/// Classify one params-schema name against the source route and
+/// rename it onto the published spelling.
+///
+/// A name in the rename map's keys is one of the route's path
+/// parameters, so it is renamed onto the published name and
+/// located in the path; any other name is a query parameter and
+/// keeps its own name.
+fn project_param_name(name: String, rename: &HashMap<String, String>) -> (String, &'static str) {
+    if let Some(target) = rename.get(&name) {
+        (target.clone(), "path")
+    } else {
+        (name, "query")
     }
 }
 
@@ -1563,7 +1625,10 @@ mod tests {
             "type": "object",
             "properties": {"id": {"type": "string", "pattern": "^[0-9]+$"}}
         });
-        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
+        // The rename map names the route's path parameter, so the
+        // property is classified as a path parameter.
+        let rename = HashMap::from([("id".to_string(), "id".to_string())]);
+        inject_parameter_schemas(&mut operation, &schema, &rename);
 
         let parameters = operation["parameters"]
             .as_array()
@@ -1921,7 +1986,11 @@ mod tests {
             "type": "object",
             "required": ["id", "q"]
         });
-        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
+        // The rename map names the route's path parameter, so the
+        // required `id` is classified as a path parameter and the
+        // required `q` as a query parameter.
+        let rename = HashMap::from([("id".to_string(), "id".to_string())]);
+        inject_parameter_schemas(&mut operation, &schema, &rename);
 
         let parameters = operation["parameters"]
             .as_array()
@@ -1972,7 +2041,11 @@ mod tests {
                 }
             }
         });
-        inject_parameter_schemas(&mut operation, &schema, &HashMap::new());
+        // The rename map names the route's path parameter, so the
+        // referenced `id` property lands on the path entry and
+        // `verbose` becomes a query parameter.
+        let rename = HashMap::from([("id".to_string(), "id".to_string())]);
+        inject_parameter_schemas(&mut operation, &schema, &rename);
 
         let parameters = operation["parameters"]
             .as_array()
@@ -3218,12 +3291,56 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_openapi_spec_params_schema_skipped_on_rename_collision() {
-        // The POST names its path value `name` and also declares a
-        // query parameter `id`; renaming `name` onto the published
-        // `id` would merge the two, so the params schema is skipped
-        // whole rather than attributing one schema to the other
-        // parameter.
+    fn test_generate_openapi_spec_shadowed_path_and_query_id_coexist() {
+        // POST /u/{name} merges under the first spelling /u/{id}. Its
+        // params schema names its path value `name` and also declares
+        // a required query parameter `id`. Only the path parameter is
+        // renamed onto the published name, so the published path `id`
+        // and the query `id` coexist as distinct parameters.
+        let routes = [
+            plain_route("GET", "/u/{id}", "Get route"),
+            RouteDefinition {
+                params_schema: Some(
+                    "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"integer\"},\"id\":{\"type\":\"string\"}},\"required\":[\"name\",\"id\"]}"
+                        .into(),
+                ),
+                ..plain_route("POST", "/u/{name}", "Post route")
+            },
+        ];
+
+        let spec = generate_openapi_spec(&routes, "API", "1.0", "");
+        let doc: serde_json::Value =
+            serde_json::from_str(&spec).expect("generated spec is valid JSON");
+        let post_params = doc["paths"]["/u/{id}"]["post"]["parameters"]
+            .as_array()
+            .expect("post parameters");
+        assert_eq!(
+            post_params.len(),
+            2,
+            "path id and query id coexist: {post_params:?}"
+        );
+        let path_id = post_params
+            .iter()
+            .find(|param| param["name"] == "id" && param["in"] == "path")
+            .expect("path id parameter");
+        assert_eq!(path_id["schema"]["type"], "integer");
+        assert_eq!(path_id["required"], true);
+        let query_id = post_params
+            .iter()
+            .find(|param| param["name"] == "id" && param["in"] == "query")
+            .expect("query id parameter");
+        assert_eq!(query_id["schema"]["type"], "string");
+        assert_eq!(query_id["required"], true);
+    }
+
+    #[test]
+    fn test_generate_openapi_spec_shadowed_path_and_query_id_coexist_when_query_optional() {
+        // The POST names its path value `name` and also declares
+        // an optional query parameter `id`. Renaming `name` onto
+        // the published `id` is a path parameter, while the query
+        // `id` is a different parameter, so both coexist: the path
+        // `id` carries the integer schema and is required, and
+        // the query `id` carries the string schema and is not.
         let routes = [
             plain_route("GET", "/u/{id}", "Get route"),
             RouteDefinition {
@@ -3243,13 +3360,94 @@ mod tests {
             .expect("post parameters");
         assert_eq!(
             post_params.len(),
-            1,
-            "only the published path parameter remains when the params schema is skipped: {post_params:?}"
+            2,
+            "path id and query id coexist: {post_params:?}"
         );
-        assert_eq!(post_params[0]["name"].as_str(), Some("id"));
+        let path_id = post_params
+            .iter()
+            .find(|param| param["name"] == "id" && param["in"] == "path")
+            .expect("path id parameter");
+        assert_eq!(path_id["schema"]["type"], "integer");
+        assert_eq!(path_id["required"], true);
+        let query_id = post_params
+            .iter()
+            .find(|param| param["name"] == "id" && param["in"] == "query")
+            .expect("query id parameter");
+        assert_eq!(query_id["schema"]["type"], "string");
+        assert_eq!(query_id["required"], false);
+    }
+
+    #[test]
+    fn test_inject_parameter_schemas_skipped_when_two_path_params_rename_onto_one_name() {
+        // Two path parameters of the source route rename onto one
+        // published name when the published spelling repeats a
+        // placeholder name, so neither schema can be attributed
+        // safely and the params schema is skipped whole.
+        let mut operation = serde_json::Map::new();
+        operation.insert(
+            "parameters".to_string(),
+            serde_json::json!([
+                {"name": "id", "in": "path", "required": true},
+            ]),
+        );
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "integer"},
+                "b": {"type": "string"}
+            },
+            "required": ["a", "b"]
+        });
+        let rename = HashMap::from([
+            ("a".to_string(), "id".to_string()),
+            ("b".to_string(), "id".to_string()),
+        ]);
+        inject_parameter_schemas(&mut operation, &schema, &rename);
+
+        let parameters = operation["parameters"]
+            .as_array()
+            .expect("parameters array");
+        assert_eq!(parameters.len(), 1, "schema skipped whole: {parameters:?}");
         assert!(
-            post_params[0].get("schema").is_none(),
-            "no schema is attached when the rename would collide"
+            parameters[0].get("schema").is_none(),
+            "no schema is attached when two path parameters rename onto one name"
+        );
+    }
+
+    #[test]
+    fn test_generate_openapi_spec_skipped_when_published_spelling_repeats_a_name() {
+        // GET /u/{id}/{id} and POST /u/{a}/{b} share a shape, but
+        // the published spelling repeats the name `id`, so both
+        // of the POST path values rename onto it and the params
+        // schema is skipped whole rather than attached to the
+        // wrong parameter.
+        let routes = [
+            plain_route("GET", "/u/{id}/{id}", "Get route"),
+            RouteDefinition {
+                params_schema: Some(
+                    "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"string\"}},\"required\":[\"a\",\"b\"]}"
+                        .into(),
+                ),
+                ..plain_route("POST", "/u/{a}/{b}", "Post route")
+            },
+        ];
+
+        let spec = generate_openapi_spec(&routes, "API", "1.0", "");
+        let doc: serde_json::Value =
+            serde_json::from_str(&spec).expect("generated spec is valid JSON");
+        let post_params = doc["paths"]["/u/{id}/{id}"]["post"]["parameters"]
+            .as_array()
+            .expect("post parameters");
+        assert_eq!(
+            post_params.len(),
+            2,
+            "only the published path parameters remain when the params schema is skipped: {post_params:?}"
+        );
+        assert!(
+            post_params
+                .iter()
+                .all(|param| param.get("schema").is_none()),
+            "no schema is attached when two path parameters rename onto one name"
         );
     }
 
