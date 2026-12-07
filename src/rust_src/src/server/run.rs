@@ -188,6 +188,14 @@ impl VmWakeup {
         self.condvar.notify_all();
     }
 
+    /// Clear the pending flag without waiting. The shutdown drain
+    /// calls this first: work already notified is already in the
+    /// channel or the backlog, so nothing is lost, and a notify
+    /// after the clear sets the flag again.
+    fn clear(&self) {
+        *self.pending.lock() = false;
+    }
+
     /// Block until work is marked pending or `timeout` passes, then
     /// clear the flag. Returns at once when the flag is already set.
     fn wait(&self, timeout: Duration) {
@@ -314,6 +322,12 @@ fn drain_deferred_on_shutdown(
 ) -> usize {
     use tokio::sync::mpsc::error::TryRecvError;
 
+    // Drop a flag left set by the last collect: it returns early
+    // with work present without waiting, so the flag can still be
+    // set here and the grace wait below would return at once,
+    // dropping a late enqueue. Work already notified is already
+    // queued, and a later notify sets the flag again.
+    wakeup.clear();
     let mut dispatched = 0;
     let mut grace_used = false;
     loop {

@@ -386,6 +386,10 @@ class Bolt {
     /// @param cDirPath Directory path to serve files from.
     func @static(cUrlPath, cDirPath) {
         bolt_static(pHandle, cUrlPath, cDirPath)
+        // A static mount is not an HTTP app route,
+        // so it must not leave a schema modifier pointing at
+        // the previous HTTP route.
+        $bolt_last_route_is_app = 0
     }
 
     // ========================================
@@ -1400,6 +1404,10 @@ class Bolt {
     /// @param cPath URL path for the SSE endpoint.
     func @sse(cPath) {
         bolt_sse_route(pHandle, cPath, "")
+        // An SSE registration is not an HTTP app route,
+        // so it must not leave a schema modifier pointing at
+        // the previous HTTP route.
+        $bolt_last_route_is_app = 0
     }
 
     /// @brief Broadcasts data to all SSE clients on a path.
