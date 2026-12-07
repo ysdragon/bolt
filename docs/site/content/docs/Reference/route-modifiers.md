@@ -30,6 +30,16 @@ modifiers (`describe()`, `tag()`, `schema()`, `schemaParams()`,
 `schemaResponse()`) are different: they match one route by method and
 path, so they affect only the last registered route.
 
+That handler-name matching also reaches WebSocket routes: when a
+WebSocket route and a later HTTP route share handler `h`, calling
+`before()` or `after()` on the HTTP route adds the middleware to the
+WebSocket route too, because its connect, message, or disconnect
+handler is `h`. The middleware then runs on WebSocket messages and
+can abort them. Only `before()` and `after()` called right after
+`@ws` target that WebSocket route by path as well as by handler, so
+to scope middleware to one WebSocket route, attach it right after
+its `@ws` registration.
+
 Because the target is process state, a static mount, SSE endpoint, or
 docs entry registered on any server instance clears it for every
 instance: in a process with more than one server, a mount on one

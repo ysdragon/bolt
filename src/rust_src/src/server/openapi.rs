@@ -26,6 +26,8 @@ use super::{HttpServer, RouteDefinition, check_json_schema};
 ///
 /// Strips any inline regex suffix (e.g. `{path:.*}` → `path`) and skips the
 /// anonymous wildcard placeholder `{_:.*}` so it is not documented as a param.
+/// A named capture spelled `{_}` is a real parameter and is kept; only the
+/// wildcard form carries a regex suffix.
 fn extract_path_params(path: &str) -> Vec<String> {
     let mut params = Vec::new();
     let mut chars = path.chars().peekable();
@@ -33,12 +35,14 @@ fn extract_path_params(path: &str) -> Vec<String> {
     while let Some(c) = chars.next() {
         if c == '{' {
             let mut name = String::new();
+            let mut has_regex_suffix = false;
             while let Some(&next) = chars.peek() {
                 if next == '}' {
                     chars.next(); // consume }
                     break;
                 }
                 if next == ':' {
+                    has_regex_suffix = true;
                     // inline regex suffix — discard the rest of this segment
                     while let Some(&rest) = chars.peek() {
                         if rest == '}' {
@@ -51,7 +55,7 @@ fn extract_path_params(path: &str) -> Vec<String> {
                 }
                 name.push(chars.next().expect("peek above guaranteed a next char"));
             }
-            if !name.is_empty() && name != "_" {
+            if !name.is_empty() && (name != "_" || !has_regex_suffix) {
                 params.push(name);
             }
         }
@@ -3562,6 +3566,12 @@ mod tests {
     fn test_extract_path_params_skips_anonymous_wildcard() {
         assert_eq!(extract_path_params("/{_:.*}"), Vec::<String>::new());
         assert_eq!(extract_path_params("/api/{_:.*}"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_extract_path_params_keeps_named_underscore() {
+        assert_eq!(extract_path_params("/u/{_}"), vec!["_"]);
+        assert_eq!(extract_path_params("/u/{_}/posts/{pid}"), vec!["_", "pid"]);
     }
 
     #[test]
