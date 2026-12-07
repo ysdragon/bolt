@@ -23,7 +23,7 @@ def _ws_url(bolt_server, path):
 async def _send_one(url, message):
     async with websockets.connect(url) as ws:
         await ws.send(message)
-        resp = await ws.recv()
+        resp = await asyncio.wait_for(ws.recv(), timeout=3)
         await ws.close()
         return resp
 

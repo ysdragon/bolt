@@ -31,4 +31,8 @@ new Bolt() {
     @get("/u/:name", func {
         $bolt.json([:name = $bolt.param("name")])
     })
+
+    @post("/u/:name", func {
+        $bolt.json([:name = $bolt.param("name")])
+    })
 }

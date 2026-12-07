@@ -25,3 +25,19 @@ def test_recovery_body_drops_pre_error_metadata(client):
     cookies = r.headers.get_list("set-cookie")
     assert any(c.startswith("notice=seen") for c in cookies), cookies
     assert not any(c.startswith("theme=") for c in cookies), cookies
+
+
+def test_recovery_text_respond_keeps_default_content_type(client):
+    r = client.get("/boom-text")
+    assert r.status_code == 200
+    assert r.headers.get("x-recovery") == "yes"
+    assert r.headers.get("content-type", "").startswith("text/plain")
+    assert "text/html" not in r.headers.get("content-type", "")
+    assert r.text == "recovered text"
+
+
+def test_recovery_text_respond_keeps_recovery_written_content_type(client):
+    r = client.get("/boom-text-typed")
+    assert r.status_code == 200
+    assert r.headers.get("content-type", "").startswith("text/csv")
+    assert r.text == "recovered text"
