@@ -340,14 +340,25 @@ bolt_func!(bolt_respond, |p| {
         let (
             mut existing_headers,
             existing_cookies,
-            existing_recovery_headers,
+            mut existing_recovery_headers,
             existing_recovery_cookies,
             existing_meta,
         ) = PendingResponse::take_existing(&server.current_response);
 
+        let had_content_type = existing_headers.contains_key("Content-Type");
         existing_headers
             .entry("Content-Type".to_string())
             .or_insert_with(|| "text/plain; charset=utf-8".to_string());
+        // The content type this call supplies is recovery metadata
+        // when the error flag is active, so it survives the
+        // discard of pre-error headers; a type staged before the
+        // error and merely kept by the entry above is not.
+        if super::vm_error_now(p)
+            && !had_content_type
+            && let Some(content_type) = existing_headers.get("Content-Type")
+        {
+            existing_recovery_headers.insert("Content-Type".to_string(), content_type.clone());
+        }
 
         *server.current_response.lock() = Some(PendingResponse {
             status,
@@ -421,12 +432,19 @@ bolt_func!(bolt_respond_json, |p| {
         let (
             mut existing_headers,
             existing_cookies,
-            existing_recovery_headers,
+            mut existing_recovery_headers,
             existing_recovery_cookies,
             existing_meta,
         ) = PendingResponse::take_existing(&server.current_response);
 
         existing_headers.insert("Content-Type".to_string(), "application/json".to_string());
+        // The content type this call supplies is recovery metadata
+        // when the error flag is active, so it survives the
+        // discard of pre-error headers on a recovery body.
+        if super::vm_error_now(p) {
+            existing_recovery_headers
+                .insert("Content-Type".to_string(), "application/json".to_string());
+        }
 
         *server.current_response.lock() = Some(PendingResponse {
             status,
@@ -525,10 +543,16 @@ bolt_func!(bolt_respond_file, |p| {
         let (
             mut headers,
             existing_cookies,
-            existing_recovery_headers,
+            mut existing_recovery_headers,
             existing_recovery_cookies,
             existing_meta,
         ) = PendingResponse::take_existing(&server.current_response);
+        // The content type this call supplies is recovery metadata
+        // when the error flag is active, so it survives the
+        // discard of pre-error headers on a recovery body.
+        if super::vm_error_now(p) {
+            existing_recovery_headers.insert("Content-Type".to_string(), content_type.clone());
+        }
         headers.insert("Content-Type".to_string(), content_type);
 
         *server.current_response.lock() = Some(PendingResponse {
@@ -629,10 +653,16 @@ bolt_func!(bolt_respond_redirect, |p| {
         let (
             mut headers,
             existing_cookies,
-            existing_recovery_headers,
+            mut existing_recovery_headers,
             existing_recovery_cookies,
             existing_meta,
         ) = PendingResponse::take_existing(&server.current_response);
+        // The location this call supplies is recovery metadata
+        // when the error flag is active, so it survives the
+        // discard of pre-error headers on a recovery body.
+        if super::vm_error_now(p) {
+            existing_recovery_headers.insert("Location".to_string(), url.to_string());
+        }
         headers.insert("Location".to_string(), url.to_string());
 
         *server.current_response.lock() = Some(PendingResponse {
@@ -770,11 +800,17 @@ bolt_func!(bolt_respond_binary, |p| {
         let (
             mut existing_headers,
             existing_cookies,
-            existing_recovery_headers,
+            mut existing_recovery_headers,
             existing_recovery_cookies,
             existing_meta,
         ) = PendingResponse::take_existing(&server.current_response);
 
+        // The content type this call supplies is recovery metadata
+        // when the error flag is active, so it survives the
+        // discard of pre-error headers on a recovery body.
+        if super::vm_error_now(p) {
+            existing_recovery_headers.insert("Content-Type".to_string(), content_type.clone());
+        }
         existing_headers.insert("Content-Type".to_string(), content_type);
 
         *server.current_response.lock() = Some(PendingResponse {

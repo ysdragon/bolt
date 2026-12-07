@@ -143,6 +143,8 @@ fn register_all(state: ring_lang_rs::RingState) {
     // Per-Route Middleware
     "bolt_route_before" => bolt_route_before,
     "bolt_route_after" => bolt_route_after,
+    "bolt_ws_route_before" => bolt_ws_route_before,
+    "bolt_ws_route_after" => bolt_ws_route_after,
 
     // Basic Auth
     "bolt_basic_auth_decode" => bolt_basic_auth_decode,

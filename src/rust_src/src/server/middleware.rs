@@ -192,6 +192,131 @@ bolt_func!(bolt_route_after, |p| {
     ring_ret_number!(p, 1.0);
 });
 
+/// Which middleware list of a WebSocket route to attach to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsMiddlewareSide {
+    Before,
+    After,
+}
+
+/// Attach middleware to the single WebSocket route at `path` whose
+/// connect, message, or disconnect handler is `handler_name`.
+/// Matching by path as well as handler name keeps a shared message
+/// handler from spreading the middleware to every route that reuses
+/// it. Returns false when no such route exists, so the caller can
+/// raise instead of attaching silently nowhere.
+fn attach_ws_route_middleware(
+    server: &mut HttpServer,
+    handler_name: &str,
+    middleware: &str,
+    path: &str,
+    side: WsMiddlewareSide,
+) -> bool {
+    for ws_route in &mut server.ws_routes {
+        if ws_route.path == path
+            && (ws_route.on_connect.as_deref() == Some(handler_name)
+                || ws_route.on_message.as_deref() == Some(handler_name)
+                || ws_route.on_disconnect.as_deref() == Some(handler_name))
+        {
+            let list = match side {
+                WsMiddlewareSide::Before => &mut ws_route.before_middleware,
+                WsMiddlewareSide::After => &mut ws_route.after_middleware,
+            };
+            list.push((handler_name.to_string(), middleware.to_string()));
+            return true;
+        }
+    }
+    false
+}
+
+/// bolt_ws_route_before(server, handler_name, middleware_name, path) → add per-route before middleware to one WebSocket route
+bolt_func!(bolt_ws_route_before, |p| {
+    ring_check_paracount!(p, 4);
+    ring_check_cpointer!(p, 1);
+    ring_check_string!(p, 2);
+    ring_check_string!(p, 3);
+    ring_check_string!(p, 4);
+
+    let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    if ptr.is_null() {
+        ring_error!(p, "ws route before middleware: invalid server pointer");
+        return;
+    }
+
+    let handler_name = ring_get_string!(p, 2);
+    let middleware = ring_get_string!(p, 3);
+    let path = ring_get_string!(p, 4);
+
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
+    let found = unsafe {
+        let server = &mut *ptr.cast::<HttpServer>();
+        attach_ws_route_middleware(
+            server,
+            handler_name,
+            middleware,
+            path,
+            WsMiddlewareSide::Before,
+        )
+    };
+    if !found {
+        // SAFETY: no lock guards or &mut aliases live across
+        // ring_error! - Ring may re-enter user bytecode (ringvm_errorhandler)
+        // synchronously, which could alias the same HttpServer.
+        ring_error!(
+            p,
+            &format!(
+                "ws_route_before: no WebSocket route '{path}' found for handler '{handler_name}'"
+            )
+        );
+        return;
+    }
+    ring_ret_number!(p, 1.0);
+});
+
+/// bolt_ws_route_after(server, handler_name, middleware_name, path) → add per-route after middleware to one WebSocket route
+bolt_func!(bolt_ws_route_after, |p| {
+    ring_check_paracount!(p, 4);
+    ring_check_cpointer!(p, 1);
+    ring_check_string!(p, 2);
+    ring_check_string!(p, 3);
+    ring_check_string!(p, 4);
+
+    let ptr = ring_api_getcpointer(p, 1, HTTP_SERVER_TYPE);
+    if ptr.is_null() {
+        ring_error!(p, "ws route after middleware: invalid server pointer");
+        return;
+    }
+
+    let handler_name = ring_get_string!(p, 2);
+    let middleware = ring_get_string!(p, 3);
+    let path = ring_get_string!(p, 4);
+
+    // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this mutable access is exclusive.
+    let found = unsafe {
+        let server = &mut *ptr.cast::<HttpServer>();
+        attach_ws_route_middleware(
+            server,
+            handler_name,
+            middleware,
+            path,
+            WsMiddlewareSide::After,
+        )
+    };
+    if !found {
+        // SAFETY: no lock guards or &mut aliases live across
+        // ring_error! - Ring may re-enter user bytecode (ringvm_errorhandler)
+        // synchronously, which could alias the same HttpServer.
+        ring_error!(
+            p,
+            &format!(
+                "ws_route_after: no WebSocket route '{path}' found for handler '{handler_name}'"
+            )
+        );
+        return;
+    }
+    ring_ret_number!(p, 1.0);
+});
+
 /// bolt_before(server, handler) → add before middleware (runs before each request)
 bolt_func!(bolt_before, |p| {
     ring_check_paracount!(p, 2);

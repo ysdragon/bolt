@@ -105,8 +105,11 @@ const _: fn() = || {
 /// response, or an error) and the handler itself can fail (VM
 /// error, self-abort, panic), and a bare completion signal cannot
 /// tell those apart from a handler that ran cleanly, so the
-/// dispatch reports which one happened instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// dispatch reports which one happened instead. A dispatch that
+/// answered with a response reports the response, so the handshake
+/// can refuse with the middleware or handler's own status instead
+/// of a fixed one.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WsDispatchOutcome {
     /// The connect handler ran with no VM error. A handler that
     /// aborts its own event still completes: the abort only
@@ -114,31 +117,76 @@ pub(crate) enum WsDispatchOutcome {
     /// upgrades as before.
     Completed,
     /// The connect handler never ran: before middleware aborted
-    /// the event, answered it, or raised.
+    /// the event without answering it. A before-middleware VM
+    /// error is not skipped, it is failed: only a clean abort
+    /// refuses with 403, a middleware error refuses with 503.
     Skipped,
     /// The handler ran but a callback raised a VM error, or the
-    /// VM panicked.
+    /// VM panicked, or a before-middleware callback raised before
+    /// the handler ran.
     Failed,
+    /// The dispatch produced a response instead of upgrading: a
+    /// before-middleware or handler rejection such as forbidden.
+    /// The handshake refuses with this status and body.
+    Answered { status: u16, body: Vec<u8> },
+}
+
+/// A response produced during a WebSocket event dispatch, kept so
+/// the handshake can answer with it instead of upgrading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnsweredResponse {
+    status: u16,
+    body: Vec<u8>,
 }
 
 /// End state of one WebSocket event dispatch, as seen by the
-/// connect outcome decision: whether the handler ran at all, and
-/// whether any callback in the dispatch raised a VM error.
+/// connect outcome decision: whether the handler ran at all,
+/// whether any callback in the dispatch raised a VM error, and
+/// any response the dispatch produced instead of upgrading.
 struct WsDispatchState {
     handler_ran: bool,
     errored: bool,
+    answered: Option<AnsweredResponse>,
+}
+
+/// Take the response a WebSocket event dispatch staged, if it is a
+/// real answer rather than header or cookie metadata staged alone.
+/// A response built only from header or cookie touches carries
+/// `only_headers` and must not refuse the upgrade: handlers that
+/// merely set a header or cookie still connect.
+fn take_answered_response(current: &mut Option<PendingResponse>) -> Option<AnsweredResponse> {
+    let response = current.take()?;
+    if response.only_headers {
+        return None;
+    }
+    let body = match response.body {
+        ResponseBody::Bytes(bytes) => bytes,
+        ResponseBody::File(_) => Vec::new(),
+    };
+    Some(AnsweredResponse {
+        status: response.status,
+        body,
+    })
 }
 
 /// Map the end state of one WebSocket event dispatch to its
 /// outcome. Kept apart from the dispatch closure so the mapping
 /// is unit-testable without a VM. The abort flag does not enter
 /// the decision: a handler self-abort only skips after-middleware
-/// for the event, so the connect still upgrades.
-fn ws_connect_outcome(state: &WsDispatchState) -> WsDispatchOutcome {
-    if !state.handler_ran {
-        WsDispatchOutcome::Skipped
-    } else if state.errored {
+/// for the event, so the connect still upgrades. A VM error
+/// discards any staged response, same as the HTTP dispatch, so a
+/// failing dispatch never answers with a partial response the
+/// failing callback staged.
+fn ws_connect_outcome(state: WsDispatchState) -> WsDispatchOutcome {
+    if state.errored {
         WsDispatchOutcome::Failed
+    } else if let Some(answered) = state.answered {
+        WsDispatchOutcome::Answered {
+            status: answered.status,
+            body: answered.body,
+        }
+    } else if !state.handler_ran {
+        WsDispatchOutcome::Skipped
     } else {
         WsDispatchOutcome::Completed
     }
@@ -503,13 +551,22 @@ fn request_stop(server: &HttpServer) {
 
 /// Tell every live WebSocket reader to stop, then wait until the
 /// readers have finished producing their disconnect events (each
-/// reader removes its client record only after that step) or
-/// `deadline` passes. The abort signal ends a reader even when no
-/// message arrives, and it never skips the disconnect step, so
-/// signalling first makes the wait end promptly instead of hanging
-/// on socket-close timing. With no clients the wait returns at
-/// once. Runs before the shutdown signal reaches the VM thread, so
-/// the VM is still dispatching while readers enqueue.
+/// reader removes its client record and its abort signal record
+/// only after that step) or `deadline` passes. The abort signal
+/// ends a reader even when no message arrives, and it never skips
+/// the disconnect step, so signalling first makes the wait end
+/// promptly instead of hanging on socket-close timing. With no
+/// clients the wait returns at once. Runs before the shutdown
+/// signal reaches the VM thread, so the VM is still dispatching
+/// while readers enqueue.
+///
+/// Both maps are watched, not just the client map: a client closed
+/// through the close API loses its client record before its reader
+/// produces the disconnect event, so the client map alone can go
+/// empty while that reader is still producing. The abort signal
+/// record stays until reader cleanup finishes, so it covers that
+/// path too. A record in either map with no reader behind it can
+/// only delay the wait until the deadline, never past it.
 async fn wait_for_ws_disconnects(
     abort_signals: &Arc<DashMap<String, tokio::sync::broadcast::Sender<()>>>,
     clients: &Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>>,
@@ -522,7 +579,7 @@ async fn wait_for_ws_disconnects(
     for client_id in &client_ids {
         signal_ws_abort(abort_signals, client_id);
     }
-    while !clients.is_empty() {
+    while !clients.is_empty() || !abort_signals.is_empty() {
         if std::time::Instant::now() >= deadline {
             break;
         }
@@ -1017,6 +1074,12 @@ fn should_run_error_handler(resp: &Option<PendingResponse>) -> bool {
 /// recovery response, not a partial one. Locked rejection
 /// responses also stand, as do all responses from a dispatch
 /// that finished without error, header-only ones included.
+/// A recovery body stands with its status and body intact, but
+/// only with recovery-written metadata: headers and ordinary
+/// cookies staged before the error are stripped from it, the
+/// same as from the fallback below, so a pre-error header cannot
+/// ride on a recovery answer. Committed session cookies are
+/// kept on the recovery body as well.
 ///
 /// Headers and cookies are tracked apart from the body, and
 /// recovery-written metadata apart from the rest: each header
@@ -1041,8 +1104,34 @@ fn discard_response_on_vm_error(
     response: Option<PendingResponse>,
 ) -> Option<PendingResponse> {
     let r = response?;
-    if !vm_error || r.locked || r.body_after_error {
+    if !vm_error || r.locked {
         return Some(r);
+    }
+    if r.body_after_error {
+        // The recovery body stands, but only with metadata
+        // written while the error flag was active, plus committed
+        // session cookies: headers and ordinary cookies staged by
+        // the failed response must not leak onto the recovery
+        // answer. A session cookie set during recovery is already
+        // in the recovery list, so it is not added twice.
+        let mut cookies = r.recovery_cookies.clone();
+        for cookie in r.cookies.iter().filter(|cookie| is_session_cookie(cookie)) {
+            if !cookies.contains(cookie) {
+                cookies.push(cookie.clone());
+            }
+        }
+        return Some(PendingResponse {
+            status: r.status,
+            headers: r.recovery_headers.clone(),
+            cookies,
+            body: r.body,
+            only_headers: r.only_headers,
+            locked: false,
+            body_after_error: false,
+            meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
+        });
     }
     let session_cookies: Vec<String> = r
         .cookies
@@ -1593,14 +1682,24 @@ async fn run_server(
                                 // leaves `aborted` unset. The abort
                                 // flag itself does not refuse the
                                 // upgrade: a handler self-abort only
-                                // skips after-middleware.
-                                let outcome = ws_connect_outcome(&WsDispatchState {
+                                // skips after-middleware. A response
+                                // staged anywhere in the dispatch is
+                                // taken here, so a connect handler or
+                                // before middleware that answers with
+                                // a rejection response refuses the
+                                // upgrade with that response instead
+                                // of upgrading past it.
+                                let answered = {
+                                    let mut guard = current_response.lock();
+                                    take_answered_response(&mut guard)
+                                };
+                                let outcome = ws_connect_outcome(WsDispatchState {
                                     handler_ran,
                                     errored: vm_error_active(vm_ptr),
+                                    answered,
                                 });
 
                                 *ws_event_for_vm.lock() = None;
-                                *current_response.lock() = None;
                                 // After middleware may abort the
                                 // event, and that flag must not leak
                                 // into later http or job callbacks
@@ -2315,6 +2414,79 @@ mod tests {
     }
 
     #[test]
+    fn test_discard_recovery_body_drops_pre_error_metadata() {
+        // The handler staged a header and an ordinary cookie before
+        // the error, then the error handler wrote a recovery JSON
+        // body plus its own header and cookie. The recovery body
+        // stands, but only recovery-written metadata may ride on
+        // it: the pre-error header and cookie must not reach the
+        // client. A committed session cookie queued before the
+        // error is kept, and the content type the recovery body
+        // setter itself wrote is recovery metadata too.
+        let mut headers = HashMap::new();
+        headers.insert("X-Before".to_string(), "drop".to_string());
+        headers.insert("Content-Type".to_string(), "application/json".to_string());
+        headers.insert("X-Recovery".to_string(), "yes".to_string());
+        let mut recovery_headers = HashMap::new();
+        recovery_headers.insert("X-Recovery".to_string(), "yes".to_string());
+        recovery_headers.insert("Content-Type".to_string(), "application/json".to_string());
+        let recovered = PendingResponse {
+            status: 200,
+            headers,
+            cookies: vec![
+                "theme=dark; Path=/".to_string(),
+                "notice=seen; Path=/".to_string(),
+                "BOLTSESSION=kept.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
+            ],
+            body: ResponseBody::Bytes(b"{\"recovered\":true}".to_vec()),
+            only_headers: false,
+            locked: false,
+            body_after_error: true,
+            meta_after_error: true,
+            recovery_headers,
+            recovery_cookies: vec!["notice=seen; Path=/".to_string()],
+        };
+        let kept =
+            discard_response_on_vm_error(true, Some(recovered)).expect("recovery body must stand");
+        assert_eq!(kept.status, 200);
+        assert!(
+            !kept.headers.contains_key("X-Before"),
+            "pre-error header must not ride on the recovery body, got: {:?}",
+            kept.headers
+        );
+        assert_eq!(
+            kept.headers.get("X-Recovery").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            kept.headers.get("Content-Type").map(String::as_str),
+            Some("application/json"),
+            "the recovery body setter's own content type must survive"
+        );
+        assert!(
+            !kept.cookies.iter().any(|c| c.starts_with("theme=")),
+            "pre-error cookie must not ride on the recovery body, got: {:?}",
+            kept.cookies
+        );
+        assert!(
+            kept.cookies.iter().any(|c| c.starts_with("notice=")),
+            "recovery cookie must survive, got: {:?}",
+            kept.cookies
+        );
+        assert!(
+            kept.cookies
+                .iter()
+                .any(|c| c.starts_with("BOLTSESSION=kept.sig")),
+            "committed session cookie must survive, got: {:?}",
+            kept.cookies
+        );
+        match kept.body {
+            ResponseBody::Bytes(bytes) => assert_eq!(bytes, b"{\"recovered\":true}".to_vec()),
+            ResponseBody::File(_) => panic!("expected bytes body"),
+        }
+    }
+
+    #[test]
     fn test_discard_keeps_recovery_header_without_stale_body() {
         // The handler set a body and a header before the error,
         // then recovery code added only a header. The stale body
@@ -2546,29 +2718,61 @@ mod tests {
         // connect. A skipped handler and a failed one both refuse
         // the upgrade. A handler self-abort is not an input here:
         // it only skips after-middleware, so the connect still
-        // upgrades (the existing abort test pins that).
-        let state = |handler_ran: bool, errored: bool| WsDispatchState {
-            handler_ran,
-            errored,
+        // upgrades (the existing abort test pins that). A staged
+        // rejection response refuses with its own status, and a VM
+        // error refuses as failed even when a response was staged.
+        let state = |handler_ran: bool, errored: bool, answered: Option<AnsweredResponse>| {
+            WsDispatchState {
+                handler_ran,
+                errored,
+                answered,
+            }
+        };
+        let forbidden = || {
+            Some(AnsweredResponse {
+                status: 403,
+                body: b"Forbidden".to_vec(),
+            })
         };
         assert_eq!(
-            ws_connect_outcome(&state(true, false)),
+            ws_connect_outcome(state(true, false, None)),
             WsDispatchOutcome::Completed
         );
         assert_eq!(
-            ws_connect_outcome(&state(false, false)),
+            ws_connect_outcome(state(false, false, None)),
             WsDispatchOutcome::Skipped,
             "before middleware abort skips the handler"
         );
         assert_eq!(
-            ws_connect_outcome(&state(false, true)),
-            WsDispatchOutcome::Skipped,
-            "a before-middleware error skips the handler"
+            ws_connect_outcome(state(false, true, None)),
+            WsDispatchOutcome::Failed,
+            "a before-middleware error fails the connect, it is not a clean refusal"
         );
         assert_eq!(
-            ws_connect_outcome(&state(true, true)),
+            ws_connect_outcome(state(true, true, None)),
             WsDispatchOutcome::Failed,
             "a handler VM error fails the connect"
+        );
+        assert_eq!(
+            ws_connect_outcome(state(true, false, forbidden())),
+            WsDispatchOutcome::Answered {
+                status: 403,
+                body: b"Forbidden".to_vec(),
+            },
+            "a handler rejection response answers the handshake"
+        );
+        assert_eq!(
+            ws_connect_outcome(state(false, false, forbidden())),
+            WsDispatchOutcome::Answered {
+                status: 403,
+                body: b"Forbidden".to_vec(),
+            },
+            "a before-middleware rejection response answers the handshake"
+        );
+        assert_eq!(
+            ws_connect_outcome(state(true, true, forbidden())),
+            WsDispatchOutcome::Failed,
+            "a VM error discards a staged response"
         );
     }
 
@@ -3064,6 +3268,15 @@ mod tests {
         let (result_tx, result_rx) = std::sync::mpsc::channel::<usize>();
         let handle = std::thread::spawn(move || {
             let mut backlog: VecDeque<VmWork> = VecDeque::new();
+            // The bare notify is issued here, on the drain thread
+            // itself, on the first grace entry: the drain is
+            // running at that point, so the notify cannot miss the
+            // 50 ms window. Issuing it from the test thread after
+            // the first signal leaves the same scheduling gap the
+            // old 15 ms sleep had: a pause over 50 ms lets the
+            // drain exit before the notify lands, and the second
+            // signal never comes.
+            let mut bare_notified = false;
             let dispatched = drain_deferred_on_shutdown(
                 &mut rx,
                 &mut backlog,
@@ -3073,6 +3286,10 @@ mod tests {
                 &mut |_| {},
                 &mut || {
                     let _ = grace_tx.send(());
+                    if !bare_notified {
+                        bare_notified = true;
+                        thread_wakeup.notify();
+                    }
                 },
             );
             let _ = result_tx.send(dispatched);
@@ -3081,11 +3298,14 @@ mod tests {
         grace_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("drain must reach its grace wait");
-        // Bare notify with nothing enqueued, as an unrelated
-        // producer would cause, then a job still inside the
-        // 50 ms grace window.
-        wakeup.notify();
-        std::thread::sleep(Duration::from_millis(15));
+        // The hook already sent the bare notify with nothing
+        // enqueued, as an unrelated producer would cause. Wait for
+        // the drain to signal it re-entered the grace wait: that
+        // proves the empty wakeup did not end the window, and the
+        // job below still lands inside it.
+        grace_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain must re-enter its grace wait after the empty wakeup");
         tx.try_send(VmWork::Job {
             handler_name: "job".to_string(),
             job_id: 1,
@@ -3231,9 +3451,13 @@ mod tests {
         clients.insert("c1".to_string(), client_tx);
 
         let clients_for_task = Arc::clone(&clients);
+        let abort_for_task = Arc::clone(&abort_signals);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
+            // Reader cleanup removes both records, client first
+            // then abort signal, only after the disconnect step.
             clients_for_task.remove("c1");
+            abort_for_task.remove("c1");
         });
 
         let start = std::time::Instant::now();
@@ -3253,6 +3477,55 @@ mod tests {
             "every tracked reader must get the stop signal"
         );
         assert!(clients.is_empty(), "client record must be gone");
+    }
+
+    #[actix_web::test]
+    async fn test_wait_for_ws_disconnects_waits_for_close_requested_reader() {
+        // A client closed through the close API has no client
+        // record left: the close call removes it before the reader
+        // produces its disconnect event. The abort signal record
+        // stays until reader cleanup finishes, so the wait must
+        // follow that record and return only after the reader is
+        // done, not at once on the empty client map.
+        let abort_signals: Arc<DashMap<String, tokio::sync::broadcast::Sender<()>>> =
+            Arc::new(DashMap::new());
+        let clients: Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>> =
+            Arc::new(DashMap::new());
+        let (abort_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+        let mut abort_rx = abort_tx.subscribe();
+        abort_signals.insert("c1".to_string(), abort_tx);
+
+        let abort_for_task = Arc::clone(&abort_signals);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            abort_for_task.remove("c1");
+        });
+
+        let start = std::time::Instant::now();
+        wait_for_ws_disconnects(
+            &abort_signals,
+            &clients,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "wait must not return before the close-requested reader finishes, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "wait must return when the reader finishes, not at its deadline, took {elapsed:?}"
+        );
+        assert!(
+            abort_signals.is_empty(),
+            "reader record must be gone when the wait returns"
+        );
+        assert_eq!(
+            abort_rx.try_recv().expect("abort must be signalled"),
+            (),
+            "the close-requested reader must get the stop signal"
+        );
     }
 
     #[actix_web::test]

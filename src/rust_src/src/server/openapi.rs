@@ -59,6 +59,65 @@ fn extract_path_params(path: &str) -> Vec<String> {
     params
 }
 
+/// Collapse a route path to the shape actix actually matches:
+/// parameter names are erased, literal segments and inline regex
+/// constraints are kept. Two routes with the same method and shape
+/// serve the same requests, with the first registration winning,
+/// even when their parameter names differ.
+fn openapi_operation_shape(path: &str) -> String {
+    let mut shape = String::with_capacity(path.len());
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '{' {
+            // Erase the name up to a ':' regex suffix or '}'.
+            let mut suffix = String::new();
+            let mut saw_colon = false;
+            while let Some(&next) = chars.peek() {
+                if next == '}' {
+                    chars.next();
+                    break;
+                }
+                if next == ':' && !saw_colon {
+                    saw_colon = true;
+                    suffix.push(chars.next().expect("peek above guaranteed a next char"));
+                    continue;
+                }
+                if saw_colon {
+                    suffix.push(chars.next().expect("peek above guaranteed a next char"));
+                } else {
+                    chars.next();
+                }
+            }
+            shape.push('{');
+            shape.push_str(&suffix);
+            shape.push('}');
+        } else if c == ':' {
+            // Raw Ring-style parameter, as in "/u/:id": the name
+            // runs to the next '/' or the end.
+            while let Some(&next) = chars.peek() {
+                if next == '/' {
+                    break;
+                }
+                chars.next();
+            }
+            shape.push_str("{}");
+        } else if c == '*' {
+            // Raw Ring-style wildcard, as in "/*path": the name
+            // runs to the next '/' or the end.
+            while let Some(&next) = chars.peek() {
+                if next == '/' {
+                    break;
+                }
+                chars.next();
+            }
+            shape.push_str("{:.*}");
+        } else {
+            shape.push(c);
+        }
+    }
+    shape
+}
+
 /// Hard cap on a user-supplied `OpenAPI` spec.
 const MAX_OPENAPI_SPEC_BYTES: usize = 1_048_576;
 
@@ -566,10 +625,16 @@ pub(crate) fn generate_openapi_spec(
     // requests, so it is the one the document describes. A later
     // duplicate is skipped here and in inject_route_schemas below;
     // distinct methods on one path stay separate operations.
+    // The comparison uses the matched shape, not the raw path, so
+    // /u/{id} and /u/{name} count as the same operation: actix
+    // serves both spellings from the first registration.
     let mut seen_operations: HashSet<(String, String)> = HashSet::new();
 
     for route in routes {
-        let operation_key = (route.method.to_uppercase(), route.path.clone());
+        let operation_key = (
+            route.method.to_uppercase(),
+            openapi_operation_shape(&route.path),
+        );
         if !seen_operations.insert(operation_key) {
             continue;
         }
@@ -641,9 +706,9 @@ pub(crate) fn generate_openapi_spec(
 /// without schemas are left exactly as generated. Schema text was
 /// checked at registration, so a parse failure here only skips that one
 /// schema instead of failing the whole document. When two routes share
-/// a method and path, only the first registration serves requests, so
-/// only its schemas are published and a later duplicate is skipped;
-/// distinct methods on one path stay separate operations.
+/// a method and matched shape, only the first registration serves
+/// requests, so only its schemas are published and a later duplicate
+/// is skipped; distinct methods on one path stay separate operations.
 fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
     if routes.iter().all(|route| {
         route.body_schema.is_none()
@@ -660,7 +725,10 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
     let mut seen_operations: HashSet<(String, String)> = HashSet::new();
 
     for route in routes {
-        let operation_key = (route.method.to_uppercase(), route.path.clone());
+        let operation_key = (
+            route.method.to_uppercase(),
+            openapi_operation_shape(&route.path),
+        );
         if !seen_operations.insert(operation_key) {
             continue;
         }
@@ -738,6 +806,23 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
     serde_json::to_string(&doc).unwrap_or_else(|_| spec.to_string())
 }
 
+/// True when keywords next to a `$ref` constrain instances together
+/// with the referenced schema.
+///
+/// Drafts before 2019-09 evaluate the reference alone and ignore
+/// its siblings; 2019-09 and 2020-12 apply both sides. A schema
+/// without `$schema` follows the validator default, which applies
+/// siblings, so only an explicit pre-2019-09 dialect turns the
+/// intersection off.
+fn ref_siblings_apply_for(root: &serde_json::Value) -> bool {
+    let Some(schema_uri) = root.get("$schema").and_then(serde_json::Value::as_str) else {
+        return true;
+    };
+    !schema_uri.contains("draft-04")
+        && !schema_uri.contains("draft-06")
+        && !schema_uri.contains("draft-07")
+}
+
 /// Inline local `$ref` pointers in a schema against a schema root.
 ///
 /// The generated document has nowhere to carry a schema's own
@@ -766,23 +851,6 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
 /// [`MAX_RESOLVED_SCHEMA_BYTES`]. Callers omit the affected
 /// `OpenAPI` schema rather than emitting a reference the document
 /// cannot resolve.
-/// True when keywords next to a `$ref` constrain instances together
-/// with the referenced schema.
-///
-/// Drafts before 2019-09 evaluate the reference alone and ignore
-/// its siblings; 2019-09 and 2020-12 apply both sides. A schema
-/// without `$schema` follows the validator default, which applies
-/// siblings, so only an explicit pre-2019-09 dialect turns the
-/// intersection off.
-fn ref_siblings_apply_for(root: &serde_json::Value) -> bool {
-    let Some(schema_uri) = root.get("$schema").and_then(serde_json::Value::as_str) else {
-        return true;
-    };
-    !schema_uri.contains("draft-04")
-        && !schema_uri.contains("draft-06")
-        && !schema_uri.contains("draft-07")
-}
-
 fn resolve_local_refs(
     schema: &serde_json::Value,
     root: &serde_json::Value,
@@ -2661,6 +2729,126 @@ mod tests {
         assert_eq!(
             doc["paths"]["/seq"]["get"]["description"].as_str(),
             Some("Get route")
+        );
+    }
+
+    #[test]
+    fn test_generate_openapi_spec_duplicate_param_name_uses_first_registration() {
+        // Two GET routes differ only in the parameter name: /u/{id}
+        // and /u/{name}. Actix matches the first registration for
+        // every /u/<value> request, so the document must publish
+        // only the first one. A POST on the same shape is a
+        // separate operation and stays, as does a GET on a
+        // distinct literal prefix.
+        let routes = [
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/u/{id}".into(),
+                handler_name: "first_handler".into(),
+                description: Some("First id route".into()),
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/u/{name}".into(),
+                handler_name: "second_handler".into(),
+                description: Some("Second name route".into()),
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+            RouteDefinition {
+                method: "POST".into(),
+                path: "/u/{name}".into(),
+                handler_name: "post_handler".into(),
+                description: Some("Post route".into()),
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/users/{id}".into(),
+                handler_name: "users_handler".into(),
+                description: Some("Users route".into()),
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+        ];
+
+        let spec = generate_openapi_spec(&routes, "API", "1.0", "");
+        let doc: serde_json::Value =
+            serde_json::from_str(&spec).expect("generated spec is valid JSON");
+        assert_eq!(
+            doc["paths"]["/u/{id}"]["get"]["description"].as_str(),
+            Some("First id route")
+        );
+        assert!(
+            doc["paths"].get("/u/{name}").is_none()
+                || doc["paths"]["/u/{name}"].get("get").is_none(),
+            "the shadowed GET /u/{{name}} must not be published: {}",
+            doc["paths"]
+        );
+        assert_eq!(
+            doc["paths"]["/u/{name}"]["post"]["description"].as_str(),
+            Some("Post route"),
+            "a distinct method on the same shape stays published"
+        );
+        assert_eq!(
+            doc["paths"]["/users/{id}"]["get"]["description"].as_str(),
+            Some("Users route"),
+            "a distinct literal prefix stays published"
+        );
+    }
+
+    #[test]
+    fn test_openapi_operation_shape_normalizes_param_names() {
+        assert_eq!(
+            openapi_operation_shape("/u/{id}"),
+            openapi_operation_shape("/u/{name}")
+        );
+        assert_eq!(
+            openapi_operation_shape("/users/{id}/posts/{pid}"),
+            openapi_operation_shape("/users/{uid}/posts/{other}")
+        );
+        assert_ne!(
+            openapi_operation_shape("/u/{id}"),
+            openapi_operation_shape("/users/{id}")
+        );
+        assert_ne!(
+            openapi_operation_shape("/files/{a:.*}"),
+            openapi_operation_shape("/files/{b}")
+        );
+        assert_eq!(
+            openapi_operation_shape("/files/{a:.*}"),
+            openapi_operation_shape("/files/{b:.*}")
+        );
+        assert_ne!(
+            openapi_operation_shape("/v/{id:\\d+}"),
+            openapi_operation_shape("/v/{name}")
         );
     }
 

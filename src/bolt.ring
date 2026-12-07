@@ -180,8 +180,10 @@ class Bolt {
     }
 
     /// @brief Adds a before middleware to the last registered route.
-    /// @details After a WebSocket route, targets that route's
-    ///          message handler instead of an HTTP route. After a
+    /// @details After a WebSocket route, targets that route only,
+    ///          matched by its path as well as its message handler,
+    ///          so sharing a message handler across routes does not
+    ///          spread the middleware to the earlier routes. After a
     ///          static mount, an SSE endpoint, or the docs entry,
     ///          there is no target left, so the call is skipped.
     /// @param cMiddlewareName Name of the middleware handler.
@@ -192,14 +194,20 @@ class Bolt {
     /// @endcode
     func before(cMiddlewareName) {
         if (!isNull($bolt_last_route)) {
-            bolt_route_before(pHandle, $bolt_last_route, cMiddlewareName)
+            if ($bolt_last_route_is_app = 0 && $bolt_last_route_path != "") {
+                bolt_ws_route_before(pHandle, $bolt_last_route, cMiddlewareName, $bolt_last_route_path)
+            else
+                bolt_route_before(pHandle, $bolt_last_route, cMiddlewareName)
+            }
         }
         return self
     }
 
     /// @brief Adds an after middleware to the last registered route.
-    /// @details After a WebSocket route, targets that route's
-    ///          message handler instead of an HTTP route. After a
+    /// @details After a WebSocket route, targets that route only,
+    ///          matched by its path as well as its message handler,
+    ///          so sharing a message handler across routes does not
+    ///          spread the middleware to the earlier routes. After a
     ///          static mount, an SSE endpoint, or the docs entry,
     ///          there is no target left, so the call is skipped.
     /// @param cMiddlewareName Name of the middleware handler.
@@ -210,7 +218,11 @@ class Bolt {
     /// @endcode
     func after(cMiddlewareName) {
         if (!isNull($bolt_last_route)) {
-            bolt_route_after(pHandle, $bolt_last_route, cMiddlewareName)
+            if ($bolt_last_route_is_app = 0 && $bolt_last_route_path != "") {
+                bolt_ws_route_after(pHandle, $bolt_last_route, cMiddlewareName, $bolt_last_route_path)
+            else
+                bolt_route_after(pHandle, $bolt_last_route, cMiddlewareName)
+            }
         }
         return self
     }
@@ -401,17 +413,22 @@ class Bolt {
     /// @param cUrlPath URL path prefix (e.g., "/static").
     /// @param cDirPath Directory path to serve files from.
     func @static(cUrlPath, cDirPath) {
-        bolt_static(pHandle, cUrlPath, cDirPath)
-        // A static mount is not an HTTP app route, so it must
-        // not leave a route modifier pointing at the previous
-        // HTTP route. Clear the whole target: the other modifier
-        // families read the handler name directly and have no
-        // app-route check of their own.
-        $bolt_last_route = ""
-        $bolt_last_route_method = ""
-        $bolt_last_route_path = ""
-        $bolt_last_route_handler = ""
-        $bolt_last_route_is_app = 0
+        // Only a successful registration clears the target. A
+        // failed registration leaves the previous route untouched,
+        // the same rule addRoute() applies to route registration.
+        nStaticOk = bolt_static(pHandle, cUrlPath, cDirPath)
+        if (!isNull(nStaticOk) && nStaticOk = 1) {
+            // A static mount is not an HTTP app route, so it must
+            // not leave a route modifier pointing at the previous
+            // HTTP route. Clear the whole target: the other modifier
+            // families read the handler name directly and have no
+            // app-route check of their own.
+            $bolt_last_route = ""
+            $bolt_last_route_method = ""
+            $bolt_last_route_path = ""
+            $bolt_last_route_handler = ""
+            $bolt_last_route_is_app = 0
+        }
     }
 
     // ========================================
@@ -504,24 +521,32 @@ class Bolt {
             }
         }
 
-        bolt_ws_route(pHandle, cPath, cConnect, cMessage, cDisconnect)
-        // A WebSocket registration is not an HTTP app route, so
-        // the schema family must not point at the previous HTTP
-        // route. The message handler stays the target for
-        // before() and after(), which the server also runs for
-        // WebSocket events. With no message handler there is no
-        // target left, so the previous route is cleared instead.
-        $bolt_last_route_is_app = 0
-        if cMessage != "" {
-            $bolt_last_route = cMessage
-            $bolt_last_route_method = ""
-            $bolt_last_route_path = ""
-            $bolt_last_route_handler = cMessage
-        else
-            $bolt_last_route = ""
-            $bolt_last_route_method = ""
-            $bolt_last_route_path = ""
-            $bolt_last_route_handler = ""
+        // Only a successful registration retargets or clears the
+        // target. A failed registration leaves the previous route
+        // untouched, the same rule addRoute() applies to route
+        // registration.
+        nWsOk = bolt_ws_route(pHandle, cPath, cConnect, cMessage, cDisconnect)
+        if (!isNull(nWsOk) && nWsOk = 1) {
+            // A WebSocket registration is not an HTTP app route, so
+            // the schema family must not point at the previous HTTP
+            // route. The message handler stays the target for
+            // before() and after(), which the server also runs for
+            // WebSocket events, and the route path is kept with it so
+            // before() and after() attach to this route only when the
+            // message handler is shared. With no message handler there
+            // is no target left, so the previous route is cleared instead.
+            $bolt_last_route_is_app = 0
+            if cMessage != "" {
+                $bolt_last_route = cMessage
+                $bolt_last_route_method = ""
+                $bolt_last_route_path = cPath
+                $bolt_last_route_handler = cMessage
+            else
+                $bolt_last_route = ""
+                $bolt_last_route_method = ""
+                $bolt_last_route_path = ""
+                $bolt_last_route_handler = ""
+            }
         }
         return self
     }
@@ -1438,17 +1463,22 @@ class Bolt {
     /// @brief Registers a Server-Sent Events (SSE) endpoint.
     /// @param cPath URL path for the SSE endpoint.
     func @sse(cPath) {
-        bolt_sse_route(pHandle, cPath, "")
-        // An SSE registration is not an HTTP app route, so it
-        // must not leave a route modifier pointing at the
-        // previous HTTP route. Clear the whole target: the other
-        // modifier families read the handler name directly and
-        // have no app-route check of their own.
-        $bolt_last_route = ""
-        $bolt_last_route_method = ""
-        $bolt_last_route_path = ""
-        $bolt_last_route_handler = ""
-        $bolt_last_route_is_app = 0
+        // Only a successful registration clears the target. A
+        // failed registration leaves the previous route untouched,
+        // the same rule addRoute() applies to route registration.
+        nSseOk = bolt_sse_route(pHandle, cPath, "")
+        if (!isNull(nSseOk) && nSseOk = 1) {
+            // An SSE registration is not an HTTP app route, so it
+            // must not leave a route modifier pointing at the
+            // previous HTTP route. Clear the whole target: the other
+            // modifier families read the handler name directly and
+            // have no app-route check of their own.
+            $bolt_last_route = ""
+            $bolt_last_route_method = ""
+            $bolt_last_route_path = ""
+            $bolt_last_route_handler = ""
+            $bolt_last_route_is_app = 0
+        }
     }
 
     /// @brief Broadcasts data to all SSE clients on a path.

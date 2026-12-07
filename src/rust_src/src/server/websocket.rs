@@ -511,29 +511,40 @@ pub(crate) async fn handle_websocket(
         };
         // One deadline covers both enqueue and completion, because the
         // VM channel is bounded and a full queue must not pin the
-        // handshake past the event timeout. Enqueue failure, a
-        // closed completion channel, and a skipped or failed dispatch
-        // are failures too, not silent successes: the guard below is
-        // disarmed only after the VM confirms the connect handler
-        // actually ran cleanly. A before-middleware abort or a
-        // handler error must refuse the upgrade instead of handing
-        // out a socket whose application setup never ran.
-        let connect_ok = tokio::time::timeout(WS_EVENT_TIMEOUT, async move {
+        // handshake past the event timeout. The dispatch outcome
+        // decides the refusal, and the slot guard below is disarmed
+        // only after the VM confirms the connect handler actually
+        // ran cleanly. A skipped dispatch means before middleware
+        // refused the connect, so the handshake answers 403. An
+        // answered dispatch carries the rejection response the
+        // middleware or handler produced, so the handshake answers
+        // with that status instead of upgrading past it. A failed
+        // enqueue, a closed completion channel, a failed dispatch,
+        // and a deadline expiry all answer 503. Every refusal
+        // leaves the slot guard armed, so it releases the slot and
+        // room membership on drop.
+        let connect_outcome = tokio::time::timeout(WS_EVENT_TIMEOUT, async move {
             if vm_tx.send(work).await.is_err() {
-                return false;
+                return None;
             }
             super::run::notify_vm_work();
-            matches!(done_rx.await, Ok(WsDispatchOutcome::Completed))
+            done_rx.await.ok()
         })
         .await;
-        if !matches!(connect_ok, Ok(true)) {
-            // slot_guard stays armed here, so it releases the slot
-            // and room membership on drop. The body stays neutral
-            // because this branch covers a failed enqueue, a closed
-            // completion channel, a skipped or failed dispatch, and
-            // a deadline expiry, not only a timeout.
-            return Ok(HttpResponse::ServiceUnavailable()
-                .body("WebSocket connect handler failed or timed out"));
+        match connect_outcome {
+            Ok(Some(WsDispatchOutcome::Completed)) => {}
+            Ok(Some(WsDispatchOutcome::Skipped)) => {
+                return Ok(HttpResponse::Forbidden().body("Forbidden"));
+            }
+            Ok(Some(WsDispatchOutcome::Answered { status, body })) => {
+                let status = actix_web::http::StatusCode::from_u16(status)
+                    .unwrap_or(actix_web::http::StatusCode::FORBIDDEN);
+                return Ok(HttpResponse::build(status).body(body));
+            }
+            _ => {
+                return Ok(HttpResponse::ServiceUnavailable()
+                    .body("WebSocket connect handler failed or timed out"));
+            }
         }
     }
     slot_guard.armed = false;
