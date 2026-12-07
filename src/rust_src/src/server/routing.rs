@@ -924,10 +924,10 @@ where
 /// still claims the path, so the handler answers 404 instead
 /// of letting a later route serve a hidden or traversing path.
 /// A directory claims the path only when it has an index file,
-/// matching the handler. The check is a single metadata call:
+/// matching the handler. The guard avoids canonicalization:
 /// the handler still canonicalizes and checks containment
-/// before serving, so the guard only needs existence, not a
-/// resolved path.
+/// before serving, so for ordinary paths the guard only needs
+/// existence, not a resolved path.
 fn static_mount_claims(dir: &str, rel: &str) -> bool {
     let rel = urlencoding::decode(rel).map_or(rel.to_string(), std::borrow::Cow::into_owned);
     // Preserve the handler's dotfile hiding: a dot component
@@ -939,6 +939,13 @@ fn static_mount_claims(dir: &str, rel: &str) -> bool {
         .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
     {
         return true;
+    }
+    // An empty relative path is the bare mount prefix. The
+    // handler answers it only from an index file, so claim
+    // only when the directory holds one, whatever the
+    // configured path itself is.
+    if rel.is_empty() {
+        return std::path::Path::new(dir).join("index.html").exists();
     }
     let full = std::path::Path::new(dir).join(&rel);
     match std::fs::metadata(&full) {
@@ -2556,6 +2563,32 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_static_mount_claims_empty_rel() {
+        // The handler appends index.html for an empty relative
+        // path and answers 404 when there is no index, so the
+        // guard must claim only when the directory holds one.
+        // A regular file configured as the mount directory
+        // cannot hold an index, so it must not claim either.
+        let base = std::env::temp_dir().join(format!("bolt-static-empty-{}", std::process::id()));
+        let with_index = base.join("with-index");
+        let without_index = base.join("without-index");
+        std::fs::create_dir_all(&with_index).unwrap();
+        std::fs::create_dir_all(&without_index).unwrap();
+        std::fs::write(with_index.join("index.html"), "index").unwrap();
+        std::fs::write(without_index.join("file.txt"), "hello").unwrap();
+        let file_dir = base.join("plain-file");
+        std::fs::write(&file_dir, "not a directory").unwrap();
+        let missing = base.join("missing");
+
+        assert!(static_mount_claims(&with_index.to_string_lossy(), ""));
+        assert!(!static_mount_claims(&without_index.to_string_lossy(), ""));
+        assert!(!static_mount_claims(&file_dir.to_string_lossy(), ""));
+        assert!(!static_mount_claims(&missing.to_string_lossy(), ""));
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[actix_web::test]
