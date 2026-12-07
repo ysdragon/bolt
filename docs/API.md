@@ -347,8 +347,26 @@ without a message handler clears the target. Only one
 live server per process is supported, so the last-route target is kept
 in process state, not per server instance.
 
+Routes that share a named HTTP handler are matched together by
+`before()`, `after()`, `where()`, `whereAll()`, and
+`routeRateLimit()`: each of them looks up routes by handler name, so
+it applies to every route registered with that handler, not only the
+last one. `routeRateLimit()` replaces any earlier limit on those
+routes, while `before()`, `after()`, and `where()` add to what is
+already there (middleware and constraints accumulate). The schema
+modifiers (`describe()`, `tag()`, `schema()`, `schemaParams()`,
+`schemaResponse()`) are different: they match one route by method and
+path, so they affect only the last registered route.
+
+Because the target is process state, a static mount, SSE endpoint, or
+docs entry registered on any server instance clears it for every
+instance: in a process with more than one server, a mount on one
+instance drops a pending modifier for another instance's route. Run
+one live server per process.
+
 ### where(cParamName, cPattern)
-Add regex constraint to route parameter.
+Add regex constraint to route parameter. When several routes share the
+handler name, the constraint is added to every one of them.
 
 ```ring
 @get("/users/:id", func { ... })
@@ -394,7 +412,9 @@ endPrefix()
 ```
 
 ### before(cMiddlewareName)
-Add a before middleware to the last registered route.
+Add a before middleware to the last registered route. When several
+routes share the handler name, the middleware is added to every one
+of them.
 
 ```ring
 @get("/api/data", func { ... })
@@ -402,7 +422,9 @@ before("authMiddleware")
 ```
 
 ### after(cMiddlewareName)
-Add an after middleware to the last registered route.
+Add an after middleware to the last registered route. When several
+routes share the handler name, the middleware is added to every one
+of them.
 
 ```ring
 @get("/api/data", func { ... })
@@ -410,7 +432,9 @@ after("logMiddleware")
 ```
 
 ### routeRateLimit(nMax, nWindow)
-Add rate limiting to the last registered route. Same bounds as `rateLimit()`: `nMax` 0–4294967295, `nWindow` positive and ≤ 4294967295; out-of-range values raise.
+Add rate limiting to the last registered route. When several routes
+share the handler name, the limit is set on every one of them,
+replacing any earlier limit. Same bounds as `rateLimit()`: `nMax` 0–4294967295, `nWindow` positive and ≤ 4294967295; out-of-range values raise.
 
 ```ring
 @get("/api/data", func { ... })
@@ -1887,11 +1911,11 @@ encrypted = crypto.aesEncrypt("secret data", "0123456789abcdef0123456789abcdef")
 ```
 
 ### crypto.aesDecrypt(cCiphertext, cKey)
-Decrypt AES-256-GCM ciphertext. Key must match the one used for encryption. Returns base64-encoded plaintext (decode with `$bolt.base64Decode()`). Raises an error on wrong key, corrupted data, or invalid base64.
+Decrypt AES-256-GCM ciphertext. Key must match the one used for encryption. Returns base64-encoded plaintext (decode with `bolt_base64_decode()`). Raises an error on wrong key, corrupted data, or invalid base64.
 
 ```ring
 cB64 = crypto.aesDecrypt(encrypted, "0123456789abcdef0123456789abcdef")
-decrypted = $bolt.base64Decode(cB64)
+decrypted = bolt_base64_decode(cB64)
 ```
 
 ### crypto.hmacSha256(cMessage, cKey)

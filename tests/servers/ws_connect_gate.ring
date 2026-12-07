@@ -15,6 +15,8 @@ new Bolt() {
     @ws("/ws/boom", :boom_connect, "", "")
     @ws("/ws/gated", :gated_connect, "", "")
     @ws("/ws/deny", :deny_connect, "", "")
+    @ws("/ws/denyheader", :deny_header_connect, "", "")
+    @ws("/ws/filedeny", :file_deny_connect, "", "")
     @ws("/ws/mwdeny", :ok_connect, "", "")
     @ws("/ws/mwboom", :ok_connect, "", "")
 
@@ -44,4 +46,11 @@ func gated_connect
     id = $bolt.wsClientId()
 
 func deny_connect
+    $bolt.sendWithStatus(429, "Too many connection attempts, try again later")
+
+func deny_header_connect
+    $bolt.setHeader("X-Deny-Reason", "not-allowed")
     $bolt.forbidden()
+
+func file_deny_connect
+    $bolt.sendFile("tests/static_test/hello.txt")

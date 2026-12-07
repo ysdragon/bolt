@@ -2158,7 +2158,7 @@ class Crypto {
     /// @brief Decrypts AES-256-GCM ciphertext.
     /// @param cCiphertext Base64-encoded ciphertext.
     /// @param cKey Decryption key (must match the encryption key).
-    /// @return Base64-encoded plaintext (decode with $bolt.base64Decode());
+    /// @return Base64-encoded plaintext (decode with bolt_base64_decode(cDecrypted));
     ///         raises an error on a wrong key, corrupted data, or invalid
     ///         base64.
     func aesDecrypt(cCiphertext, cKey) {

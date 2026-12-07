@@ -38,6 +38,20 @@ async def _connect_status(url):
         return status
 
 
+async def _connect_rejection(url):
+    """Return (status, headers dict, body bytes) for a refused upgrade."""
+    try:
+        async with websockets.connect(url) as ws:
+            await ws.close()
+            return 101, {}, b""
+    except Exception as exc:
+        response = getattr(exc, "response", None)
+        if response is None:
+            raise
+        headers = {k.lower(): v for k, v in response.headers.items()}
+        return response.status_code, headers, bytes(response.body)
+
+
 @pytest.mark.websocket
 def test_connect_ok_upgrades(bolt_server):
     assert asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/ok"))) == 101
@@ -55,7 +69,30 @@ def test_aborted_connect_refuses_upgrade_with_forbidden(bolt_server):
 
 @pytest.mark.websocket
 def test_connect_handler_response_rejection_refuses_upgrade(bolt_server):
-    assert asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/deny"))) == 403
+    status, _headers, body = asyncio.run(
+        _connect_rejection(_ws_url(bolt_server, "/ws/deny"))
+    )
+    assert status == 429
+    assert body == b"Too many connection attempts, try again later"
+
+
+@pytest.mark.websocket
+def test_connect_rejection_carries_custom_header(bolt_server):
+    status, headers, _body = asyncio.run(
+        _connect_rejection(_ws_url(bolt_server, "/ws/denyheader"))
+    )
+    assert status == 403
+    assert headers.get("x-deny-reason") == "not-allowed"
+
+
+@pytest.mark.websocket
+def test_connect_file_rejection_serves_file(bolt_server):
+    status, headers, body = asyncio.run(
+        _connect_rejection(_ws_url(bolt_server, "/ws/filedeny"))
+    )
+    assert status == 200
+    assert body == b"Hello from static file!"
+    assert "text/plain" in headers.get("content-type", "")
 
 
 @pytest.mark.websocket
