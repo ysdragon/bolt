@@ -40,6 +40,32 @@ new Bolt() {
         $bolt.json([:which = "second"])
     })
     schema('{"type":"object","required":["other"],"properties":{"other":{"type":"string","minLength":1}}}')
+
+    @post("/sse-guarded", func {
+        $bolt.json([:status = "sse-guarded"])
+    })
+
+    @sse("/events")
+
+    schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
+
+    @post("/after-sse", func {
+        $bolt.json([:status = "after-sse"])
+    })
+    schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
+
+    @post("/static-guarded", func {
+        $bolt.json([:status = "static-guarded"])
+    })
+
+    @static("/public2", "tests/static_test")
+
+    schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
+
+    @post("/after-static", func {
+        $bolt.json([:status = "after-static"])
+    })
+    schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
 }
 
 func chat_on_message()

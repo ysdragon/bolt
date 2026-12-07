@@ -1018,13 +1018,19 @@ fn merge_ref_siblings(
         serde_json::Value::Bool(false) => Some(serde_json::Value::Bool(false)),
         serde_json::Value::Object(base) => {
             // Keep the referenced schema alone inside allOf and
-            // the siblings on the enclosing object, where keywords
-            // that look at adjacent applicators, such as
-            // unevaluatedProperties and additionalProperties, see
-            // the referenced schema. Inside their own allOf member
-            // they would see none of it. A sibling allOf folds in
-            // beside the referenced schema instead of colliding
-            // with it.
+            // the siblings on the enclosing object. Only
+            // unevaluatedProperties looks at what adjacent
+            // applicators evaluated, so it sees the referenced
+            // properties through the allOf member; inside its own
+            // allOf member it would see none of them.
+            // additionalProperties does not look through allOf: it
+            // only sees properties and patternProperties in its
+            // own schema object, so a sibling
+            // additionalProperties still rejects the referenced
+            // schema's own properties, exactly as the unresolved
+            // schema with the sibling next to $ref does. A sibling
+            // allOf folds in beside the referenced schema instead
+            // of colliding with it.
             let mut enclosing = sibling_map;
             match enclosing.get_mut("allOf") {
                 Some(serde_json::Value::Array(members)) => {
@@ -1466,9 +1472,14 @@ mod tests {
         // A constraint sitting next to a $ref applies together
         // with the referenced schema, so inlining must keep both
         // sides: the referenced schema sits alone under allOf
-        // and the sibling stays on the enclosing schema object,
-        // where it sees the referenced properties, whether or
-        // not the two sides use the same keyword names.
+        // and the sibling stays on the enclosing schema object.
+        // additionalProperties only sees properties and
+        // patternProperties in its own schema object, so it does
+        // not see the referenced properties through allOf: the
+        // merged schema rejects the referenced property itself,
+        // and that matches the unresolved schema, where the
+        // sibling next to $ref rejects it the same way. Only
+        // unevaluatedProperties looks through allOf.
         let schema = serde_json::json!({
             "type": "object",
             "$defs": {
@@ -1484,6 +1495,24 @@ mod tests {
                 "intersected": {"$ref": "#/$defs/closed", "additionalProperties": false}
             }
         });
+
+        // The unresolved schema already rejects the referenced
+        // property: additionalProperties next to $ref cannot see
+        // through the reference either.
+        let unresolved = jsonschema::validator_for(&schema).expect("unresolved schema compiles");
+        assert!(
+            !unresolved.is_valid(&serde_json::json!({"merged": {"x": "v"}})),
+            "unresolved schema rejects the referenced property"
+        );
+        assert!(
+            !unresolved.is_valid(&serde_json::json!({"intersected": {"x": "v"}})),
+            "unresolved schema rejects the referenced property"
+        );
+        assert!(
+            unresolved.is_valid(&serde_json::json!({"merged": {}})),
+            "unresolved schema accepts an empty object"
+        );
+
         let resolved = resolve_local_refs(&schema, &schema).expect("schema resolves");
 
         let merged = &resolved["properties"]["merged"];
@@ -1504,6 +1533,24 @@ mod tests {
             "sibling kept on the enclosing schema: {merged}"
         );
 
+        // Real validation, not just shape: the merged schema
+        // rejects the referenced property itself, rejects an
+        // unknown property, and accepts an empty object, exactly
+        // like the unresolved schema above.
+        let merged_validator = jsonschema::validator_for(merged).expect("merged schema compiles");
+        assert!(
+            !merged_validator.is_valid(&serde_json::json!({"x": "v"})),
+            "merged schema rejects the referenced property: {merged}"
+        );
+        assert!(
+            !merged_validator.is_valid(&serde_json::json!({"y": 1})),
+            "merged schema rejects an unknown property: {merged}"
+        );
+        assert!(
+            merged_validator.is_valid(&serde_json::json!({})),
+            "merged schema accepts an empty object: {merged}"
+        );
+
         let intersected = &resolved["properties"]["intersected"];
         let all_of = intersected["allOf"]
             .as_array()
@@ -1515,6 +1562,24 @@ mod tests {
         );
         assert_eq!(all_of[0]["additionalProperties"], true);
         assert_eq!(intersected["additionalProperties"], false);
+
+        // The target's own additionalProperties: true does not
+        // rescue the referenced property: the sibling false on
+        // the enclosing object still rejects it.
+        let intersected_validator =
+            jsonschema::validator_for(intersected).expect("intersected schema compiles");
+        assert!(
+            !intersected_validator.is_valid(&serde_json::json!({"x": "v"})),
+            "intersected schema rejects the referenced property: {intersected}"
+        );
+        assert!(
+            !intersected_validator.is_valid(&serde_json::json!({"y": 1})),
+            "intersected schema rejects an unknown property: {intersected}"
+        );
+        assert!(
+            intersected_validator.is_valid(&serde_json::json!({})),
+            "intersected schema accepts an empty object: {intersected}"
+        );
     }
 
     #[test]
@@ -2125,6 +2190,25 @@ mod tests {
         assert!(
             all_of[0].get("unevaluatedProperties").is_none(),
             "sibling must not move inside the allOf member: {closed}"
+        );
+
+        // Real validation, not just shape: unlike
+        // additionalProperties, unevaluatedProperties sees the
+        // properties the allOf member evaluated, so the
+        // referenced property passes and only a genuinely
+        // unknown property is rejected.
+        let closed_validator = jsonschema::validator_for(closed).expect("resolved schema compiles");
+        assert!(
+            closed_validator.is_valid(&serde_json::json!({"x": "v"})),
+            "unevaluatedProperties accepts the referenced property: {closed}"
+        );
+        assert!(
+            !closed_validator.is_valid(&serde_json::json!({"y": 1})),
+            "unevaluatedProperties rejects an unknown property: {closed}"
+        );
+        assert!(
+            closed_validator.is_valid(&serde_json::json!({})),
+            "unevaluatedProperties accepts an empty object: {closed}"
         );
     }
 

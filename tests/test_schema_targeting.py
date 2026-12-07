@@ -36,6 +36,60 @@ def test_schema_after_docs_does_not_select_docs_entry(client):
     assert "requestBody" not in spec["paths"]["/docs-target"]["post"]
 
 
+def test_schema_after_sse_does_not_attach_to_previous_route(client):
+    # The schema() call follows @sse("/events"): it must be skipped,
+    # not applied to the previous HTTP route /sse-guarded.
+    r = client.post("/sse-guarded", json={})
+    assert r.status_code == 200
+    assert unwrap(r.json())["status"] == "sse-guarded"
+
+    r = client.post("/sse-guarded", json={"name": "ada"})
+    assert r.status_code == 200
+
+    r = client.get("/openapi.json")
+    assert r.status_code == 200
+    spec = r.json()
+    assert "requestBody" not in spec["paths"]["/sse-guarded"]["post"]
+
+    # Clearing the target must not poison the next route: its own
+    # schema() still attaches to /after-sse.
+    r = client.post("/after-sse", json={})
+    assert r.status_code == 400
+    assert r.json()["error"] == "validation failed"
+
+    r = client.post("/after-sse", json={"name": "ada"})
+    assert r.status_code == 200
+    assert unwrap(r.json())["status"] == "after-sse"
+    assert "requestBody" in spec["paths"]["/after-sse"]["post"]
+
+
+def test_schema_after_static_does_not_attach_to_previous_route(client):
+    # The schema() call follows @static("/public2"): it must be
+    # skipped, not applied to the previous HTTP route /static-guarded.
+    r = client.post("/static-guarded", json={})
+    assert r.status_code == 200
+    assert unwrap(r.json())["status"] == "static-guarded"
+
+    r = client.post("/static-guarded", json={"name": "ada"})
+    assert r.status_code == 200
+
+    r = client.get("/openapi.json")
+    assert r.status_code == 200
+    spec = r.json()
+    assert "requestBody" not in spec["paths"]["/static-guarded"]["post"]
+
+    # Clearing the target must not poison the next route: its own
+    # schema() still attaches to /after-static.
+    r = client.post("/after-static", json={})
+    assert r.status_code == 400
+    assert r.json()["error"] == "validation failed"
+
+    r = client.post("/after-static", json={"name": "ada"})
+    assert r.status_code == 200
+    assert unwrap(r.json())["status"] == "after-static"
+    assert "requestBody" in spec["paths"]["/after-static"]["post"]
+
+
 def test_schema_after_duplicate_route_keeps_first_schema(client):
     # /seq is registered twice. The second schema() must land on
     # the second registration, not replace the first route's schema.

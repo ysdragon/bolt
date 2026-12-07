@@ -2768,6 +2768,65 @@ mod tests {
     }
 
     #[test]
+    fn test_drain_deferred_on_shutdown_stale_pending_does_not_skip_grace() {
+        // A pending flag left set by the last collect (it returns
+        // early with work present without waiting) must not make
+        // the grace wait return at once and drop a late enqueue.
+        // The enqueue must land inside the grace window, so a
+        // heavily loaded scheduler can push one attempt outside
+        // it; retry the scenario a few times rather than timing
+        // out on scheduling jitter.
+        for _ in 0..5 {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+            let wakeup = Arc::new(VmWakeup::new());
+            // Pre-seed a stale flag: a notify with no wait, as
+            // the shutdown notify leaves behind when collect
+            // returns with the shutdown signal.
+            wakeup.notify();
+            let thread_wakeup = Arc::clone(&wakeup);
+            let (result_tx, result_rx) = std::sync::mpsc::channel::<usize>();
+            let handle = std::thread::spawn(move || {
+                let mut backlog: VecDeque<VmWork> = VecDeque::new();
+                let dispatched = drain_deferred_on_shutdown(
+                    &mut rx,
+                    &mut backlog,
+                    &thread_wakeup,
+                    std::time::Instant::now() + Duration::from_secs(5),
+                    SHUTDOWN_DRAIN_CAP,
+                    &mut |_| {},
+                );
+                let _ = result_tx.send(dispatched);
+            });
+
+            // Give the drain time to reach its grace wait: with
+            // the stale flag it exits at once, long before the
+            // enqueue below, while a correct drain is still
+            // waiting inside its grace window. No check is made
+            // here that the drain is still running, because under
+            // load this thread can be delayed past the whole
+            // grace period; delivery of the late work is the
+            // check, not the observer's timing.
+            std::thread::sleep(Duration::from_millis(20));
+            tx.try_send(VmWork::Job {
+                handler_name: "job".to_string(),
+                job_id: 1,
+                done_tx: None,
+            })
+            .expect("send job");
+            wakeup.notify();
+
+            let dispatched = result_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("drain must finish");
+            handle.join().expect("drain thread");
+            if dispatched == 1 {
+                return;
+            }
+        }
+        panic!("late enqueue must be delivered despite a stale wakeup flag");
+    }
+
+    #[test]
     fn test_collect_vm_work_splits_http_batch_from_backlog() {
         let (http_tx, mut http_rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
