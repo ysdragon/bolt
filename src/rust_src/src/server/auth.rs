@@ -293,6 +293,8 @@ bolt_func!(bolt_csrf_token, |p| {
                     locked: false,
                     body_after_error: false,
                     meta_after_error: super::vm_error_now(p),
+                    recovery_headers: std::collections::HashMap::new(),
+                    recovery_cookies: Vec::new(),
                 });
             }
         }

@@ -180,6 +180,10 @@ class Bolt {
     }
 
     /// @brief Adds a before middleware to the last registered route.
+    /// @details After a WebSocket route, targets that route's
+    ///          message handler instead of an HTTP route. After a
+    ///          static mount, an SSE endpoint, or the docs entry,
+    ///          there is no target left, so the call is skipped.
     /// @param cMiddlewareName Name of the middleware handler.
     /// @return Self for chaining.
     /// @code
@@ -194,6 +198,10 @@ class Bolt {
     }
 
     /// @brief Adds an after middleware to the last registered route.
+    /// @details After a WebSocket route, targets that route's
+    ///          message handler instead of an HTTP route. After a
+    ///          static mount, an SSE endpoint, or the docs entry,
+    ///          there is no target left, so the call is skipped.
     /// @param cMiddlewareName Name of the middleware handler.
     /// @return Self for chaining.
     /// @code
@@ -208,6 +216,10 @@ class Bolt {
     }
 
     /// @brief Adds rate limiting to the last registered route.
+    /// @details Applies to the last registered HTTP app route
+    ///          only. After a static mount, an SSE endpoint, a
+    ///          WebSocket route, or the docs entry, there is no
+    ///          HTTP route to limit, so the call is skipped.
     /// @param nMax Maximum number of requests allowed.
     /// @param nWindow Time window in seconds.
     /// @return Self for chaining.
@@ -216,13 +228,17 @@ class Bolt {
     /// routeRateLimit(100, 60)
     /// @endcode
     func routeRateLimit(nMax, nWindow) {
-        if (!isNull($bolt_last_route)) {
+        if ($bolt_last_route_is_app = 1 && !isNull($bolt_last_route)) {
             bolt_route_rate_limit(pHandle, $bolt_last_route, nMax, nWindow)
         }
         return self
     }
 
     /// @brief Adds a regex constraint to a route parameter.
+    /// @details Applies to the last registered HTTP app route
+    ///          only. After a static mount, an SSE endpoint, a
+    ///          WebSocket route, or the docs entry, there is no
+    ///          HTTP route to constrain, so the call is skipped.
     /// @param cParamName Name of the route parameter.
     /// @param cPattern Regex pattern to match.
     /// @return Self for chaining.
@@ -231,7 +247,7 @@ class Bolt {
     /// where("id", "[0-9]+")
     /// @endcode
     func where(cParamName, cPattern) {
-        if (!isNull($bolt_last_route)) {
+        if ($bolt_last_route_is_app = 1 && !isNull($bolt_last_route)) {
             bolt_add_constraint(pHandle, $bolt_last_route, cParamName, cPattern)
         }
         return self
@@ -386,9 +402,15 @@ class Bolt {
     /// @param cDirPath Directory path to serve files from.
     func @static(cUrlPath, cDirPath) {
         bolt_static(pHandle, cUrlPath, cDirPath)
-        // A static mount is not an HTTP app route,
-        // so it must not leave a schema modifier pointing at
-        // the previous HTTP route.
+        // A static mount is not an HTTP app route, so it must
+        // not leave a route modifier pointing at the previous
+        // HTTP route. Clear the whole target: the other modifier
+        // families read the handler name directly and have no
+        // app-route check of their own.
+        $bolt_last_route = ""
+        $bolt_last_route_method = ""
+        $bolt_last_route_path = ""
+        $bolt_last_route_handler = ""
         $bolt_last_route_is_app = 0
     }
 
@@ -483,11 +505,24 @@ class Bolt {
         }
 
         bolt_ws_route(pHandle, cPath, cConnect, cMessage, cDisconnect)
-        // A WebSocket registration is not an HTTP app route,
-        // so it must not leave a schema modifier pointing at
-        // the previous HTTP route.
+        // A WebSocket registration is not an HTTP app route, so
+        // the schema family must not point at the previous HTTP
+        // route. The message handler stays the target for
+        // before() and after(), which the server also runs for
+        // WebSocket events. With no message handler there is no
+        // target left, so the previous route is cleared instead.
         $bolt_last_route_is_app = 0
-        if cMessage != "" { $bolt_last_route = cMessage }
+        if cMessage != "" {
+            $bolt_last_route = cMessage
+            $bolt_last_route_method = ""
+            $bolt_last_route_path = ""
+            $bolt_last_route_handler = cMessage
+        else
+            $bolt_last_route = ""
+            $bolt_last_route_method = ""
+            $bolt_last_route_path = ""
+            $bolt_last_route_handler = ""
+        }
         return self
     }
 
@@ -1404,9 +1439,15 @@ class Bolt {
     /// @param cPath URL path for the SSE endpoint.
     func @sse(cPath) {
         bolt_sse_route(pHandle, cPath, "")
-        // An SSE registration is not an HTTP app route,
-        // so it must not leave a schema modifier pointing at
-        // the previous HTTP route.
+        // An SSE registration is not an HTTP app route, so it
+        // must not leave a route modifier pointing at the
+        // previous HTTP route. Clear the whole target: the other
+        // modifier families read the handler name directly and
+        // have no app-route check of their own.
+        $bolt_last_route = ""
+        $bolt_last_route_method = ""
+        $bolt_last_route_path = ""
+        $bolt_last_route_handler = ""
         $bolt_last_route_is_app = 0
     }
 
@@ -1504,7 +1545,14 @@ class Bolt {
             :handlerName = "bolt_openapi_docs"
         ]
         // The docs entry is generated, not an application
-        // route, so it must never become a schema target.
+        // route, so it must never become a modifier target.
+        // Clear the whole target: the other modifier families
+        // read the handler name directly and have no app-route
+        // check of their own.
+        $bolt_last_route = ""
+        $bolt_last_route_method = ""
+        $bolt_last_route_path = ""
+        $bolt_last_route_handler = ""
         $bolt_last_route_is_app = 0
         return self
     }

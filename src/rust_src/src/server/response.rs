@@ -74,10 +74,20 @@ pub struct PendingResponse {
     pub body_after_error: bool,
     /// True when headers or cookies were set while the VM error
     /// flag was active. Dispatch discards a body set before the
-    /// error but keeps these recovery headers and cookies on the
+    /// error but keeps the recovery headers and cookies recorded
+    /// in `recovery_headers` and `recovery_cookies` on the
     /// fallback error response, so an error handler that only
     /// adds a header still has that header sent.
     pub meta_after_error: bool,
+    /// Headers written while the VM error flag was active: the
+    /// recovery-written half of `headers`. Dispatch keeps only
+    /// these on the fallback error response, so headers staged
+    /// by the failed response do not leak onto it.
+    pub recovery_headers: HashMap<String, String>,
+    /// Cookies written while the VM error flag was active: the
+    /// recovery-written half of `cookies`. Dispatch keeps only
+    /// these, plus committed session cookies, on the fallback.
+    pub recovery_cookies: Vec<String>,
 }
 
 /// Point copied response headers at a plain-text error body.
@@ -114,21 +124,43 @@ pub(crate) fn is_session_cookie(cookie: &str) -> bool {
     cookie.starts_with("BOLTSESSION=") || cookie.starts_with("__Host-BOLTSESSION=")
 }
 
+/// The parts of a pending response that survive a replacement,
+/// in order: headers, cookies, recovery headers, recovery
+/// cookies, and the recovery-metadata flag.
+pub(crate) type TakenResponse = (
+    HashMap<String, String>,
+    Vec<String>,
+    HashMap<String, String>,
+    Vec<String>,
+    bool,
+);
+
 impl PendingResponse {
-    /// Copy the headers, cookies, and recovery-metadata flag from
-    /// the pending response, if any.
+    /// Copy the headers, cookies, recovery metadata, and
+    /// recovery-metadata flag from the pending response, if any.
     ///
     /// Body-setting calls copy headers and cookies into the
-    /// replacement response. The metadata flag travels with them
-    /// so recovery headers set before the body call still count
-    /// as recovery metadata if dispatch later discards the body.
-    pub fn take_existing(
-        response: &Arc<Mutex<Option<PendingResponse>>>,
-    ) -> (HashMap<String, String>, Vec<String>, bool) {
+    /// replacement response. The recovery metadata travels with
+    /// them so recovery headers set before the body call still
+    /// count as recovery metadata if dispatch later discards
+    /// the body.
+    pub fn take_existing(response: &Arc<Mutex<Option<PendingResponse>>>) -> TakenResponse {
         let guard = response.lock();
         match guard.as_ref() {
-            Some(r) => (r.headers.clone(), r.cookies.clone(), r.meta_after_error),
-            None => (HashMap::new(), Vec::new(), false),
+            Some(r) => (
+                r.headers.clone(),
+                r.cookies.clone(),
+                r.recovery_headers.clone(),
+                r.recovery_cookies.clone(),
+                r.meta_after_error,
+            ),
+            None => (
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                Vec::new(),
+                false,
+            ),
         }
     }
 }
@@ -162,6 +194,14 @@ impl std::fmt::Debug for PendingResponse {
             .field("locked", &self.locked)
             .field("body_after_error", &self.body_after_error)
             .field("meta_after_error", &self.meta_after_error)
+            .field(
+                "recovery_headers",
+                &self.recovery_headers.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "recovery_cookies",
+                &format_args!("<{} cookies>", self.recovery_cookies.len()),
+            )
             .finish()
     }
 }
@@ -297,8 +337,13 @@ bolt_func!(bolt_respond, |p| {
     unsafe {
         let server = &*(ptr as *const HttpServer);
 
-        let (mut existing_headers, existing_cookies, existing_meta) =
-            PendingResponse::take_existing(&server.current_response);
+        let (
+            mut existing_headers,
+            existing_cookies,
+            existing_recovery_headers,
+            existing_recovery_cookies,
+            existing_meta,
+        ) = PendingResponse::take_existing(&server.current_response);
 
         existing_headers
             .entry("Content-Type".to_string())
@@ -312,6 +357,8 @@ bolt_func!(bolt_respond, |p| {
             locked: false,
             body_after_error: super::vm_error_now(p),
             meta_after_error: existing_meta,
+            recovery_headers: existing_recovery_headers,
+            recovery_cookies: existing_recovery_cookies,
             body: ResponseBody::Bytes(body),
         });
     }
@@ -371,8 +418,13 @@ bolt_func!(bolt_respond_json, |p| {
     unsafe {
         let server = &*(ptr as *const HttpServer);
 
-        let (mut existing_headers, existing_cookies, existing_meta) =
-            PendingResponse::take_existing(&server.current_response);
+        let (
+            mut existing_headers,
+            existing_cookies,
+            existing_recovery_headers,
+            existing_recovery_cookies,
+            existing_meta,
+        ) = PendingResponse::take_existing(&server.current_response);
 
         existing_headers.insert("Content-Type".to_string(), "application/json".to_string());
 
@@ -384,6 +436,8 @@ bolt_func!(bolt_respond_json, |p| {
             locked: false,
             body_after_error: super::vm_error_now(p),
             meta_after_error: existing_meta,
+            recovery_headers: existing_recovery_headers,
+            recovery_cookies: existing_recovery_cookies,
             body: ResponseBody::Bytes(json_body.as_bytes().to_vec()),
         });
     }
@@ -468,8 +522,13 @@ bolt_func!(bolt_respond_file, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
         let server = &*(ptr as *const HttpServer);
-        let (mut headers, existing_cookies, existing_meta) =
-            PendingResponse::take_existing(&server.current_response);
+        let (
+            mut headers,
+            existing_cookies,
+            existing_recovery_headers,
+            existing_recovery_cookies,
+            existing_meta,
+        ) = PendingResponse::take_existing(&server.current_response);
         headers.insert("Content-Type".to_string(), content_type);
 
         *server.current_response.lock() = Some(PendingResponse {
@@ -480,6 +539,8 @@ bolt_func!(bolt_respond_file, |p| {
             locked: false,
             body_after_error: super::vm_error_now(p),
             meta_after_error: existing_meta,
+            recovery_headers: existing_recovery_headers,
+            recovery_cookies: existing_recovery_cookies,
             body: ResponseBody::File(file_path.to_string()),
         });
     }
@@ -527,8 +588,13 @@ bolt_func!(bolt_respond_redirect, |p| {
         // guards or &mut aliases are live across this block.
         unsafe {
             let server = &*(ptr as *const HttpServer);
-            let (mut headers, cookies, existing_meta) =
-                PendingResponse::take_existing(&server.current_response);
+            let (
+                mut headers,
+                cookies,
+                existing_recovery_headers,
+                existing_recovery_cookies,
+                existing_meta,
+            ) = PendingResponse::take_existing(&server.current_response);
             set_plain_text_error_headers(&mut headers);
             *server.current_response.lock() = Some(PendingResponse {
                 status: 400,
@@ -541,6 +607,8 @@ bolt_func!(bolt_respond_redirect, |p| {
                 locked: true,
                 body_after_error: super::vm_error_now(p),
                 meta_after_error: existing_meta,
+                recovery_headers: existing_recovery_headers,
+                recovery_cookies: existing_recovery_cookies,
             });
         }
         ring_ret_number!(p, 0.0);
@@ -558,8 +626,13 @@ bolt_func!(bolt_respond_redirect, |p| {
     // SAFETY: ptr is a live HttpServer cpointer (ring_check_cpointer + null check above); ring_func bodies run only on the single Ring VM thread (or the main thread before it starts / after it is joined), so this read cannot race.
     unsafe {
         let server = &*(ptr as *const HttpServer);
-        let (mut headers, existing_cookies, existing_meta) =
-            PendingResponse::take_existing(&server.current_response);
+        let (
+            mut headers,
+            existing_cookies,
+            existing_recovery_headers,
+            existing_recovery_cookies,
+            existing_meta,
+        ) = PendingResponse::take_existing(&server.current_response);
         headers.insert("Location".to_string(), url.to_string());
 
         *server.current_response.lock() = Some(PendingResponse {
@@ -570,6 +643,8 @@ bolt_func!(bolt_respond_redirect, |p| {
             locked: false,
             body_after_error: super::vm_error_now(p),
             meta_after_error: existing_meta,
+            recovery_headers: existing_recovery_headers,
+            recovery_cookies: existing_recovery_cookies,
             body: ResponseBody::Bytes(Vec::new()),
         });
     }
@@ -615,8 +690,13 @@ bolt_func!(bolt_respond_status, |p| {
     unsafe {
         let server = &*(ptr as *const HttpServer);
 
-        let (existing_headers, existing_cookies, existing_meta) =
-            PendingResponse::take_existing(&server.current_response);
+        let (
+            existing_headers,
+            existing_cookies,
+            existing_recovery_headers,
+            existing_recovery_cookies,
+            existing_meta,
+        ) = PendingResponse::take_existing(&server.current_response);
 
         *server.current_response.lock() = Some(PendingResponse {
             status,
@@ -626,6 +706,8 @@ bolt_func!(bolt_respond_status, |p| {
             locked: false,
             body_after_error: super::vm_error_now(p),
             meta_after_error: existing_meta,
+            recovery_headers: existing_recovery_headers,
+            recovery_cookies: existing_recovery_cookies,
             body: ResponseBody::Bytes(Vec::new()),
         });
     }
@@ -685,8 +767,13 @@ bolt_func!(bolt_respond_binary, |p| {
     unsafe {
         let server = &*(ptr as *const HttpServer);
 
-        let (mut existing_headers, existing_cookies, existing_meta) =
-            PendingResponse::take_existing(&server.current_response);
+        let (
+            mut existing_headers,
+            existing_cookies,
+            existing_recovery_headers,
+            existing_recovery_cookies,
+            existing_meta,
+        ) = PendingResponse::take_existing(&server.current_response);
 
         existing_headers.insert("Content-Type".to_string(), content_type);
 
@@ -698,6 +785,8 @@ bolt_func!(bolt_respond_binary, |p| {
             locked: false,
             body_after_error: super::vm_error_now(p),
             meta_after_error: existing_meta,
+            recovery_headers: existing_recovery_headers,
+            recovery_cookies: existing_recovery_cookies,
             body: ResponseBody::Bytes(body),
         });
     }
@@ -806,6 +895,9 @@ bolt_func!(bolt_set_cookie, |p| {
         let server = &*(ptr.cast::<HttpServer>());
         let mut guard = server.current_response.lock();
         if let Some(ref mut res) = *guard {
+            if super::vm_error_now(p) {
+                res.recovery_cookies.push(cookie.clone());
+            }
             res.cookies.push(cookie);
             // A cookie alone is metadata, not a recovery body: it
             // must not bless a body set before the error. Record
@@ -813,15 +905,18 @@ bolt_func!(bolt_set_cookie, |p| {
             // sticky so a later touch cannot clear it.
             res.meta_after_error |= super::vm_error_now(p);
         } else {
+            let recovery = super::vm_error_now(p);
             *guard = Some(PendingResponse {
                 status: 200,
                 headers: HashMap::new(),
-                cookies: vec![cookie],
+                cookies: vec![cookie.clone()],
                 body: ResponseBody::Bytes(Vec::new()),
                 only_headers: true,
                 locked: false,
                 body_after_error: false,
-                meta_after_error: super::vm_error_now(p),
+                meta_after_error: recovery,
+                recovery_headers: HashMap::new(),
+                recovery_cookies: if recovery { vec![cookie] } else { Vec::new() },
             });
         }
     }
@@ -920,8 +1015,13 @@ bolt_func!(bolt_set_header, |p| {
         // guards or &mut aliases are live across this block.
         unsafe {
             let server = &*(ptr.cast::<HttpServer>());
-            let (mut headers, cookies, existing_meta) =
-                PendingResponse::take_existing(&server.current_response);
+            let (
+                mut headers,
+                cookies,
+                existing_recovery_headers,
+                existing_recovery_cookies,
+                existing_meta,
+            ) = PendingResponse::take_existing(&server.current_response);
             set_plain_text_error_headers(&mut headers);
             *server.current_response.lock() = Some(PendingResponse {
                 status: 400,
@@ -934,6 +1034,8 @@ bolt_func!(bolt_set_header, |p| {
                 locked: true,
                 body_after_error: super::vm_error_now(p),
                 meta_after_error: existing_meta,
+                recovery_headers: existing_recovery_headers,
+                recovery_cookies: existing_recovery_cookies,
             });
         }
         ring_ret_number!(p, 0.0);
@@ -945,6 +1047,10 @@ bolt_func!(bolt_set_header, |p| {
         let server = &*(ptr.cast::<HttpServer>());
         let mut guard = server.current_response.lock();
         if let Some(ref mut res) = *guard {
+            if super::vm_error_now(p) {
+                res.recovery_headers
+                    .insert(name.to_string(), value.to_string());
+            }
             res.headers.insert(name.to_string(), value.to_string());
             // A header alone is metadata, not a recovery body: it
             // must not bless a body set before the error. Record
@@ -952,8 +1058,14 @@ bolt_func!(bolt_set_header, |p| {
             // sticky so a later touch cannot clear it.
             res.meta_after_error |= super::vm_error_now(p);
         } else {
+            let recovery = super::vm_error_now(p);
             let mut headers = HashMap::new();
             headers.insert(name.to_string(), value.to_string());
+            let recovery_headers = if recovery {
+                headers.clone()
+            } else {
+                HashMap::new()
+            };
             *guard = Some(PendingResponse {
                 status: 200,
                 headers,
@@ -962,7 +1074,9 @@ bolt_func!(bolt_set_header, |p| {
                 only_headers: true,
                 locked: false,
                 body_after_error: false,
-                meta_after_error: super::vm_error_now(p),
+                meta_after_error: recovery,
+                recovery_headers,
+                recovery_cookies: Vec::new(),
             });
         }
     }
@@ -1086,6 +1200,8 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         })));
         assert!(!pending_response_locked(&open));
         let locked = Arc::new(Mutex::new(Some(PendingResponse {
@@ -1097,6 +1213,8 @@ mod tests {
             locked: true,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         })));
         assert!(pending_response_locked(&locked));
     }
@@ -1133,9 +1251,12 @@ mod tests {
     #[test]
     fn test_pending_response_take_existing_none() {
         let response = Arc::new(Mutex::new(None));
-        let (headers, cookies, meta_after_error) = PendingResponse::take_existing(&response);
+        let (headers, cookies, recovery_headers, recovery_cookies, meta_after_error) =
+            PendingResponse::take_existing(&response);
         assert!(headers.is_empty());
         assert_eq!(cookies, [] as [std::string::String; 0]);
+        assert!(recovery_headers.is_empty());
+        assert_eq!(recovery_cookies, [] as [std::string::String; 0]);
         assert!(!meta_after_error);
     }
 
@@ -1154,13 +1275,22 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
 
         let response = Arc::new(Mutex::new(Some(pending)));
-        let (returned_headers, returned_cookies, returned_meta) =
-            PendingResponse::take_existing(&response);
+        let (
+            returned_headers,
+            returned_cookies,
+            returned_recovery_headers,
+            returned_recovery_cookies,
+            returned_meta,
+        ) = PendingResponse::take_existing(&response);
         assert_eq!(returned_headers, headers);
         assert_eq!(returned_cookies, cookies);
+        assert!(returned_recovery_headers.is_empty());
+        assert_eq!(returned_recovery_cookies, [] as [std::string::String; 0]);
         assert!(!returned_meta);
     }
 
@@ -1168,7 +1298,10 @@ mod tests {
     fn test_pending_response_take_existing_carries_meta_flag() {
         // Recovery headers copied into a replacement response
         // must keep counting as recovery metadata, so the flag
-        // travels with the copied headers and cookies.
+        // and the recovery collections travel with the copied
+        // headers and cookies.
+        let mut recovery_headers = HashMap::new();
+        recovery_headers.insert("X-Recovery".into(), "yes".into());
         let pending = PendingResponse {
             status: 200,
             headers: HashMap::new(),
@@ -1178,10 +1311,15 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: true,
+            recovery_headers: recovery_headers.clone(),
+            recovery_cookies: vec!["notice=seen".into()],
         };
         let response = Arc::new(Mutex::new(Some(pending)));
-        let (_, _, returned_meta) = PendingResponse::take_existing(&response);
+        let (_, _, returned_recovery_headers, returned_recovery_cookies, returned_meta) =
+            PendingResponse::take_existing(&response);
         assert!(returned_meta);
+        assert_eq!(returned_recovery_headers, recovery_headers);
+        assert_eq!(returned_recovery_cookies, vec!["notice=seen"]);
     }
 
     #[test]
@@ -1211,6 +1349,8 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         assert!(pending.only_headers);
 
@@ -1223,6 +1363,8 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         assert!(!pending.only_headers);
     }
@@ -1260,13 +1402,15 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         })));
 
         let handles: Vec<_> = (0..20)
             .map(|_| {
                 let response = Arc::clone(&response);
                 std::thread::spawn(move || {
-                    let (headers, cookies, _) = PendingResponse::take_existing(&response);
+                    let (headers, cookies, _, _, _) = PendingResponse::take_existing(&response);
                     assert!(headers.contains_key("X-Test"));
                     assert_eq!(cookies, vec!["session=abc"]);
                 })
@@ -1289,6 +1433,8 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         assert_eq!(pending.status, 200);
         assert!(pending.headers.is_empty());
@@ -1310,6 +1456,8 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         match pending.body {
             ResponseBody::File(path) => {

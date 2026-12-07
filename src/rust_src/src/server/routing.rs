@@ -434,14 +434,31 @@ const LIMITER_SWEEP_EVERY: u64 = 64;
 /// time each was seen; the capacity cap counts this record, never
 /// the governor, because a governor entry can linger up to a full
 /// window after its key stops being seen, and counting it would
-/// deny a key whose quota has already replenished. The governor
-/// keyed API cannot report whether a key is tracked without
-/// creating an entry, so admission reads use `known_keys` only.
-/// The sweep counter is per limiter, so a busy route cannot spend
-/// another route's sweep opportunities. The admission lock makes a
-/// check and a sweep change both records together: no request can
-/// slip between the governor sweep and the mirror sweep, and no
-/// request can be admitted while a sweep runs.
+/// deny a key whose quota has already replenished. The reverse
+/// holds too: the sweep drops a governor entry as soon as its
+/// quota has fully replenished, which can be well before the
+/// window ends, so a tracked key can keep its cap slot for up
+/// to one window after its last sighting even though its
+/// governor entry is already gone. A slot frees at the next
+/// sweep after a full window without a sighting, so the number
+/// of slots held by keys with no governor entry is bounded by
+/// the cap itself.
+///
+/// The governor keyed API cannot report whether a key is tracked
+/// without creating an entry, so admission reads use
+/// `known_keys` only. The sweep counter is per limiter, so a
+/// busy route cannot spend another route's sweep opportunities.
+/// The admission lock guards only the admission decision and
+/// the sweep, never a quota check for a tracked key: a tracked
+/// key reads and refreshes its own record and asks the governor
+/// directly, both of which are safe to run concurrently, so a
+/// hot route is never serialized on one lock. The lock keeps a
+/// cap read and the slot reservation atomic, and keeps a sweep
+/// from running mid-admission. A tracked check racing a sweep
+/// either refreshes the key before the sweep reads it or
+/// re-inserts it after, and the governor entry it needs is
+/// either still there or recreated with the same
+/// fully-replenished quota, so no quota decision changes.
 pub(crate) struct RouteLimiter {
     governor: governor::DefaultKeyedRateLimiter<String>,
     known_keys: dashmap::DashMap<String, Instant>,
@@ -478,41 +495,58 @@ impl RouteLimiter {
     /// at the cap is rejected without being inserted. A key evicted
     /// by a sweep is not tracked anymore, so its next request goes
     /// through the cap check like any other new key, even when the
-    /// governor still holds its entry.
+    /// governor still holds its entry. The quota check for a
+    /// tracked key takes no lock; only admitting a new key takes
+    /// the admission lock, and only from the cap read through
+    /// the slot reservation, so the cap stays exact while the
+    /// hot path stays unserialized.
     pub(crate) fn check(&self, key: &str, cap: usize) -> RouteLimiterCheck {
-        let _guard = self.admission_lock.lock();
         let now = Instant::now();
         if self.known_keys.contains_key(key) {
-            self.known_keys.insert(key.to_string(), now);
-            return if self.governor.check_key(&key.to_string()).is_ok() {
-                RouteLimiterCheck::Allowed
-            } else {
-                RouteLimiterCheck::QuotaExceeded
-            };
+            return self.check_tracked(key, now);
         }
-        if self.known_keys.len() >= cap {
-            // Capacity miss: this limiter's own sweep counter
-            // decides whether to sweep, so other routes cannot
-            // consume its sweep opportunities. The first miss
-            // sweeps straight away, so a limiter that just filled
-            // its cap reclaims stale slots promptly instead of
-            // denying new keys until the next amortized sweep.
-            if self
-                .sweep_counter
-                .fetch_add(1, Ordering::Relaxed)
-                .is_multiple_of(LIMITER_SWEEP_EVERY)
-            {
-                self.sweep_locked(now);
-            }
-            if self.known_keys.len() >= cap {
-                return RouteLimiterCheck::CapacityExceeded;
+        {
+            let _guard = self.admission_lock.lock();
+            // Another thread may have admitted the key while this
+            // one waited, so re-check before reserving a slot.
+            if !self.known_keys.contains_key(key) {
+                if self.known_keys.len() >= cap {
+                    // Capacity miss: this limiter's own sweep counter
+                    // decides whether to sweep, so other routes cannot
+                    // consume its sweep opportunities. The first miss
+                    // sweeps straight away, so a limiter that just filled
+                    // its cap reclaims stale slots promptly instead of
+                    // denying new keys until the next amortized sweep.
+                    if self
+                        .sweep_counter
+                        .fetch_add(1, Ordering::Relaxed)
+                        .is_multiple_of(LIMITER_SWEEP_EVERY)
+                    {
+                        self.sweep_locked(now);
+                    }
+                    if self.known_keys.len() >= cap {
+                        return RouteLimiterCheck::CapacityExceeded;
+                    }
+                }
+                // Reserve the slot before releasing the lock, so the
+                // cap read above and the insert cannot be split by
+                // another admission. The quota check below runs
+                // without the lock; the key is already tracked.
+                self.known_keys.insert(key.to_string(), now);
             }
         }
-        let allowed = self.governor.check_key(&key.to_string()).is_ok();
-        // The check creates the governor entry whether or not the
-        // quota allowed this request, so the key is tracked from here.
+        self.check_tracked(key, now)
+    }
+
+    /// Quota check for a key that is already tracked: refresh its
+    /// last-seen time and ask the governor. The check creates the
+    /// governor entry whether or not the quota allowed this
+    /// request, so a tracked key whose governor entry was swept
+    /// as fully replenished gets a fresh entry with the same
+    /// quota it would have had.
+    fn check_tracked(&self, key: &str, now: Instant) -> RouteLimiterCheck {
         self.known_keys.insert(key.to_string(), now);
-        if allowed {
+        if self.governor.check_key(&key.to_string()).is_ok() {
             RouteLimiterCheck::Allowed
         } else {
             RouteLimiterCheck::QuotaExceeded
@@ -550,6 +584,10 @@ impl RouteLimiter {
     /// `tracked_len` for up to a window after eviction, because the
     /// governor only drops entries whose quota state is old enough
     /// by its own criterion; those entries count for nothing.
+    /// It can also fall below `tracked_len`: a tracked key whose
+    /// quota has fully replenished loses its governor entry at
+    /// the next sweep while keeping its cap slot until it goes
+    /// a full window unseen.
     #[cfg(test)]
     pub(crate) fn governor_len(&self) -> usize {
         self.governor.len()
@@ -852,14 +890,119 @@ where
     app.route(path, web::get().to(super::sse::handle_sse))
 }
 
+/// Register one static mount on the app: the wildcard path
+/// plus, for a named mount, the bare prefix path that serves
+/// its index. Split out of `build_route_app` so named mounts
+/// can register ahead of the deferred routes while the root
+/// mount stays behind them.
+fn register_static_mount<T>(
+    mut app: actix_web::App<T>,
+    static_route: &StaticRoute,
+) -> actix_web::App<T>
+where
+    T: actix_web::dev::ServiceFactory<
+            actix_web::dev::ServiceRequest,
+            Config = (),
+            Error = actix_web::Error,
+            InitError = (),
+        >,
+{
+    let url_path = static_route.url_path.trim_end_matches('/');
+    let url_path = if url_path.is_empty() { "/" } else { url_path };
+    let dir_path = static_route.dir_path.clone();
+    let canonical_root = std::path::Path::new(&dir_path).canonicalize().ok();
+    // The raw Files service bypassed IP allow/deny lists.
+    // Guarded handler keeps the canonicalized path filter, index_file
+    // and dotfile-hiding semantics, and answers GET + HEAD.
+    // A root mount needs the single-slash form: joining "/" with
+    // "/{...}" would produce a double slash that matches nothing.
+    let mount = if url_path == "/" {
+        "/{bolt_static_path:.*}".to_string()
+    } else {
+        format!("{url_path}/{{bolt_static_path:.*}}")
+    };
+    // Move (not clone) into the handler captures: neither value is
+    // used again in this iteration (clippy redundant_clone).
+    let dir_for_handler = dir_path;
+    let root_for_handler = canonical_root;
+    let handler = move |req: HttpRequest, state: web::Data<AppState>| {
+        let dir = dir_for_handler.clone();
+        let root = root_for_handler.clone();
+        async move {
+            let peer = req
+                .peer_addr()
+                .map(|a| a.ip().to_string())
+                .unwrap_or_default();
+            let ip_str = resolve_client_ip(&peer, req.headers(), &state.proxy_networks);
+            // Fail closed like check_openapi_ip: an unparseable
+            // address (peer_addr defaults to "") must still be
+            // checked instead of skipping the allow lists.
+            let parsed_ip = parse_client_ip(&ip_str);
+            if !is_ip_allowed(parsed_ip, &state.ip_whitelist, &state.ip_blacklist) {
+                return HttpResponse::Forbidden().body("Forbidden");
+            }
+            let rel: String = req
+                .match_info()
+                .get("bolt_static_path")
+                .unwrap_or("")
+                .to_string();
+            // The router leaves escapes for a few characters
+            // (such as %2B for '+') undecoded in captures, so
+            // decode the captured path before the dot-component
+            // and containment checks below, matching the former
+            // Files service behavior. Decoding first also means
+            // an encoded dot segment is judged by the same
+            // rules as a literal one.
+            let rel = urlencoding::decode(&rel).map_or(rel.clone(), std::borrow::Cow::into_owned);
+            // Preserve actix-files dotfile hiding (also blocks '..').
+            if std::path::Path::new(&rel)
+                .components()
+                .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+            {
+                return HttpResponse::NotFound().body("Not Found");
+            }
+            let mut full = std::path::Path::new(&dir).join(&rel);
+            if rel.is_empty() || full.is_dir() {
+                full = full.join("index.html");
+            }
+            let Ok(resolved) = full.canonicalize() else {
+                return HttpResponse::NotFound().body("Not Found");
+            };
+            match root {
+                Some(ref r) if resolved.starts_with(r) => {}
+                _ => return HttpResponse::NotFound().body("Not Found"),
+            }
+            match actix_files::NamedFile::open(resolved) {
+                Ok(f) => f.into_response(&req),
+                Err(_) => HttpResponse::NotFound().body("Not Found"),
+            }
+        }
+    };
+    app = app.route(
+        &mount,
+        web::route()
+            .guard(actix_web::guard::Any(actix_web::guard::Get()).or(actix_web::guard::Head()))
+            .to(handler.clone()),
+    );
+    if url_path != "/" {
+        app = app.route(
+            url_path,
+            web::route()
+                .guard(actix_web::guard::Any(actix_web::guard::Get()).or(actix_web::guard::Head()))
+                .to(handler),
+        );
+    }
+    app
+}
+
 /// Register all user routes plus framework endpoints on the app.
 ///
 /// Registration order matters: actix matches routes in registration order,
 /// so routes that can shadow framework endpoints are registered after
 /// them. First-segment parameter routes and exact framework-colliding
 /// paths form a deferred tier, registered after the framework endpoints
-/// but before the static mounts, and catch-all routes (`/*`, `/*name`) are
-/// registered last.
+/// and the named static mounts but before the root mount, and catch-all
+/// routes (`/*`, `/*name`) are registered last.
 #[expect(
     clippy::too_many_lines,
     reason = "route registration is kept in one place so ordering guarantees are visible"
@@ -983,13 +1126,27 @@ where
         );
     }
 
+    // A named static mount owns its prefix, so it registers ahead
+    // of the deferred routes: an existing file under /assets must
+    // win over a deferred parameter route that also matches the
+    // path. Only the root mount stays behind them. The split is
+    // stable, so mounts keep their relative order within each
+    // tier.
+    let (named_static, root_static): (Vec<&StaticRoute>, Vec<&StaticRoute>) = static_routes
+        .iter()
+        .partition(|s| !s.url_path.trim_end_matches('/').is_empty());
+    for static_route in named_static {
+        app = register_static_mount(app, static_route);
+    }
+
     // Deferred routes are registered after the framework endpoints
-    // so they cannot shadow them, but before the static mounts: a
-    // root static mount is a wildcard that matches every path, so
-    // registering it first would answer a parameter route such as
-    // /{id} with 404 when no matching file exists. A specific
-    // parameter route still wins over a wildcard, and the static
-    // mount still serves paths no earlier route matches.
+    // so they cannot shadow them, and after the named static
+    // mounts, but before the root mount: a root static mount is a
+    // wildcard that matches every path, so registering it first
+    // would answer a parameter route such as /{id} with 404 when
+    // no matching file exists. A specific parameter route still
+    // wins over a wildcard, and the static mounts still serve
+    // paths no earlier route matches.
     for (route, meta) in deferred_routes {
         app = register_http_route(app, &route.method, &route.path, Arc::clone(meta));
     }
@@ -1003,95 +1160,8 @@ where
         app = register_sse_route(app, &sse_route.path);
     }
 
-    for static_route in static_routes {
-        let url_path = static_route.url_path.trim_end_matches('/');
-        let url_path = if url_path.is_empty() { "/" } else { url_path };
-        let dir_path = static_route.dir_path.clone();
-        let canonical_root = std::path::Path::new(&dir_path).canonicalize().ok();
-        // The raw Files service bypassed IP allow/deny lists.
-        // Guarded handler keeps the canonicalized path filter, index_file
-        // and dotfile-hiding semantics, and answers GET + HEAD.
-        // A root mount needs the single-slash form: joining "/" with
-        // "/{...}" would produce a double slash that matches nothing.
-        let mount = if url_path == "/" {
-            "/{bolt_static_path:.*}".to_string()
-        } else {
-            format!("{url_path}/{{bolt_static_path:.*}}")
-        };
-        // Move (not clone) into the handler captures: neither value is
-        // used again in this iteration (clippy redundant_clone).
-        let dir_for_handler = dir_path;
-        let root_for_handler = canonical_root;
-        let handler = move |req: HttpRequest, state: web::Data<AppState>| {
-            let dir = dir_for_handler.clone();
-            let root = root_for_handler.clone();
-            async move {
-                let peer = req
-                    .peer_addr()
-                    .map(|a| a.ip().to_string())
-                    .unwrap_or_default();
-                let ip_str = resolve_client_ip(&peer, req.headers(), &state.proxy_networks);
-                // Fail closed like check_openapi_ip: an unparseable
-                // address (peer_addr defaults to "") must still be
-                // checked instead of skipping the allow lists.
-                let parsed_ip = parse_client_ip(&ip_str);
-                if !is_ip_allowed(parsed_ip, &state.ip_whitelist, &state.ip_blacklist) {
-                    return HttpResponse::Forbidden().body("Forbidden");
-                }
-                let rel: String = req
-                    .match_info()
-                    .get("bolt_static_path")
-                    .unwrap_or("")
-                    .to_string();
-                // The router leaves escapes for a few characters
-                // (such as %2B for '+') undecoded in captures, so
-                // decode the captured path before the dot-component
-                // and containment checks below, matching the former
-                // Files service behavior. Decoding first also means
-                // an encoded dot segment is judged by the same
-                // rules as a literal one.
-                let rel =
-                    urlencoding::decode(&rel).map_or(rel.clone(), std::borrow::Cow::into_owned);
-                // Preserve actix-files dotfile hiding (also blocks '..').
-                if std::path::Path::new(&rel)
-                    .components()
-                    .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-                {
-                    return HttpResponse::NotFound().body("Not Found");
-                }
-                let mut full = std::path::Path::new(&dir).join(&rel);
-                if rel.is_empty() || full.is_dir() {
-                    full = full.join("index.html");
-                }
-                let Ok(resolved) = full.canonicalize() else {
-                    return HttpResponse::NotFound().body("Not Found");
-                };
-                match root {
-                    Some(ref r) if resolved.starts_with(r) => {}
-                    _ => return HttpResponse::NotFound().body("Not Found"),
-                }
-                match actix_files::NamedFile::open(resolved) {
-                    Ok(f) => f.into_response(&req),
-                    Err(_) => HttpResponse::NotFound().body("Not Found"),
-                }
-            }
-        };
-        app = app.route(
-            &mount,
-            web::route()
-                .guard(actix_web::guard::Any(actix_web::guard::Get()).or(actix_web::guard::Head()))
-                .to(handler.clone()),
-        );
-        if url_path != "/" {
-            app = app.route(
-                url_path,
-                web::route()
-                    .guard(
-                        actix_web::guard::Any(actix_web::guard::Get()).or(actix_web::guard::Head()),
-                    )
-                    .to(handler),
-            );
-        }
+    for static_route in root_static {
+        app = register_static_mount(app, static_route);
     }
 
     // Catch-all routes are registered last so they do not shadow
@@ -2427,6 +2497,118 @@ mod tests {
     }
 
     #[test]
+    fn test_route_limiter_tracked_key_can_outlive_governor_entry() {
+        // A tracked key keeps its cap slot for a full window after
+        // its last sighting, while its governor entry is dropped
+        // at the next sweep once its quota has fully replenished.
+        // Burst 10 over a 1 second window replenishes one token
+        // every 100ms, so a single use is fully replenished after
+        // 200ms and a short sleep is enough for the sweep to drop
+        // the governor entry while the key stays tracked.
+        let limiter = build_route_limiter(10, 1);
+        assert_eq!(limiter.check("a", 2), RouteLimiterCheck::Allowed);
+        std::thread::sleep(Duration::from_millis(300));
+        limiter.sweep();
+        assert!(
+            limiter.is_tracked("a"),
+            "key seen 300ms ago must keep its slot for the full 1s window"
+        );
+        assert_eq!(
+            limiter.governor_len(),
+            0,
+            "fully replenished governor entry must be dropped by the sweep"
+        );
+        assert_eq!(
+            limiter.check("a", 2),
+            RouteLimiterCheck::Allowed,
+            "tracked key with a dropped governor entry must still get a quota check"
+        );
+        assert_eq!(limiter.governor_len(), 1);
+    }
+
+    #[test]
+    fn test_route_limiter_concurrent_tracked_checks_keep_quota() {
+        // Tracked-key checks run concurrently without a
+        // route-wide lock: every thread's quota accounting must
+        // come out exact, and no key may be lost or double-counted.
+        use std::sync::Barrier;
+        let limiter = Arc::new(build_route_limiter(4, 60));
+        let keys: Vec<String> = (0..8).map(|i| format!("key-{i}")).collect();
+        for key in &keys {
+            assert_eq!(limiter.check(key, 64), RouteLimiterCheck::Allowed);
+        }
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = keys
+            .into_iter()
+            .map(|key| {
+                let limiter = Arc::clone(&limiter);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut allowed = 0;
+                    for _ in 0..3 {
+                        if limiter.check(&key, 64) == RouteLimiterCheck::Allowed {
+                            allowed += 1;
+                        }
+                    }
+                    allowed
+                })
+            })
+            .collect();
+        let total: usize = handles
+            .into_iter()
+            .map(|h| h.join().expect("limiter thread must not panic"))
+            .sum();
+        // Burst 4, one already used per key, three more requests
+        // per key: all three must be allowed, the fourth would
+        // exceed the quota.
+        assert_eq!(
+            total,
+            8 * 3,
+            "every tracked key must get its exact remaining quota"
+        );
+        assert_eq!(limiter.tracked_len(), 8);
+        for i in 0..8 {
+            assert_eq!(
+                limiter.check(&format!("key-{i}"), 64),
+                RouteLimiterCheck::QuotaExceeded,
+                "quota must be exhausted after the burst is used"
+            );
+        }
+    }
+
+    #[test]
+    fn test_route_limiter_concurrent_new_keys_respect_cap() {
+        // Concurrent admissions for distinct new keys must not
+        // overshoot the cap: the slot reservation is atomic.
+        use std::sync::Barrier;
+        let limiter = Arc::new(build_route_limiter(100, 60));
+        let barrier = Arc::new(Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|t| {
+                let limiter = Arc::clone(&limiter);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut admitted = 0;
+                    for i in 0..4 {
+                        if limiter.check(&format!("t{t}-k{i}"), 10) == RouteLimiterCheck::Allowed {
+                            admitted += 1;
+                        }
+                    }
+                    admitted
+                })
+            })
+            .collect();
+        let total: usize = handles
+            .into_iter()
+            .map(|h| h.join().expect("limiter thread must not panic"))
+            .sum();
+        assert_eq!(total, 10, "exactly the cap many new keys must be admitted");
+        assert_eq!(limiter.tracked_len(), 10);
+    }
+
+    #[test]
     fn test_build_route_metas_propagates_middleware_to_later_routes() {
         // Middleware attaches by handler name, so a route registered
         // after the attachment (starting with empty lists) must
@@ -2802,6 +2984,125 @@ mod tests {
 
         fake_vm.abort();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[actix_web::test]
+    async fn test_named_static_mount_beats_deferred_param_route() {
+        use super::super::test_support::build_test_app_state_with_vm;
+        use actix_web::App;
+
+        // A named static mount owns its prefix: an existing file
+        // under /assets must win over a deferred two-segment
+        // parameter route that also matches the path. The root
+        // mount stays behind the deferred routes, so /{id} still
+        // answers /123 and the root mount still serves files no
+        // route matches.
+        let assets_dir =
+            std::env::temp_dir().join(format!("bolt-named-static-assets-{}", std::process::id()));
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::write(assets_dir.join("logo.svg"), "<svg/>").unwrap();
+        let root_dir =
+            std::env::temp_dir().join(format!("bolt-named-static-root-{}", std::process::id()));
+        std::fs::create_dir_all(root_dir.join("sub").join("deep")).unwrap();
+        std::fs::write(root_dir.join("sub").join("deep").join("file.txt"), "nested").unwrap();
+
+        let routes = vec![
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/{id}".into(),
+                handler_name: "by_id".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/{a}/{b}".into(),
+                handler_name: "by_ab".into(),
+                description: None,
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+        ];
+        let metas = build_route_metas(&routes).expect("test routes have valid schemas");
+        let static_routes = vec![
+            StaticRoute {
+                url_path: "/assets".into(),
+                dir_path: assets_dir.to_string_lossy().into_owned(),
+            },
+            StaticRoute {
+                url_path: "/".into(),
+                dir_path: root_dir.to_string_lossy().into_owned(),
+            },
+        ];
+        let spec = Some(
+            r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},"paths":{}}"#.to_string(),
+        );
+        let (state, vm_rx) = build_test_app_state_with_vm();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fake_vm = spawn_fake_vm(vm_rx, Arc::clone(&hits));
+        let app = aw_test::init_service(build_route_app(
+            App::new().app_data(web::Data::new(state)),
+            &routes,
+            &metas,
+            &[],
+            &[],
+            &static_routes,
+            &spec,
+        ))
+        .await;
+
+        // The named mount serves its file instead of the deferred
+        // two-segment route: the fake VM answers 200 "ok", so the
+        // body and the hit count tell the two apart.
+        let req = aw_test::TestRequest::get()
+            .uri("/assets/logo.svg")
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "the named mount must answer");
+        let body = aw_test::read_body(resp).await;
+        assert_eq!(body, "<svg/>", "the file must win over the deferred route");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the deferred route must not run for an existing static file"
+        );
+
+        // The deferred single-segment route still answers /123
+        // ahead of the root wildcard.
+        let req = aw_test::TestRequest::get().uri("/123").to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "the parameter route must win /123");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the parameter request must reach the VM"
+        );
+
+        // The root mount still serves files no route matches.
+        let req = aw_test::TestRequest::get()
+            .uri("/sub/deep/file.txt")
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200, "the root mount must still serve files");
+        let body = aw_test::read_body(resp).await;
+        assert_eq!(body, "nested");
+
+        fake_vm.abort();
+        std::fs::remove_dir_all(&assets_dir).unwrap();
+        std::fs::remove_dir_all(&root_dir).unwrap();
     }
 
     #[actix_web::test]

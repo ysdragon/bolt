@@ -149,6 +149,8 @@ bolt_func!(bolt_session_set, |p| {
                     locked: false,
                     body_after_error: false,
                     meta_after_error: super::vm_error_now(p),
+                    recovery_headers: HashMap::new(),
+                    recovery_cookies: Vec::new(),
                 });
             }
         }
@@ -318,6 +320,8 @@ bolt_func!(bolt_session_regenerate, |p| {
                     locked: false,
                     body_after_error: false,
                     meta_after_error: super::vm_error_now(p),
+                    recovery_headers: HashMap::new(),
+                    recovery_cookies: Vec::new(),
                 });
             }
         }
@@ -384,6 +388,8 @@ bolt_func!(bolt_session_clear, |p| {
                     locked: false,
                     body_after_error: false,
                     meta_after_error: super::vm_error_now(p),
+                    recovery_headers: HashMap::new(),
+                    recovery_cookies: Vec::new(),
                 });
             }
         }

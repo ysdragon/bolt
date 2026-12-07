@@ -16,6 +16,7 @@ use ring_lang_rs::{
     ring_check_paracount, ring_check_string, ring_error, ring_get_number, ring_get_string,
     ring_ret_number,
 };
+use std::collections::HashSet;
 
 use crate::HTTP_SERVER_TYPE;
 
@@ -561,7 +562,18 @@ pub(crate) fn generate_openapi_spec(
 
     let mut paths_builder = PathsBuilder::new();
 
+    // Only the first registration of a method and path serves
+    // requests, so it is the one the document describes. A later
+    // duplicate is skipped here and in inject_route_schemas below;
+    // distinct methods on one path stay separate operations.
+    let mut seen_operations: HashSet<(String, String)> = HashSet::new();
+
     for route in routes {
+        let operation_key = (route.method.to_uppercase(), route.path.clone());
+        if !seen_operations.insert(operation_key) {
+            continue;
+        }
+
         let path_key = route.path.clone();
 
         let mut op_builder = OperationBuilder::new()
@@ -628,7 +640,10 @@ pub(crate) fn generate_openapi_spec(
 /// `requestBody`, parameter schemas, and declared responses. Routes
 /// without schemas are left exactly as generated. Schema text was
 /// checked at registration, so a parse failure here only skips that one
-/// schema instead of failing the whole document.
+/// schema instead of failing the whole document. When two routes share
+/// a method and path, only the first registration serves requests, so
+/// only its schemas are published and a later duplicate is skipped;
+/// distinct methods on one path stay separate operations.
 fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
     if routes.iter().all(|route| {
         route.body_schema.is_none()
@@ -642,7 +657,14 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
         return spec.to_string();
     };
 
+    let mut seen_operations: HashSet<(String, String)> = HashSet::new();
+
     for route in routes {
+        let operation_key = (route.method.to_uppercase(), route.path.clone());
+        if !seen_operations.insert(operation_key) {
+            continue;
+        }
+
         let method = route.method.to_lowercase();
         let Some(operation) = doc
             .get_mut("paths")
@@ -724,15 +746,19 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
 /// subschema, resolved recursively. The fragment is percent-decoded
 /// before lookup; a slash-free fragment is treated as a JSON Schema
 /// anchor (`$anchor` or an `$id` fragment). Keywords sitting next to
-/// a `$ref` are kept: JSON Schema evaluates the referenced schema
-/// and its siblings as an intersection, so the referenced schema
-/// sits alone under `allOf` and the siblings stay on the enclosing
-/// schema object, where keywords that look at adjacent applicators
-/// see the referenced schema. A flat merge into the referenced
-/// schema would lose the boundary between the two sides whenever
-/// both constrain the same aspect through different keywords. A
-/// boolean target intersects directly: `true` leaves just the
-/// siblings, `false` leaves `false`.
+/// a `$ref` are kept under 2019-09 and later, where JSON Schema
+/// evaluates the referenced schema and its siblings as an
+/// intersection, so the referenced schema sits alone under `allOf`
+/// and the siblings stay on the enclosing schema object, where
+/// keywords that look at adjacent applicators see the referenced
+/// schema. Under an explicit pre-2019-09 `$schema` (draft-04, -06
+/// or -07) the reference alone applies and the siblings are
+/// dropped, matching what the validator does for that dialect. A
+/// flat merge into the referenced schema would lose the boundary
+/// between the two sides whenever both constrain the same aspect
+/// through different keywords. A boolean target intersects
+/// directly: `true` leaves just the siblings, `false` leaves
+/// `false`.
 ///
 /// Returns `None` when the schema cannot be inlined safely: an
 /// external/missing/cyclic reference, a non-schema target, or an
@@ -740,21 +766,35 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
 /// [`MAX_RESOLVED_SCHEMA_BYTES`]. Callers omit the affected
 /// `OpenAPI` schema rather than emitting a reference the document
 /// cannot resolve.
+/// True when keywords next to a `$ref` constrain instances together
+/// with the referenced schema.
+///
+/// Drafts before 2019-09 evaluate the reference alone and ignore
+/// its siblings; 2019-09 and 2020-12 apply both sides. A schema
+/// without `$schema` follows the validator default, which applies
+/// siblings, so only an explicit pre-2019-09 dialect turns the
+/// intersection off.
+fn ref_siblings_apply_for(root: &serde_json::Value) -> bool {
+    let Some(schema_uri) = root.get("$schema").and_then(serde_json::Value::as_str) else {
+        return true;
+    };
+    !schema_uri.contains("draft-04")
+        && !schema_uri.contains("draft-06")
+        && !schema_uri.contains("draft-07")
+}
+
 fn resolve_local_refs(
     schema: &serde_json::Value,
     root: &serde_json::Value,
 ) -> Option<serde_json::Value> {
-    let mut budget = MAX_RESOLVED_SCHEMA_NODES;
-    let mut byte_budget = MAX_RESOLVED_SCHEMA_BYTES;
-    resolve_local_refs_inner(
-        schema,
+    let mut context = RefResolveContext {
         root,
-        &mut Vec::new(),
-        0,
-        &mut budget,
-        &mut byte_budget,
-        RefPosition::Schema,
-    )
+        resolving: Vec::new(),
+        budget: MAX_RESOLVED_SCHEMA_NODES,
+        byte_budget: MAX_RESOLVED_SCHEMA_BYTES,
+        siblings_apply: ref_siblings_apply_for(root),
+    };
+    resolve_local_refs_inner(schema, &mut context, 0, RefPosition::Schema)
 }
 
 /// Schema keywords whose values are name-keyed maps. Keys inside
@@ -790,6 +830,18 @@ fn is_schema_data_keyword(key: &str) -> bool {
 enum RefPosition {
     Schema,
     NameMap,
+}
+
+/// Mutable state shared across the recursive `$ref` inlining walk:
+/// the schema root the pointers resolve against, the reference
+/// chain in progress, the node and byte budgets, and whether
+/// siblings of a `$ref` apply for the root dialect.
+struct RefResolveContext<'a> {
+    root: &'a serde_json::Value,
+    resolving: Vec<String>,
+    budget: usize,
+    byte_budget: usize,
+    siblings_apply: bool,
 }
 
 /// Length of a string as serialized inside JSON quotes: the
@@ -849,11 +901,8 @@ fn charge_byte_budget(byte_budget: &mut usize, bytes: usize) -> Option<()> {
 fn resolve_schema_child(
     key: &str,
     value: &serde_json::Value,
-    root: &serde_json::Value,
-    resolving: &mut Vec<String>,
+    context: &mut RefResolveContext<'_>,
     depth: usize,
-    budget: &mut usize,
-    byte_budget: &mut usize,
 ) -> Option<serde_json::Value> {
     if is_schema_data_keyword(key) {
         // A data value can be arbitrarily large (a long default,
@@ -861,7 +910,7 @@ fn resolve_schema_child(
         // clones it again. Charge its size before cloning so
         // repeated references cannot expand the output past the
         // byte budget while staying under the node budget.
-        charge_byte_budget(byte_budget, value_byte_size(value))?;
+        charge_byte_budget(&mut context.byte_budget, value_byte_size(value))?;
         return Some(value.clone());
     }
     let position = if is_schema_name_map(key) {
@@ -869,7 +918,7 @@ fn resolve_schema_child(
     } else {
         RefPosition::Schema
     };
-    resolve_local_refs_inner(value, root, resolving, depth, budget, byte_budget, position)
+    resolve_local_refs_inner(value, context, depth, position)
 }
 
 /// Percent-decode a `$ref` fragment into a JSON Pointer or anchor.
@@ -904,17 +953,14 @@ const MAX_RESOLVED_SCHEMA_BYTES: usize = 1_048_576;
 
 fn resolve_local_refs_inner(
     schema: &serde_json::Value,
-    root: &serde_json::Value,
-    resolving: &mut Vec<String>,
+    context: &mut RefResolveContext<'_>,
     depth: usize,
-    budget: &mut usize,
-    byte_budget: &mut usize,
     position: RefPosition,
 ) -> Option<serde_json::Value> {
-    if *budget == 0 {
+    if context.budget == 0 {
         return None;
     }
-    *budget -= 1;
+    context.budget -= 1;
 
     match schema {
         serde_json::Value::Object(map) => {
@@ -931,23 +977,24 @@ fn resolve_local_refs_inner(
             {
                 let reference = reference_value.as_str()?;
                 let fragment = reference.strip_prefix('#')?;
-                if depth >= MAX_REF_DEPTH || resolving.iter().any(|seen| seen == reference) {
+                if depth >= MAX_REF_DEPTH || context.resolving.iter().any(|seen| seen == reference)
+                {
                     return None;
                 }
                 let pointer = decode_ref_fragment(fragment)?;
-                let target = resolve_local_target(root, &pointer, budget)?;
-                resolving.push(reference.to_string());
-                let resolved = resolve_local_refs_inner(
-                    target,
-                    root,
-                    resolving,
-                    depth + 1,
-                    budget,
-                    byte_budget,
-                    RefPosition::Schema,
-                );
-                resolving.pop();
+                let target = resolve_local_target(context.root, &pointer, &mut context.budget)?;
+                context.resolving.push(reference.to_string());
+                let resolved =
+                    resolve_local_refs_inner(target, context, depth + 1, RefPosition::Schema);
+                context.resolving.pop();
                 let resolved = resolved?;
+                // Drafts before 2019-09 evaluate a $ref alone and
+                // ignore its siblings, so the resolved target stands
+                // on its own. Later drafts apply both sides as an
+                // intersection (see merge_ref_siblings).
+                if !context.siblings_apply {
+                    return Some(resolved);
+                }
                 let siblings: Vec<(&String, &serde_json::Value)> = map
                     .iter()
                     .filter(|(key, _)| key.as_str() != "$ref")
@@ -957,23 +1004,18 @@ fn resolve_local_refs_inner(
                 }
                 let mut sibling_map = serde_json::Map::with_capacity(siblings.len());
                 for (key, value) in siblings {
-                    charge_byte_budget(byte_budget, escaped_json_len(key).saturating_add(2))?;
+                    charge_byte_budget(
+                        &mut context.byte_budget,
+                        escaped_json_len(key).saturating_add(2),
+                    )?;
                     sibling_map.insert(
                         key.clone(),
-                        resolve_schema_child(
-                            key,
-                            value,
-                            root,
-                            resolving,
-                            depth + 1,
-                            budget,
-                            byte_budget,
-                        )?,
+                        resolve_schema_child(key, value, context, depth + 1)?,
                     );
                 }
                 merge_ref_siblings(resolved, sibling_map)
             } else {
-                resolve_object_entries(map, root, resolving, depth, budget, byte_budget, position)
+                resolve_object_entries(map, context, depth, position)
             }
         }
         serde_json::Value::Array(items) => {
@@ -981,11 +1023,8 @@ fn resolve_local_refs_inner(
             for item in items {
                 resolved.push(resolve_local_refs_inner(
                     item,
-                    root,
-                    resolving,
+                    context,
                     depth,
-                    budget,
-                    byte_budget,
                     RefPosition::Schema,
                 )?);
             }
@@ -996,15 +1035,17 @@ fn resolve_local_refs_inner(
             // descriptions and patterns. Charge them before
             // cloning so repeated references to one large leaf
             // cannot expand the output past the byte budget.
-            charge_byte_budget(byte_budget, value_byte_size(other))?;
+            charge_byte_budget(&mut context.byte_budget, value_byte_size(other))?;
             Some(other.clone())
         }
     }
 }
 
 /// Combine a resolved `$ref` target with the siblings that
-/// appeared next to the reference. JSON Schema evaluates both as
-/// an intersection: both apply.
+/// appeared next to the reference. Under 2019-09 and later JSON
+/// Schema evaluates both as an intersection: both apply. Only
+/// callers that checked the schema dialect call this; pre-2019-09
+/// dialects drop the siblings instead.
 fn merge_ref_siblings(
     resolved: serde_json::Value,
     sibling_map: serde_json::Map<String, serde_json::Value>,
@@ -1066,28 +1107,20 @@ fn merge_ref_siblings(
 /// value resolves by keyword kind.
 fn resolve_object_entries(
     map: &serde_json::Map<String, serde_json::Value>,
-    root: &serde_json::Value,
-    resolving: &mut Vec<String>,
+    context: &mut RefResolveContext<'_>,
     depth: usize,
-    budget: &mut usize,
-    byte_budget: &mut usize,
     position: RefPosition,
 ) -> Option<serde_json::Value> {
     let mut resolved = serde_json::Map::with_capacity(map.len());
     for (key, value) in map {
-        charge_byte_budget(byte_budget, escaped_json_len(key).saturating_add(2))?;
+        charge_byte_budget(
+            &mut context.byte_budget,
+            escaped_json_len(key).saturating_add(2),
+        )?;
         let child = if matches!(position, RefPosition::NameMap) {
-            resolve_local_refs_inner(
-                value,
-                root,
-                resolving,
-                depth,
-                budget,
-                byte_budget,
-                RefPosition::Schema,
-            )?
+            resolve_local_refs_inner(value, context, depth, RefPosition::Schema)?
         } else {
-            resolve_schema_child(key, value, root, resolving, depth, budget, byte_budget)?
+            resolve_schema_child(key, value, context, depth)?
         };
         resolved.insert(key.clone(), child);
     }
@@ -1184,13 +1217,14 @@ fn inject_parameter_schemas(
     };
     // Properties and required names may be spread across allOf
     // members: a root $ref with sibling keywords resolves to an
-    // allOf of the referenced schema and the siblings, and a
-    // schema may declare allOf directly. Merge every member so
-    // no parameter is lost. When several members define the same
-    // property, JSON Schema applies all of them as an
-    // intersection, so both schemas are kept under allOf for
-    // that parameter instead of the later one overwriting the
-    // earlier. Required is the union across members.
+    // allOf of the referenced schema and the siblings under 2019-09
+    // and later (under an explicit pre-2019-09 dialect the siblings
+    // are dropped instead), and a schema may declare allOf
+    // directly. Merge every member so no parameter is lost. When
+    // several members define the same property, JSON Schema applies
+    // all of them as an intersection, so both schemas are kept under
+    // allOf for that parameter instead of the later one overwriting
+    // the earlier. Required is the union across members.
     let mut properties = serde_json::Map::new();
     let mut required: Vec<String> = Vec::new();
     collect_param_schema_parts(&resolved, &mut properties, &mut required);
@@ -1579,6 +1613,90 @@ mod tests {
         assert!(
             intersected_validator.is_valid(&serde_json::json!({})),
             "intersected schema accepts an empty object: {intersected}"
+        );
+    }
+
+    #[test]
+    fn test_resolve_local_refs_draft07_ref_siblings_ignored() {
+        // A schema that declares draft-07 evaluates a $ref without
+        // its siblings: the reference alone applies, so the sibling
+        // additionalProperties does not reject the referenced
+        // property. Inlining must keep that meaning instead of
+        // intersecting the siblings, which only 2019-09 and later
+        // drafts do.
+        let schema = serde_json::json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "$defs": {
+                "open": {"type": "object", "properties": {"x": {"type": "string"}}}
+            },
+            "properties": {
+                "merged": {"$ref": "#/$defs/open", "additionalProperties": false}
+            }
+        });
+
+        // The unresolved schema already accepts the referenced
+        // property: under draft-07 the sibling next to $ref is
+        // ignored.
+        let unresolved = jsonschema::validator_for(&schema).expect("unresolved schema compiles");
+        assert!(
+            unresolved.is_valid(&serde_json::json!({"merged": {"x": "v"}})),
+            "draft-07 unresolved schema accepts the referenced property"
+        );
+
+        let resolved = resolve_local_refs(&schema, &schema).expect("schema resolves");
+        let merged = &resolved["properties"]["merged"];
+        assert!(
+            merged.get("additionalProperties").is_none(),
+            "draft-07 sibling must not survive inlining: {merged}"
+        );
+        assert!(
+            merged.get("allOf").is_none(),
+            "draft-07 inlining must not wrap the target for siblings: {merged}"
+        );
+
+        // Real validation, not just shape: the resolved schema
+        // accepts the referenced property, exactly like the
+        // unresolved draft-07 schema above.
+        let merged_validator = jsonschema::validator_for(merged).expect("merged schema compiles");
+        assert!(
+            merged_validator.is_valid(&serde_json::json!({"x": "v"})),
+            "draft-07 resolved schema accepts the referenced property: {merged}"
+        );
+    }
+
+    #[test]
+    fn test_resolve_local_refs_2020_12_ref_siblings_apply() {
+        // The same shape under an explicit 2020-12 dialect keeps
+        // the intersection: the sibling applies together with the
+        // referenced schema, matching the no-$schema default.
+        let schema = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {
+                "open": {"type": "object", "properties": {"x": {"type": "string"}}}
+            },
+            "properties": {
+                "merged": {"$ref": "#/$defs/open", "additionalProperties": false}
+            }
+        });
+
+        let unresolved = jsonschema::validator_for(&schema).expect("unresolved schema compiles");
+        assert!(
+            !unresolved.is_valid(&serde_json::json!({"merged": {"x": "v"}})),
+            "2020-12 unresolved schema rejects the referenced property"
+        );
+
+        let resolved = resolve_local_refs(&schema, &schema).expect("schema resolves");
+        let merged = &resolved["properties"]["merged"];
+        assert_eq!(
+            merged["additionalProperties"], false,
+            "2020-12 sibling kept on the enclosing schema: {merged}"
+        );
+        let merged_validator = jsonschema::validator_for(merged).expect("merged schema compiles");
+        assert!(
+            !merged_validator.is_valid(&serde_json::json!({"x": "v"})),
+            "2020-12 resolved schema rejects the referenced property: {merged}"
         );
     }
 
@@ -2457,6 +2575,93 @@ mod tests {
         assert!(spec.contains("\"users\""));
         assert!(spec.contains("\"My API\""));
         assert!(spec.contains("\"2.0\""));
+    }
+
+    #[test]
+    fn test_generate_openapi_spec_duplicate_route_uses_first_registration() {
+        // Two POST /seq registrations carry different descriptions,
+        // tags, and body and response schemas. Only the first
+        // registration serves requests, so the published operation
+        // must describe the first one. A GET on the same path is a
+        // separate operation and stays published.
+        let routes = [
+            RouteDefinition {
+                method: "POST".into(),
+                path: "/seq".into(),
+                handler_name: "first_handler".into(),
+                description: Some("First route".into()),
+                tags: vec!["first".into()],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: Some(
+                    "{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"}}}"
+                        .into(),
+                ),
+                params_schema: None,
+                response_schemas: vec![(
+                    200,
+                    "{\"type\":\"object\",\"properties\":{\"first\":{\"type\":\"string\"}}}".into(),
+                )],
+            },
+            RouteDefinition {
+                method: "POST".into(),
+                path: "/seq".into(),
+                handler_name: "second_handler".into(),
+                description: Some("Second route".into()),
+                tags: vec!["second".into()],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: Some(
+                    "{\"type\":\"object\",\"required\":[\"other\"],\"properties\":{\"other\":{\"type\":\"string\"}}}"
+                        .into(),
+                ),
+                params_schema: None,
+                response_schemas: vec![(
+                    200,
+                    "{\"type\":\"object\",\"properties\":{\"second\":{\"type\":\"string\"}}}".into(),
+                )],
+            },
+            RouteDefinition {
+                method: "GET".into(),
+                path: "/seq".into(),
+                handler_name: "get_handler".into(),
+                description: Some("Get route".into()),
+                tags: vec![],
+                constraints: vec![],
+                rate_limit: None,
+                before_middleware: vec![],
+                after_middleware: vec![],
+                body_schema: None,
+                params_schema: None,
+                response_schemas: Vec::new(),
+            },
+        ];
+
+        let spec = generate_openapi_spec(&routes, "API", "1.0", "");
+        let doc: serde_json::Value =
+            serde_json::from_str(&spec).expect("generated spec is valid JSON");
+        let post = &doc["paths"]["/seq"]["post"];
+        assert_eq!(post["description"].as_str(), Some("First route"));
+        assert_eq!(post["tags"], serde_json::json!(["first"]));
+        let body_schema = &post["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(body_schema["required"], serde_json::json!(["name"]));
+        let response_schema = &post["responses"]["200"]["content"]["application/json"]["schema"];
+        assert!(
+            response_schema["properties"].get("first").is_some(),
+            "published response schema must come from the first registration: {response_schema}"
+        );
+        assert!(
+            response_schema["properties"].get("second").is_none(),
+            "published response schema must not come from the shadowed registration: {response_schema}"
+        );
+        assert_eq!(
+            doc["paths"]["/seq"]["get"]["description"].as_str(),
+            Some("Get route")
+        );
     }
 
     #[test]

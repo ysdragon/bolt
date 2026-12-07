@@ -374,7 +374,10 @@ impl HttpServer {
     /// always called right after the route they describe is
     /// registered, so when two routes share a method and
     /// normalized path the later one is the intended target
-    /// and the earlier one is left alone.
+    /// and the earlier one is left alone. Only the first
+    /// registration serves requests, so a description set on
+    /// a later duplicate never appears in the published
+    /// document, which uses the first registration.
     pub fn set_route_description(&mut self, method: &str, path: &str, description: &str) {
         let actix_path = convert_path_params(path);
         for route in self.routes.iter_mut().rev() {
@@ -388,7 +391,10 @@ impl HttpServer {
     /// Add route tag to the most recently registered route
     /// with this method and path, for the same reason as
     /// the description setter: a later duplicate must not
-    /// retag the earlier route.
+    /// retag the earlier route. Only the first registration
+    /// serves requests, so a tag set on a later duplicate
+    /// never appears in the published document, which uses
+    /// the first registration.
     pub fn add_route_tag(&mut self, method: &str, path: &str, tag: &str) {
         let actix_path = convert_path_params(path);
         for route in self.routes.iter_mut().rev() {
@@ -422,7 +428,10 @@ impl HttpServer {
     /// changes the one route the caller named. When two
     /// routes share a method and normalized path, the later
     /// registration wins and the earlier route is untouched.
-    /// Returns true when a route matched.
+    /// Only the first registration serves requests, so a
+    /// schema set on a later duplicate is never enforced
+    /// and never published; the published document uses
+    /// the first registration. Returns true when a route matched.
     pub fn set_route_body_schema(&mut self, method: &str, path: &str, schema_text: &str) -> bool {
         let actix_path = convert_path_params(path);
         for route in self.routes.iter_mut().rev() {
@@ -437,7 +446,10 @@ impl HttpServer {
     /// Set the params schema on the most recently registered
     /// route with this method and path, so a later duplicate
     /// registration is the one configured, not the earlier
-    /// route. Returns true when a route matched.
+    /// route. Only the first registration serves requests,
+    /// so a schema set on a later duplicate is never enforced
+    /// and never published; the published document uses the
+    /// first registration. Returns true when a route matched.
     pub fn set_route_params_schema(&mut self, method: &str, path: &str, schema_text: &str) -> bool {
         let actix_path = convert_path_params(path);
         for route in self.routes.iter_mut().rev() {
@@ -453,7 +465,10 @@ impl HttpServer {
     /// recently registered route with this method and path,
     /// replacing an earlier schema for the same status on
     /// that route. A later duplicate registration wins; the
-    /// earlier route is untouched. Returns true when a route
+    /// earlier route is untouched. Only the first registration
+    /// serves requests, so a response schema set on a later
+    /// duplicate is never published; the published document
+    /// uses the first registration. Returns true when a route
     /// matched.
     pub fn add_route_response_schema(
         &mut self,
@@ -851,6 +866,8 @@ pub(crate) mod test_support {
                         locked: false,
                         body_after_error: false,
                         meta_after_error: false,
+                        recovery_headers: HashMap::new(),
+                        recovery_cookies: Vec::new(),
                     }));
                 }
             }
@@ -1458,6 +1475,8 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         let out = format!("{res:?}");
         assert!(!out.contains("signed-secret"), "cookie leaked: {out}");

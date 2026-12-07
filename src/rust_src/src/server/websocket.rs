@@ -31,7 +31,7 @@ use ring_lang_rs::{
 
 use base64::Engine;
 
-use super::{AppState, HttpServer, VmWork, convert_path_params};
+use super::{AppState, HttpServer, VmWork, WsDispatchOutcome, convert_path_params};
 
 /// WebSocket route definition
 #[derive(Debug, Clone)]
@@ -221,7 +221,7 @@ fn authority_parts(authority: &str) -> (&str, Option<u16>) {
 
 /// Bound on waiting for the VM to finish a connect/disconnect event. A stuck
 /// Ring handler must not pin the handshake/cleanup task forever.
-const WS_EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const WS_EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Remove a client from every room it joined.
 ///
@@ -247,7 +247,7 @@ fn remove_client_from_rooms(state: &AppState, client_id: &str) {
 /// dropping the frame alone would leave the socket open with no
 /// tracked owner, because the reader still holds a channel sender.
 /// Returns false when the client has no signal entry left.
-fn signal_ws_abort(
+pub(crate) fn signal_ws_abort(
     signals: &dashmap::DashMap<String, tokio::sync::broadcast::Sender<()>>,
     client_id: &str,
 ) -> bool {
@@ -511,23 +511,27 @@ pub(crate) async fn handle_websocket(
         };
         // One deadline covers both enqueue and completion, because the
         // VM channel is bounded and a full queue must not pin the
-        // handshake past the event timeout. Enqueue failure and a
-        // closed completion channel are failures too, not silent
-        // successes: the guard below is disarmed only after the VM
-        // confirms the connect handler actually ran.
+        // handshake past the event timeout. Enqueue failure, a
+        // closed completion channel, and a skipped or failed dispatch
+        // are failures too, not silent successes: the guard below is
+        // disarmed only after the VM confirms the connect handler
+        // actually ran cleanly. A before-middleware abort or a
+        // handler error must refuse the upgrade instead of handing
+        // out a socket whose application setup never ran.
         let connect_ok = tokio::time::timeout(WS_EVENT_TIMEOUT, async move {
             if vm_tx.send(work).await.is_err() {
                 return false;
             }
             super::run::notify_vm_work();
-            done_rx.await.is_ok()
+            matches!(done_rx.await, Ok(WsDispatchOutcome::Completed))
         })
         .await;
         if !matches!(connect_ok, Ok(true)) {
-            // slot_guard releases the slot and room membership on drop.
-            // The body stays neutral because this branch covers a
-            // failed enqueue, a closed completion channel, and a
-            // deadline expiry, not only a timeout.
+            // slot_guard stays armed here, so it releases the slot
+            // and room membership on drop. The body stays neutral
+            // because this branch covers a failed enqueue, a closed
+            // completion channel, a skipped or failed dispatch, and
+            // a deadline expiry, not only a timeout.
             return Ok(HttpResponse::ServiceUnavailable()
                 .body("WebSocket connect handler failed or timed out"));
         }

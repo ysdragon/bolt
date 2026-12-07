@@ -51,9 +51,10 @@ use std::time::Duration;
 use super::{
     AppState, BoltCacheExpiry, CorsConfig, HttpServer, JobRegistry, MAX_LIMITER_KEYS,
     PendingResponse, RequestContext, ResponseBody, RouteDefinition, RouteMeta, ServerLifecycle,
-    SseEvent, SseRouteDefinition, StaticRoute, TlsConfig, VmPtr, WsEventContext, WsOutMessage,
-    WsRouteDefinition, build_route_app, build_route_metas, docs_ip_guard, is_session_cookie,
-    parse_proxy_networks, set_plain_text_error_headers, valid_port,
+    SseEvent, SseRouteDefinition, StaticRoute, TlsConfig, VmPtr, WS_EVENT_TIMEOUT, WsEventContext,
+    WsOutMessage, WsRouteDefinition, build_route_app, build_route_metas, docs_ip_guard,
+    is_session_cookie, parse_proxy_networks, set_plain_text_error_headers, signal_ws_abort,
+    valid_port,
 };
 use crate::HTTP_SERVER_TYPE;
 use ipnetwork::IpNetwork;
@@ -73,7 +74,7 @@ pub(crate) enum VmWork {
     WsEvent {
         handler_name: String,
         ctx: WsEventContext,
-        done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        done_tx: Option<tokio::sync::oneshot::Sender<WsDispatchOutcome>>,
     },
     /// Scheduled interval job tick: run the named handler on the VM
     /// thread and record the outcome in the job registry.
@@ -93,7 +94,55 @@ pub(crate) enum VmWork {
 const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<VmWork>();
+    assert_send::<WsDispatchOutcome>();
 };
+
+/// Outcome of one WebSocket event dispatch on the VM thread, sent
+/// back through the event's completion channel.
+///
+/// The handshake side accepts the upgrade only on `Completed`.
+/// Before middleware can skip the connect handler (abort, a
+/// response, or an error) and the handler itself can fail (VM
+/// error, self-abort, panic), and a bare completion signal cannot
+/// tell those apart from a handler that ran cleanly, so the
+/// dispatch reports which one happened instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WsDispatchOutcome {
+    /// The connect handler ran with no VM error. A handler that
+    /// aborts its own event still completes: the abort only
+    /// skips after-middleware for that event, and the connection
+    /// upgrades as before.
+    Completed,
+    /// The connect handler never ran: before middleware aborted
+    /// the event, answered it, or raised.
+    Skipped,
+    /// The handler ran but a callback raised a VM error, or the
+    /// VM panicked.
+    Failed,
+}
+
+/// End state of one WebSocket event dispatch, as seen by the
+/// connect outcome decision: whether the handler ran at all, and
+/// whether any callback in the dispatch raised a VM error.
+struct WsDispatchState {
+    handler_ran: bool,
+    errored: bool,
+}
+
+/// Map the end state of one WebSocket event dispatch to its
+/// outcome. Kept apart from the dispatch closure so the mapping
+/// is unit-testable without a VM. The abort flag does not enter
+/// the decision: a handler self-abort only skips after-middleware
+/// for the event, so the connect still upgrades.
+fn ws_connect_outcome(state: &WsDispatchState) -> WsDispatchOutcome {
+    if !state.handler_ran {
+        WsDispatchOutcome::Skipped
+    } else if state.errored {
+        WsDispatchOutcome::Failed
+    } else {
+        WsDispatchOutcome::Completed
+    }
+}
 
 /// Upper bound for Actix's request-read timeout. The handler timeout is
 /// separately configurable, but letting the read timeout grow to a year
@@ -236,6 +285,20 @@ fn collect_vm_work(
     ws_backlog: &mut VecDeque<VmWork>,
     wakeup: &VmWakeup,
 ) -> Option<(Vec<VmWork>, bool)> {
+    collect_vm_work_with_idle_wait(http_rx, deferred_rx, ws_backlog, wakeup, VM_IDLE_WAIT)
+}
+
+/// Same as `collect_vm_work` with an explicit idle wait. The wait
+/// is only a fallback for a missed wakeup, so tests pass a wait far
+/// longer than their assertion deadline: a notify failure must make
+/// the test time out instead of passing on the fallback poll.
+fn collect_vm_work_with_idle_wait(
+    http_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
+    deferred_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
+    ws_backlog: &mut VecDeque<VmWork>,
+    wakeup: &VmWakeup,
+    idle_wait: Duration,
+) -> Option<(Vec<VmWork>, bool)> {
     use tokio::sync::mpsc::error::TryRecvError;
 
     let mut http_batch: Vec<VmWork> = Vec::new();
@@ -294,7 +357,7 @@ fn collect_vm_work(
         // fallback timeout passes, then check both channels again.
         // A blocking receive can only wait on a single channel, and
         // work may arrive on either one.
-        wakeup.wait(VM_IDLE_WAIT);
+        wakeup.wait(idle_wait);
     }
 }
 
@@ -307,11 +370,14 @@ fn collect_vm_work(
 /// dispatches: a handler that never returns blocks the drain the
 /// same way it blocks normal dispatch, so shutdown stays bounded
 /// by one in-flight handler, never by the queue length. When the
-/// queue reads empty, the drain waits one short grace period for
+/// queue reads empty, the drain waits out one grace window for
 /// work still being enqueued as shutdown starts (a WebSocket
 /// reader task queueing its disconnect event while sockets close);
-/// a closed channel ends the drain at once because nothing more
-/// can arrive. Returns how many items were dispatched.
+/// the window is measured from the first empty read, so a wakeup
+/// that carries no deferred work does not cut it short, and the
+/// queue is checked again after every wakeup. A closed channel
+/// ends the drain at once because nothing more can arrive.
+/// `on_grace_wait` runs each time the drain enters the grace wait.
 fn drain_deferred_on_shutdown(
     deferred_rx: &mut tokio::sync::mpsc::Receiver<VmWork>,
     ws_backlog: &mut VecDeque<VmWork>,
@@ -319,6 +385,7 @@ fn drain_deferred_on_shutdown(
     deadline: std::time::Instant,
     cap: usize,
     dispatch: &mut impl FnMut(VmWork),
+    on_grace_wait: &mut impl FnMut(),
 ) -> usize {
     use tokio::sync::mpsc::error::TryRecvError;
 
@@ -329,7 +396,10 @@ fn drain_deferred_on_shutdown(
     // queued, and a later notify sets the flag again.
     wakeup.clear();
     let mut dispatched = 0;
-    let mut grace_used = false;
+    // End of the one grace window, fixed at the first empty read.
+    // A wakeup that carries no deferred work must not end the
+    // window: the wait below runs again for the time that is left.
+    let mut grace_end: Option<std::time::Instant> = None;
     loop {
         // Refill the backlog from the deferred channel. A second
         // shutdown signal carries no work; skip it.
@@ -356,17 +426,22 @@ fn drain_deferred_on_shutdown(
         }
 
         // Queue is empty. A closed channel can deliver nothing
-        // more; an open one gets one grace wait for enqueues that
-        // race the shutdown, bounded by the deadline.
-        if disconnected || grace_used {
+        // more, so the drain ends at once. An open one waits out
+        // the rest of the grace window for enqueues that race the
+        // shutdown, checking the queue again after every wakeup.
+        if disconnected {
             break;
         }
-        grace_used = true;
         let now = std::time::Instant::now();
         if now >= deadline {
             break;
         }
-        wakeup.wait(SHUTDOWN_DRAIN_GRACE.min(deadline - now));
+        let end = *grace_end.get_or_insert_with(|| now + SHUTDOWN_DRAIN_GRACE.min(deadline - now));
+        if now >= end {
+            break;
+        }
+        on_grace_wait();
+        wakeup.wait(end - now);
     }
     dispatched
 }
@@ -424,6 +499,35 @@ fn request_stop(server: &HttpServer) {
     *lifecycle = lifecycle_after_stop_request(*lifecycle);
     drop(lifecycle);
     let _ = server.server_shutdown_tx.send(());
+}
+
+/// Tell every live WebSocket reader to stop, then wait until the
+/// readers have finished producing their disconnect events (each
+/// reader removes its client record only after that step) or
+/// `deadline` passes. The abort signal ends a reader even when no
+/// message arrives, and it never skips the disconnect step, so
+/// signalling first makes the wait end promptly instead of hanging
+/// on socket-close timing. With no clients the wait returns at
+/// once. Runs before the shutdown signal reaches the VM thread, so
+/// the VM is still dispatching while readers enqueue.
+async fn wait_for_ws_disconnects(
+    abort_signals: &Arc<DashMap<String, tokio::sync::broadcast::Sender<()>>>,
+    clients: &Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>>,
+    deadline: std::time::Instant,
+) {
+    let client_ids: Vec<String> = abort_signals
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect();
+    for client_id in &client_ids {
+        signal_ws_abort(abort_signals, client_id);
+    }
+    while !clients.is_empty() {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Releases the boxed `HttpServer`. Only valid after `bolt_listen`
@@ -914,16 +1018,20 @@ fn should_run_error_handler(resp: &Option<PendingResponse>) -> bool {
 /// responses also stand, as do all responses from a dispatch
 /// that finished without error, header-only ones included.
 ///
-/// Headers and cookies are tracked apart from the body. When
-/// only headers or cookies were set during recovery, the stale
-/// body is still discarded, but the recovery headers and cookies
-/// are kept on a plain-text 500 so the error handler output is
-/// not lost. Session cookies are kept even when queued before
-/// the error: the server-side change behind them is already
-/// committed, and dropping the cookie would leave the client
-/// holding an id the server no longer accepts. Without any
-/// recovery metadata or session cookie to keep, the response is
-/// dropped entirely and the caller produces the 500.
+/// Headers and cookies are tracked apart from the body, and
+/// recovery-written metadata apart from the rest: each header
+/// and cookie records whether it was written while the error
+/// flag was active. When only headers or cookies were set during
+/// recovery, the stale body is still discarded, but the recovery
+/// headers and cookies are kept on a plain-text 500 so the error
+/// handler output is not lost, while headers and ordinary cookies
+/// staged before the error are dropped with the body. Session
+/// cookies are kept even when queued before the error: the
+/// server-side change behind them is already committed, and
+/// dropping the cookie would leave the client holding an id the
+/// server no longer accepts. Without any recovery metadata or
+/// session cookie to keep, the response is dropped entirely and
+/// the caller produces the 500.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "the single bool is the dispatch error outcome being applied"
@@ -945,17 +1053,27 @@ fn discard_response_on_vm_error(
     if !r.meta_after_error && session_cookies.is_empty() {
         return None;
     }
+    // Keep only the metadata written while the error flag was
+    // active, plus committed session cookies: headers and ordinary
+    // cookies staged by the failed response must not leak onto
+    // the fallback. A session cookie set during recovery is
+    // already in the recovery list, so it is not added twice.
     let mut headers = if r.meta_after_error {
-        r.headers
+        r.recovery_headers
     } else {
         HashMap::new()
     };
     set_plain_text_error_headers(&mut headers);
-    let cookies = if r.meta_after_error {
-        r.cookies
+    let mut cookies = if r.meta_after_error {
+        r.recovery_cookies
     } else {
-        session_cookies
+        Vec::new()
     };
+    for cookie in session_cookies {
+        if !cookies.contains(&cookie) {
+            cookies.push(cookie);
+        }
+    }
     Some(PendingResponse {
         status: 500,
         headers,
@@ -965,6 +1083,8 @@ fn discard_response_on_vm_error(
         locked: false,
         body_after_error: false,
         meta_after_error: false,
+        recovery_headers: HashMap::new(),
+        recovery_cookies: Vec::new(),
     })
 }
 
@@ -1264,6 +1384,8 @@ async fn run_server(
                                 locked: false,
                                 body_after_error: false,
                                 meta_after_error: false,
+                                recovery_headers: HashMap::new(),
+                                recovery_cookies: Vec::new(),
                             }));
                         }
                     }
@@ -1372,6 +1494,7 @@ async fn run_server(
                                     ws_routes_for_vm.iter().find(|r| r.path == ws_path);
 
                                 let mut aborted = false;
+                                let mut handler_ran = false;
 
                                 for bh in &before_handlers {
                                     call_vm_function(vm_ptr, bh);
@@ -1425,6 +1548,7 @@ async fn run_server(
                                 }
 
                                 if !aborted {
+                                    handler_ran = true;
                                     call_vm_function(vm_ptr, &handler_name_clone);
                                     if vm_error_active(vm_ptr) {
                                         aborted = true;
@@ -1459,6 +1583,22 @@ async fn run_server(
                                     }
                                 }
 
+                                // The outcome is decided here, while
+                                // the dispatch state is still live:
+                                // the error flag is sticky within one
+                                // dispatch (cleared only at its start),
+                                // so it reports any VM error raised by
+                                // middleware or the handler, including
+                                // a global after-handler error that
+                                // leaves `aborted` unset. The abort
+                                // flag itself does not refuse the
+                                // upgrade: a handler self-abort only
+                                // skips after-middleware.
+                                let outcome = ws_connect_outcome(&WsDispatchState {
+                                    handler_ran,
+                                    errored: vm_error_active(vm_ptr),
+                                });
+
                                 *ws_event_for_vm.lock() = None;
                                 *current_response.lock() = None;
                                 // After middleware may abort the
@@ -1466,17 +1606,21 @@ async fn run_server(
                                 // into later http or job callbacks
                                 // that broadcast to ws clients.
                                 *ws_event_aborted_for_vm.lock() = false;
+                                outcome
                             }));
-                        if result.is_err() {
+                        let outcome = if let Ok(outcome) = result {
+                            outcome
+                        } else {
                             eprintln!("[bolt] VM panic in WS handler: {handler_name}");
                             *ws_event_for_vm.lock() = None;
-                        }
+                            WsDispatchOutcome::Failed
+                        };
                         // Clear the abort flag on the panic path
                         // too, since the cleanup inside the closure
                         // did not run when it unwound.
                         *ws_event_aborted_for_vm.lock() = false;
                         if let Some(done_tx) = done_tx {
-                            let _ = done_tx.send(());
+                            let _ = done_tx.send(outcome);
                         }
                         }
                         _ => {}
@@ -1514,6 +1658,7 @@ async fn run_server(
                                 http @ VmWork::Http { .. } => dispatch_http(http),
                                 other => dispatch_deferred(other),
                             },
+                            &mut || {},
                         );
                         break 'vm_loop;
                     }
@@ -1560,8 +1705,10 @@ async fn run_server(
             vm_http_tx,
             vm_deferred_tx,
             ws_broadcast_tx,
-            ws_clients,
-            ws_abort_signals,
+            // Cloned, not moved: teardown below still needs the
+            // client and abort maps to wait for disconnect events.
+            ws_clients: Arc::clone(&ws_clients),
+            ws_abort_signals: Arc::clone(&ws_abort_signals),
             ws_rooms,
             ws_client_rooms,
             ip_whitelist,
@@ -1910,6 +2057,19 @@ async fn run_server(
         job_registry.cancel_timers();
     }
 
+    // Let live WebSocket readers finish producing their disconnect
+    // events before the shutdown signal starts the drain: a reader
+    // that reaches its disconnect enqueue after the drain exits
+    // never runs its handler. The wait is bounded by the same
+    // deadline the readers give their own disconnect step, so a
+    // stuck reader cannot stretch shutdown past it.
+    wait_for_ws_disconnects(
+        &ws_abort_signals,
+        &ws_clients,
+        std::time::Instant::now() + WS_EVENT_TIMEOUT,
+    )
+    .await;
+
     // Deterministic VM teardown: tell the VM thread to stop and
     // wait for it before returning to Ring, because the VM is not
     // thread-safe and the main thread resumes using it as soon as
@@ -2086,6 +2246,8 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         // Without a VM error the response stands, header-only included.
         assert!(discard_response_on_vm_error(false, Some(header_only)).is_some());
@@ -2101,6 +2263,8 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         assert!(discard_response_on_vm_error(true, Some(with_body)).is_none());
         assert!(discard_response_on_vm_error(true, None).is_none());
@@ -2117,6 +2281,8 @@ mod tests {
             locked: false,
             body_after_error: true,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         let kept =
             discard_response_on_vm_error(true, Some(recovered)).expect("recovery body must stand");
@@ -2136,6 +2302,8 @@ mod tests {
             locked: true,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         let kept =
             discard_response_on_vm_error(true, Some(locked)).expect("locked rejection must stand");
@@ -2148,12 +2316,15 @@ mod tests {
 
     #[test]
     fn test_discard_keeps_recovery_header_without_stale_body() {
-        // The handler set a body before the error, then recovery
-        // code added only a header. The stale body must go, but
-        // the recovery header must reach the client on the 500.
+        // The handler set a body and a header before the error,
+        // then recovery code added only a header. The stale body
+        // and the pre-error header must go, but the recovery
+        // header must reach the client on the 500.
         let mut headers = HashMap::new();
-        headers.insert("X-Recovery".to_string(), "yes".to_string());
+        headers.insert("X-Before".to_string(), "drop".to_string());
         headers.insert("Content-Type".to_string(), "text/html".to_string());
+        let mut recovery_headers = HashMap::new();
+        recovery_headers.insert("X-Recovery".to_string(), "yes".to_string());
         let stale = PendingResponse {
             status: 200,
             headers,
@@ -2163,6 +2334,8 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: true,
+            recovery_headers,
+            recovery_cookies: Vec::new(),
         };
         let fallback = discard_response_on_vm_error(true, Some(stale))
             .expect("recovery header must produce a fallback");
@@ -2170,6 +2343,11 @@ mod tests {
         assert_eq!(
             fallback.headers.get("X-Recovery").map(String::as_str),
             Some("yes")
+        );
+        assert!(
+            !fallback.headers.contains_key("X-Before"),
+            "pre-error header must not ride along, got: {:?}",
+            fallback.headers
         );
         assert_eq!(
             fallback.headers.get("Content-Type").map(String::as_str),
@@ -2196,6 +2374,8 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: true,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         let fallback = discard_response_on_vm_error(true, Some(stale))
             .expect("recovery session cookie must produce a fallback");
@@ -2227,6 +2407,8 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         let fallback = discard_response_on_vm_error(true, Some(rotated))
             .expect("rotated session cookie must produce a fallback");
@@ -2249,6 +2431,8 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         let fallback = discard_response_on_vm_error(true, Some(rotated_with_body))
             .expect("rotated session cookie must produce a fallback");
@@ -2286,8 +2470,57 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         };
         assert!(discard_response_on_vm_error(true, Some(partial)).is_none());
+    }
+
+    #[test]
+    fn test_discard_drops_pre_error_metadata_when_recovery_touches_meta() {
+        // Headers and an ordinary cookie staged before the error
+        // must not ride onto the fallback just because recovery
+        // code also touched metadata after the error: only the
+        // recovery-written header and cookie belong on the 500.
+        let mut headers = HashMap::new();
+        headers.insert("X-Before".to_string(), "drop".to_string());
+        let mut recovery_headers = HashMap::new();
+        recovery_headers.insert("X-Recovery".to_string(), "yes".to_string());
+        let stale = PendingResponse {
+            status: 200,
+            headers,
+            cookies: vec!["theme=dark; Path=/".to_string()],
+            body: ResponseBody::Bytes(b"stale".to_vec()),
+            only_headers: false,
+            locked: false,
+            body_after_error: false,
+            meta_after_error: true,
+            recovery_headers,
+            recovery_cookies: vec!["notice=seen; Path=/".to_string()],
+        };
+        let fallback = discard_response_on_vm_error(true, Some(stale))
+            .expect("recovery metadata must produce a fallback");
+        assert_eq!(fallback.status, 500);
+        assert_eq!(
+            fallback.headers.get("X-Recovery").map(String::as_str),
+            Some("yes")
+        );
+        assert!(
+            !fallback.headers.contains_key("X-Before"),
+            "pre-error header must not ride along, got: {:?}",
+            fallback.headers
+        );
+        assert_eq!(
+            fallback.cookies,
+            vec!["notice=seen; Path=/".to_string()],
+            "only the recovery cookie belongs on the fallback"
+        );
+        match fallback.body {
+            ResponseBody::Bytes(bytes) => {
+                assert_eq!(bytes, b"Internal Server Error".to_vec());
+            }
+            ResponseBody::File(_) => panic!("expected bytes body"),
+        }
     }
 
     #[test]
@@ -2302,7 +2535,41 @@ mod tests {
             locked: false,
             body_after_error: false,
             meta_after_error: false,
+            recovery_headers: HashMap::new(),
+            recovery_cookies: Vec::new(),
         })));
+    }
+
+    #[test]
+    fn test_ws_connect_outcome_mapping() {
+        // Only a handler that ran with no VM error confirms the
+        // connect. A skipped handler and a failed one both refuse
+        // the upgrade. A handler self-abort is not an input here:
+        // it only skips after-middleware, so the connect still
+        // upgrades (the existing abort test pins that).
+        let state = |handler_ran: bool, errored: bool| WsDispatchState {
+            handler_ran,
+            errored,
+        };
+        assert_eq!(
+            ws_connect_outcome(&state(true, false)),
+            WsDispatchOutcome::Completed
+        );
+        assert_eq!(
+            ws_connect_outcome(&state(false, false)),
+            WsDispatchOutcome::Skipped,
+            "before middleware abort skips the handler"
+        );
+        assert_eq!(
+            ws_connect_outcome(&state(false, true)),
+            WsDispatchOutcome::Skipped,
+            "a before-middleware error skips the handler"
+        );
+        assert_eq!(
+            ws_connect_outcome(&state(true, true)),
+            WsDispatchOutcome::Failed,
+            "a handler VM error fails the connect"
+        );
     }
 
     #[test]
@@ -2602,7 +2869,11 @@ mod tests {
     fn test_collect_vm_work_wakes_on_notify() {
         // With both channels empty the collector must block, then
         // return promptly when a sender enqueues and notifies,
-        // instead of waiting for a polling interval.
+        // instead of waiting for a polling interval. The idle wait
+        // here is far longer than the two-second assertion below,
+        // so the fallback poll cannot stand in for a missed
+        // wakeup: if notify fails to wake the collector, the
+        // assertion times out instead of passing late.
         let (_http_tx, mut http_rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
         let wakeup = Arc::new(VmWakeup::new());
@@ -2610,8 +2881,14 @@ mod tests {
         let thread_wakeup = Arc::clone(&wakeup);
         let handle = std::thread::spawn(move || {
             let mut backlog: VecDeque<VmWork> = VecDeque::new();
-            let collected = collect_vm_work(&mut http_rx, &mut rx, &mut backlog, &thread_wakeup)
-                .expect("channel open");
+            let collected = collect_vm_work_with_idle_wait(
+                &mut http_rx,
+                &mut rx,
+                &mut backlog,
+                &thread_wakeup,
+                Duration::from_secs(10),
+            )
+            .expect("channel open");
             let _ = result_tx.send((backlog.len(), collected.1));
         });
 
@@ -2670,6 +2947,7 @@ mod tests {
                     dispatched_ids.push(job_id);
                 }
             },
+            &mut || {},
         );
         assert_eq!(dispatched, 5);
         assert_eq!(dispatched_ids, vec![1, 2, 3, 4, 5]);
@@ -2697,6 +2975,7 @@ mod tests {
             std::time::Instant::now() + Duration::from_secs(5),
             3,
             &mut |_| count += 1,
+            &mut || {},
         );
         assert_eq!(dispatched, 3);
         assert_eq!(count, 3);
@@ -2712,6 +2991,7 @@ mod tests {
                 .expect("one second before now exists"),
             SHUTDOWN_DRAIN_CAP,
             &mut |_| count += 1,
+            &mut || {},
         );
         assert_eq!(dispatched, 0);
         assert_eq!(count, 3);
@@ -2723,48 +3003,106 @@ mod tests {
         // Work enqueued while the drain is already running (a
         // disconnect event queued as sockets close) is still
         // delivered: the drain waits one grace period on the
-        // wakeup instead of exiting at the first empty read.
-        // The enqueue must land inside the grace window, so a
-        // heavily loaded scheduler can push one attempt outside
-        // it; retry the scenario a few times rather than timing
-        // out on scheduling jitter.
-        for _ in 0..5 {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
-            let wakeup = Arc::new(VmWakeup::new());
-            let thread_wakeup = Arc::clone(&wakeup);
-            let (result_tx, result_rx) = std::sync::mpsc::channel::<usize>();
-            let handle = std::thread::spawn(move || {
-                let mut backlog: VecDeque<VmWork> = VecDeque::new();
-                let dispatched = drain_deferred_on_shutdown(
-                    &mut rx,
-                    &mut backlog,
-                    &thread_wakeup,
-                    std::time::Instant::now() + Duration::from_secs(5),
-                    SHUTDOWN_DRAIN_CAP,
-                    &mut |_| {},
-                );
-                let _ = result_tx.send(dispatched);
-            });
+        // wakeup instead of exiting at the first empty read. The
+        // test waits for the drain to signal it reached the grace
+        // wait before enqueueing, so the job cannot land before
+        // the first queue read and pass as already-queued work.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        let wakeup = Arc::new(VmWakeup::new());
+        let thread_wakeup = Arc::clone(&wakeup);
+        let (grace_tx, grace_rx) = std::sync::mpsc::channel::<()>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<usize>();
+        let handle = std::thread::spawn(move || {
+            let mut backlog: VecDeque<VmWork> = VecDeque::new();
+            let dispatched = drain_deferred_on_shutdown(
+                &mut rx,
+                &mut backlog,
+                &thread_wakeup,
+                std::time::Instant::now() + Duration::from_secs(5),
+                SHUTDOWN_DRAIN_CAP,
+                &mut |_| {},
+                &mut || {
+                    let _ = grace_tx.send(());
+                },
+            );
+            let _ = result_tx.send(dispatched);
+        });
 
-            std::thread::sleep(Duration::from_millis(2));
-            tx.try_send(VmWork::Job {
-                handler_name: "job".to_string(),
-                job_id: 1,
-                done_tx: None,
-            })
-            .expect("send job");
-            wakeup.notify();
-            drop(tx);
+        grace_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain must reach its grace wait");
+        tx.try_send(VmWork::Job {
+            handler_name: "job".to_string(),
+            job_id: 1,
+            done_tx: None,
+        })
+        .expect("send job");
+        wakeup.notify();
+        drop(tx);
 
-            let dispatched = result_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("drain must finish");
-            handle.join().expect("drain thread");
-            if dispatched == 1 {
-                return;
-            }
-        }
-        panic!("late enqueue must be delivered in at least one attempt");
+        let dispatched = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain must finish");
+        handle.join().expect("drain thread");
+        assert_eq!(
+            dispatched, 1,
+            "late enqueue inside the grace window must be delivered"
+        );
+    }
+
+    #[test]
+    fn test_drain_deferred_on_shutdown_empty_wakeup_does_not_end_grace() {
+        // A wakeup that carries no deferred work must not end the
+        // grace window: the shared wakeup also fires for HTTP
+        // enqueues and job ticks, so an unrelated notify can land
+        // while the drain waits. Work enqueued later in the same
+        // window is still delivered.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        let wakeup = Arc::new(VmWakeup::new());
+        let thread_wakeup = Arc::clone(&wakeup);
+        let (grace_tx, grace_rx) = std::sync::mpsc::channel::<()>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<usize>();
+        let handle = std::thread::spawn(move || {
+            let mut backlog: VecDeque<VmWork> = VecDeque::new();
+            let dispatched = drain_deferred_on_shutdown(
+                &mut rx,
+                &mut backlog,
+                &thread_wakeup,
+                std::time::Instant::now() + Duration::from_secs(5),
+                SHUTDOWN_DRAIN_CAP,
+                &mut |_| {},
+                &mut || {
+                    let _ = grace_tx.send(());
+                },
+            );
+            let _ = result_tx.send(dispatched);
+        });
+
+        grace_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain must reach its grace wait");
+        // Bare notify with nothing enqueued, as an unrelated
+        // producer would cause, then a job still inside the
+        // 50 ms grace window.
+        wakeup.notify();
+        std::thread::sleep(Duration::from_millis(15));
+        tx.try_send(VmWork::Job {
+            handler_name: "job".to_string(),
+            job_id: 1,
+            done_tx: None,
+        })
+        .expect("send job");
+        wakeup.notify();
+        drop(tx);
+
+        let dispatched = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain must finish");
+        handle.join().expect("drain thread");
+        assert_eq!(
+            dispatched, 1,
+            "work arriving after an empty wakeup but inside the grace window must be delivered"
+        );
     }
 
     #[test]
@@ -2772,58 +3110,54 @@ mod tests {
         // A pending flag left set by the last collect (it returns
         // early with work present without waiting) must not make
         // the grace wait return at once and drop a late enqueue.
-        // The enqueue must land inside the grace window, so a
-        // heavily loaded scheduler can push one attempt outside
-        // it; retry the scenario a few times rather than timing
-        // out on scheduling jitter.
-        for _ in 0..5 {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
-            let wakeup = Arc::new(VmWakeup::new());
-            // Pre-seed a stale flag: a notify with no wait, as
-            // the shutdown notify leaves behind when collect
-            // returns with the shutdown signal.
-            wakeup.notify();
-            let thread_wakeup = Arc::clone(&wakeup);
-            let (result_tx, result_rx) = std::sync::mpsc::channel::<usize>();
-            let handle = std::thread::spawn(move || {
-                let mut backlog: VecDeque<VmWork> = VecDeque::new();
-                let dispatched = drain_deferred_on_shutdown(
-                    &mut rx,
-                    &mut backlog,
-                    &thread_wakeup,
-                    std::time::Instant::now() + Duration::from_secs(5),
-                    SHUTDOWN_DRAIN_CAP,
-                    &mut |_| {},
-                );
-                let _ = result_tx.send(dispatched);
-            });
+        // The test waits for the drain to signal it reached the
+        // grace wait, which proves the stale flag was cleared,
+        // before enqueueing.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<VmWork>(16);
+        let wakeup = Arc::new(VmWakeup::new());
+        // Pre-seed a stale flag: a notify with no wait, as
+        // the shutdown notify leaves behind when collect
+        // returns with the shutdown signal.
+        wakeup.notify();
+        let thread_wakeup = Arc::clone(&wakeup);
+        let (grace_tx, grace_rx) = std::sync::mpsc::channel::<()>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<usize>();
+        let handle = std::thread::spawn(move || {
+            let mut backlog: VecDeque<VmWork> = VecDeque::new();
+            let dispatched = drain_deferred_on_shutdown(
+                &mut rx,
+                &mut backlog,
+                &thread_wakeup,
+                std::time::Instant::now() + Duration::from_secs(5),
+                SHUTDOWN_DRAIN_CAP,
+                &mut |_| {},
+                &mut || {
+                    let _ = grace_tx.send(());
+                },
+            );
+            let _ = result_tx.send(dispatched);
+        });
 
-            // Give the drain time to reach its grace wait: with
-            // the stale flag it exits at once, long before the
-            // enqueue below, while a correct drain is still
-            // waiting inside its grace window. No check is made
-            // here that the drain is still running, because under
-            // load this thread can be delayed past the whole
-            // grace period; delivery of the late work is the
-            // check, not the observer's timing.
-            std::thread::sleep(Duration::from_millis(20));
-            tx.try_send(VmWork::Job {
-                handler_name: "job".to_string(),
-                job_id: 1,
-                done_tx: None,
-            })
-            .expect("send job");
-            wakeup.notify();
+        grace_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain must reach its grace wait");
+        tx.try_send(VmWork::Job {
+            handler_name: "job".to_string(),
+            job_id: 1,
+            done_tx: None,
+        })
+        .expect("send job");
+        wakeup.notify();
+        drop(tx);
 
-            let dispatched = result_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("drain must finish");
-            handle.join().expect("drain thread");
-            if dispatched == 1 {
-                return;
-            }
-        }
-        panic!("late enqueue must be delivered despite a stale wakeup flag");
+        let dispatched = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drain must finish");
+        handle.join().expect("drain thread");
+        assert_eq!(
+            dispatched, 1,
+            "late enqueue must be delivered despite a stale wakeup flag"
+        );
     }
 
     #[test]
@@ -2879,6 +3213,77 @@ mod tests {
         assert!(!shutdown);
         assert_eq!(batch.len(), 1, "http work forms the batch");
         assert_eq!(backlog.len(), 1, "job work waits in the backlog");
+    }
+
+    #[actix_web::test]
+    async fn test_wait_for_ws_disconnects_returns_when_clients_leave() {
+        // The wait signals every reader to stop, then returns as
+        // soon as the last client record goes away, instead of
+        // waiting out its deadline.
+        let abort_signals: Arc<DashMap<String, tokio::sync::broadcast::Sender<()>>> =
+            Arc::new(DashMap::new());
+        let clients: Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>> =
+            Arc::new(DashMap::new());
+        let (abort_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+        let mut abort_rx = abort_tx.subscribe();
+        abort_signals.insert("c1".to_string(), abort_tx);
+        let (client_tx, _client_rx) = tokio::sync::mpsc::channel::<WsOutMessage>(1);
+        clients.insert("c1".to_string(), client_tx);
+
+        let clients_for_task = Arc::clone(&clients);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            clients_for_task.remove("c1");
+        });
+
+        let start = std::time::Instant::now();
+        wait_for_ws_disconnects(
+            &abort_signals,
+            &clients,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "wait must return when clients leave, not at its deadline"
+        );
+        assert_eq!(
+            abort_rx.try_recv().expect("abort must be signalled"),
+            (),
+            "every tracked reader must get the stop signal"
+        );
+        assert!(clients.is_empty(), "client record must be gone");
+    }
+
+    #[actix_web::test]
+    async fn test_wait_for_ws_disconnects_gives_up_at_deadline() {
+        // A client record that never goes away must not pin
+        // shutdown: the wait ends at its deadline.
+        let abort_signals: Arc<DashMap<String, tokio::sync::broadcast::Sender<()>>> =
+            Arc::new(DashMap::new());
+        let clients: Arc<DashMap<String, tokio::sync::mpsc::Sender<WsOutMessage>>> =
+            Arc::new(DashMap::new());
+        let (abort_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+        abort_signals.insert("c1".to_string(), abort_tx);
+        let (client_tx, _client_rx) = tokio::sync::mpsc::channel::<WsOutMessage>(1);
+        clients.insert("c1".to_string(), client_tx);
+
+        let start = std::time::Instant::now();
+        wait_for_ws_disconnects(
+            &abort_signals,
+            &clients,
+            std::time::Instant::now() + Duration::from_millis(100),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "wait must give up near its deadline, took {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "wait must not return before its deadline, took {elapsed:?}"
+        );
     }
 
     #[test]
