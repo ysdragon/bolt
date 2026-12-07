@@ -174,7 +174,7 @@ fn take_answered_response(current: &mut Option<PendingResponse>) -> Option<Answe
 /// is unit-testable without a VM. The abort flag does not enter
 /// the decision: a handler self-abort only skips after-middleware
 /// for the event, so the connect still upgrades. A VM error
-/// discards any staged response, same as the HTTP dispatch, so a
+/// discards any staged response, so a
 /// failing dispatch never answers with a partial response the
 /// failing callback staged.
 fn ws_connect_outcome(state: WsDispatchState) -> WsDispatchOutcome {

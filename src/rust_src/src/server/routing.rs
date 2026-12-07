@@ -924,7 +924,10 @@ where
 /// still claims the path, so the handler answers 404 instead
 /// of letting a later route serve a hidden or traversing path.
 /// A directory claims the path only when it has an index file,
-/// matching the handler.
+/// matching the handler. The check is a single metadata call:
+/// the handler still canonicalizes and checks containment
+/// before serving, so the guard only needs existence, not a
+/// resolved path.
 fn static_mount_claims(dir: &str, rel: &str) -> bool {
     let rel = urlencoding::decode(rel).map_or(rel.to_string(), std::borrow::Cow::into_owned);
     // Preserve the handler's dotfile hiding: a dot component
@@ -937,11 +940,12 @@ fn static_mount_claims(dir: &str, rel: &str) -> bool {
     {
         return true;
     }
-    let mut full = std::path::Path::new(dir).join(&rel);
-    if rel.is_empty() || full.is_dir() {
-        full = full.join("index.html");
+    let full = std::path::Path::new(dir).join(&rel);
+    match std::fs::metadata(&full) {
+        Ok(meta) if meta.is_dir() => full.join("index.html").exists(),
+        Ok(_) => true,
+        Err(_) => false,
     }
-    full.canonicalize().is_ok()
 }
 
 /// Route guard for a static mount: the mount only matches
@@ -995,18 +999,27 @@ where
     } else {
         format!("{url_path}/{{bolt_static_path:.*}}")
     };
+    // The terminal 404 applies the same allow-list check as
+    // the mount handler, so a blocked client cannot tell a
+    // missing file from an existing one: both answer 403.
+    let not_found = |req: HttpRequest, state: web::Data<AppState>| async move {
+        if let Some(resp) = check_openapi_ip(&req, &state) {
+            return resp;
+        }
+        HttpResponse::NotFound().body("Not Found")
+    };
     app = app.route(
         &mount,
         web::route()
             .guard(actix_web::guard::Any(actix_web::guard::Get()).or(actix_web::guard::Head()))
-            .to(async || HttpResponse::NotFound().body("Not Found")),
+            .to(not_found),
     );
     if url_path != "/" {
         app = app.route(
             url_path,
             web::route()
                 .guard(actix_web::guard::Any(actix_web::guard::Get()).or(actix_web::guard::Head()))
-                .to(async || HttpResponse::NotFound().body("Not Found")),
+                .to(not_found),
         );
     }
     app
@@ -2500,6 +2513,175 @@ mod tests {
         assert_eq!(body, "index");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_static_mount_claims_matches_handler_decisions() {
+        // The guard only decides claim versus fall-through, so it
+        // must agree with the handler on every shape of path: an
+        // existing file claims, a missing file does not, a dot
+        // component claims even when missing, and a directory
+        // claims only when it holds an index file.
+        let dir = std::env::temp_dir().join(format!("bolt-static-claims-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        std::fs::write(dir.join("file.txt"), "hello").unwrap();
+        std::fs::write(dir.join("index.html"), "index").unwrap();
+        std::fs::write(dir.join("sub").join("index.html"), "subindex").unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        assert!(static_mount_claims(&dir_str, "file.txt"));
+        assert!(static_mount_claims(&dir_str, ""));
+        assert!(static_mount_claims(&dir_str, "sub"));
+        assert!(!static_mount_claims(&dir_str, "missing.txt"));
+        assert!(!static_mount_claims(&dir_str, "empty"));
+        assert!(static_mount_claims(&dir_str, ".hidden"));
+        assert!(static_mount_claims(&dir_str, "sub/.hidden"));
+        assert!(static_mount_claims(&dir_str, "sub/../file.txt"));
+
+        #[cfg(unix)]
+        {
+            // A symlink to a file outside the mount still claims:
+            // the handler answers 404 for it after the containment
+            // check, so the guard must not let it fall through.
+            let outside =
+                std::env::temp_dir().join(format!("bolt-static-claims-out-{}", std::process::id()));
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.txt")).unwrap();
+            assert!(static_mount_claims(&dir_str, "link.txt"));
+            std::os::unix::fs::symlink(outside.join("gone.txt"), dir.join("broken.txt")).unwrap();
+            assert!(!static_mount_claims(&dir_str, "broken.txt"));
+            std::fs::remove_dir_all(&outside).unwrap();
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[actix_web::test]
+    async fn test_static_not_found_applies_ip_lists() {
+        use super::super::test_support::build_test_app_state;
+        use actix_web::App;
+
+        // A blocked client must not be able to tell an existing
+        // file from a missing one: the mount handler answers 403
+        // for the file it has, so the terminal 404 must answer
+        // 403 for the file it does not have. An allowed client
+        // still gets 404 for missing files and 200 for files.
+        let root_dir =
+            std::env::temp_dir().join(format!("bolt-static-nf-root-{}", std::process::id()));
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::write(root_dir.join("file.txt"), "hello").unwrap();
+        let assets_dir =
+            std::env::temp_dir().join(format!("bolt-static-nf-assets-{}", std::process::id()));
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::write(assets_dir.join("logo.svg"), "<svg/>").unwrap();
+
+        let static_routes = vec![
+            StaticRoute {
+                url_path: "/assets".into(),
+                dir_path: assets_dir.to_string_lossy().into_owned(),
+            },
+            StaticRoute {
+                url_path: "/".into(),
+                dir_path: root_dir.to_string_lossy().into_owned(),
+            },
+        ];
+        let mut state = build_test_app_state();
+        state.ip_blacklist = vec!["10.0.0.0/8".parse().unwrap()];
+        let app = aw_test::init_service(build_route_app(
+            App::new().app_data(web::Data::new(state)),
+            &[],
+            &[],
+            &[],
+            &[],
+            &static_routes,
+            &None,
+        ))
+        .await;
+
+        let blocked: std::net::SocketAddr = "10.1.2.3:1234".parse().unwrap();
+        let allowed: std::net::SocketAddr = "192.168.1.5:1234".parse().unwrap();
+
+        let req = aw_test::TestRequest::get()
+            .uri("/file.txt")
+            .peer_addr(blocked)
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            403,
+            "blocked client must not read an existing file"
+        );
+
+        let req = aw_test::TestRequest::get()
+            .uri("/missing.txt")
+            .peer_addr(blocked)
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            403,
+            "blocked client must get the same answer for a missing file as for an existing one"
+        );
+
+        let req = aw_test::TestRequest::get()
+            .uri("/assets/missing.svg")
+            .peer_addr(blocked)
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            403,
+            "blocked client must get the same answer under a named mount"
+        );
+
+        let req = aw_test::TestRequest::get()
+            .uri("/assets")
+            .peer_addr(blocked)
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            403,
+            "blocked client must get the same answer for the bare mount prefix"
+        );
+
+        let req = aw_test::TestRequest::get()
+            .uri("/missing.txt")
+            .peer_addr(allowed)
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            404,
+            "allowed client must still get 404 for a missing file"
+        );
+
+        let req = aw_test::TestRequest::get()
+            .uri("/assets/missing.svg")
+            .peer_addr(allowed)
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            404,
+            "allowed client must still get 404 under a named mount"
+        );
+
+        let req = aw_test::TestRequest::get()
+            .uri("/file.txt")
+            .peer_addr(allowed)
+            .to_request();
+        let resp = aw_test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "allowed client must still read an existing file"
+        );
+
+        std::fs::remove_dir_all(&root_dir).unwrap();
+        std::fs::remove_dir_all(&assets_dir).unwrap();
     }
 
     fn aged_instant(seconds: u64) -> std::time::Instant {

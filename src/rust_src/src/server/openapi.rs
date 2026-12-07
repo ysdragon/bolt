@@ -16,7 +16,7 @@ use ring_lang_rs::{
     ring_check_paracount, ring_check_string, ring_error, ring_get_number, ring_get_string,
     ring_ret_number,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::HTTP_SERVER_TYPE;
 
@@ -627,22 +627,28 @@ pub(crate) fn generate_openapi_spec(
     // distinct methods on one path stay separate operations.
     // The comparison uses the matched shape, not the raw path, so
     // /u/{id} and /u/{name} count as the same operation: actix
-    // serves both spellings from the first registration.
+    // serves both spellings from the first registration. The
+    // published path key is the first spelling seen for a shape,
+    // so methods registered under different spellings of one
+    // shape merge under one path item instead of publishing two
+    // path keys that OpenAPI treats as identical.
     let mut seen_operations: HashSet<(String, String)> = HashSet::new();
+    let mut first_spelling: HashMap<String, String> = HashMap::new();
 
     for route in routes {
-        let operation_key = (
-            route.method.to_uppercase(),
-            openapi_operation_shape(&route.path),
-        );
+        let shape = openapi_operation_shape(&route.path);
+        let operation_key = (route.method.to_uppercase(), shape.clone());
         if !seen_operations.insert(operation_key) {
             continue;
         }
 
-        let path_key = route.path.clone();
+        let path_key = first_spelling
+            .entry(shape)
+            .or_insert_with(|| route.path.clone())
+            .clone();
 
         let mut op_builder = OperationBuilder::new()
-            .summary(Some(format!("{} {}", route.method, route.path)))
+            .summary(Some(format!("{} {}", route.method, path_key)))
             .responses(
                 ResponsesBuilder::new()
                     .response("200", ResponseBuilder::new().description("Success").build())
@@ -709,6 +715,9 @@ pub(crate) fn generate_openapi_spec(
 /// a method and matched shape, only the first registration serves
 /// requests, so only its schemas are published and a later duplicate
 /// is skipped; distinct methods on one path stay separate operations.
+/// A method registered under a later spelling of a shape has its
+/// schemas attached to the operation under the first spelling, which
+/// is the path key the generated document publishes.
 fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
     if routes.iter().all(|route| {
         route.body_schema.is_none()
@@ -723,20 +732,24 @@ fn inject_route_schemas(spec: &str, routes: &[RouteDefinition]) -> String {
     };
 
     let mut seen_operations: HashSet<(String, String)> = HashSet::new();
+    let mut first_spelling: HashMap<String, String> = HashMap::new();
 
     for route in routes {
-        let operation_key = (
-            route.method.to_uppercase(),
-            openapi_operation_shape(&route.path),
-        );
+        let shape = openapi_operation_shape(&route.path);
+        let operation_key = (route.method.to_uppercase(), shape.clone());
         if !seen_operations.insert(operation_key) {
             continue;
         }
 
+        let path_key = first_spelling
+            .entry(shape)
+            .or_insert_with(|| route.path.clone())
+            .clone();
+
         let method = route.method.to_lowercase();
         let Some(operation) = doc
             .get_mut("paths")
-            .and_then(|paths| paths.get_mut(&route.path))
+            .and_then(|paths| paths.get_mut(&path_key))
             .and_then(|item| item.get_mut(&method))
             .and_then(serde_json::Value::as_object_mut)
         else {
@@ -1429,6 +1442,23 @@ fn collect_param_schema_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain_route(method: &str, path: &str, description: &str) -> RouteDefinition {
+        RouteDefinition {
+            method: method.into(),
+            path: path.into(),
+            handler_name: "handler".into(),
+            description: Some(description.into()),
+            tags: vec![],
+            constraints: vec![],
+            rate_limit: None,
+            before_middleware: vec![],
+            after_middleware: vec![],
+            body_schema: None,
+            params_schema: None,
+            response_schemas: Vec::new(),
+        }
+    }
 
     #[test]
     fn test_valid_response_schema_status_range() {
@@ -2738,8 +2768,8 @@ mod tests {
         // and /u/{name}. Actix matches the first registration for
         // every /u/<value> request, so the document must publish
         // only the first one. A POST on the same shape is a
-        // separate operation and stays, as does a GET on a
-        // distinct literal prefix.
+        // separate operation and stays, merged under the first
+        // spelling, as does a GET on a distinct literal prefix.
         let routes = [
             RouteDefinition {
                 method: "GET".into(),
@@ -2807,20 +2837,85 @@ mod tests {
             Some("First id route")
         );
         assert!(
-            doc["paths"].get("/u/{name}").is_none()
-                || doc["paths"]["/u/{name}"].get("get").is_none(),
-            "the shadowed GET /u/{{name}} must not be published: {}",
+            doc["paths"].get("/u/{name}").is_none(),
+            "a second spelling of the same shape must not publish a second path key: {}",
             doc["paths"]
         );
         assert_eq!(
-            doc["paths"]["/u/{name}"]["post"]["description"].as_str(),
+            doc["paths"]["/u/{id}"]["post"]["description"].as_str(),
             Some("Post route"),
-            "a distinct method on the same shape stays published"
+            "a distinct method on the same shape stays published, merged under the first spelling"
         );
         assert_eq!(
             doc["paths"]["/users/{id}"]["get"]["description"].as_str(),
             Some("Users route"),
             "a distinct literal prefix stays published"
+        );
+    }
+
+    #[test]
+    fn test_generate_openapi_spec_cross_method_spelling_merges_schemas_under_first() {
+        // GET /u/{id} and POST /u/{name} share a matched shape, so
+        // the document must publish one path key, /u/{id}, carrying
+        // both operations, with the POST body and response schemas
+        // attached to that merged operation and its path parameter
+        // named after the first spelling. A regex-constrained
+        // spelling is a different shape, so GET /v/{id:\d+} and
+        // POST /v/{name} stay separate path keys.
+        let routes = [
+            plain_route("GET", "/u/{id}", "Get route"),
+            RouteDefinition {
+                body_schema: Some(
+                    "{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"}}}"
+                        .into(),
+                ),
+                response_schemas: vec![(
+                    200,
+                    "{\"type\":\"object\",\"properties\":{\"posted\":{\"type\":\"string\"}}}".into(),
+                )],
+                ..plain_route("POST", "/u/{name}", "Post route")
+            },
+            plain_route("GET", "/v/{id:\\d+}", "Digits route"),
+            plain_route("POST", "/v/{name}", "Plain route"),
+        ];
+
+        let spec = generate_openapi_spec(&routes, "API", "1.0", "");
+        let doc: serde_json::Value =
+            serde_json::from_str(&spec).expect("generated spec is valid JSON");
+        assert!(
+            doc["paths"].get("/u/{name}").is_none(),
+            "a second spelling of the same shape must not publish a second path key: {}",
+            doc["paths"]
+        );
+        let merged = &doc["paths"]["/u/{id}"];
+        assert_eq!(merged["get"]["description"].as_str(), Some("Get route"));
+        assert_eq!(merged["post"]["description"].as_str(), Some("Post route"));
+        let post_params = merged["post"]["parameters"]
+            .as_array()
+            .expect("post parameters");
+        assert_eq!(
+            post_params.len(),
+            1,
+            "merged post declares one path parameter"
+        );
+        assert_eq!(post_params[0]["name"].as_str(), Some("id"));
+        let body_schema = &merged["post"]["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(body_schema["required"], serde_json::json!(["name"]));
+        let response_schema =
+            &merged["post"]["responses"]["200"]["content"]["application/json"]["schema"];
+        assert!(
+            response_schema["properties"].get("posted").is_some(),
+            "merged post response schema must come from the POST registration: {response_schema}"
+        );
+        assert_eq!(
+            doc["paths"]["/v/{id:\\d+}"]["get"]["description"].as_str(),
+            Some("Digits route"),
+            "a regex-constrained spelling is a different shape and stays separate"
+        );
+        assert_eq!(
+            doc["paths"]["/v/{name}"]["post"]["description"].as_str(),
+            Some("Plain route"),
+            "an unconstrained spelling stays separate from the constrained one"
         );
     }
 

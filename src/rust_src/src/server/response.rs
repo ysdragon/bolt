@@ -345,19 +345,23 @@ bolt_func!(bolt_respond, |p| {
             existing_meta,
         ) = PendingResponse::take_existing(&server.current_response);
 
-        let had_content_type = existing_headers.contains_key("Content-Type");
         existing_headers
             .entry("Content-Type".to_string())
             .or_insert_with(|| "text/plain; charset=utf-8".to_string());
-        // The content type this call supplies is recovery metadata
+        // The default type this call supplies is recovery metadata
         // when the error flag is active, so it survives the
         // discard of pre-error headers; a type staged before the
-        // error and merely kept by the entry above is not.
+        // error is dropped with those headers, and a type already
+        // written during recovery wins over the default.
         if super::vm_error_now(p)
-            && !had_content_type
-            && let Some(content_type) = existing_headers.get("Content-Type")
+            && !existing_recovery_headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("content-type"))
         {
-            existing_recovery_headers.insert("Content-Type".to_string(), content_type.clone());
+            existing_recovery_headers.insert(
+                "Content-Type".to_string(),
+                "text/plain; charset=utf-8".to_string(),
+            );
         }
 
         *server.current_response.lock() = Some(PendingResponse {
