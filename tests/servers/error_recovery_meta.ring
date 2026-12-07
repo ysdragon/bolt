@@ -16,8 +16,17 @@ new Bolt() {
         $bolt.setCookie("theme", "dark")
         raise("boom for testing")
     })
+
+    @get("/boom-body", func {
+        $bolt.setHeader("X-Before", "drop")
+        $bolt.setCookie("theme", "dark")
+        raise("boom body for testing")
+    })
 }
 
 func recovery_handler
     $bolt.setHeader("X-Recovery", "yes")
     $bolt.setCookie("notice", "seen")
+    if $bolt.path() = "/boom-body"
+        $bolt.json([:recovered = true])
+    ok

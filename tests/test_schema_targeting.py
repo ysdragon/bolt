@@ -173,6 +173,36 @@ def test_schema_after_static_does_not_attach_to_previous_route(client):
     assert "requestBody" in spec["paths"]["/after-static"]["post"]
 
 
+def test_schema_after_failed_static_still_binds_to_previous_route(client):
+    # An invalid @static mount ("badpath", no leading slash) raises
+    # and is caught in the fixture. The failed registration must
+    # leave the previous route as the modifier target, so the
+    # schema() after it still binds to /bad-static-guarded.
+    r = client.post("/bad-static-guarded", json={})
+    assert r.status_code == 400
+    assert r.json()["error"] == "validation failed"
+
+    r = client.post("/bad-static-guarded", json={"name": "ada"})
+    assert r.status_code == 200
+    assert unwrap(r.json())["status"] == "bad-static-guarded"
+
+    r = client.get("/openapi.json")
+    assert r.status_code == 200
+    spec = r.json()
+    assert "requestBody" in spec["paths"]["/bad-static-guarded"]["post"]
+
+    # The failed mount must not poison the next route: its own
+    # schema() still attaches to /after-bad-static.
+    r = client.post("/after-bad-static", json={})
+    assert r.status_code == 400
+    assert r.json()["error"] == "validation failed"
+
+    r = client.post("/after-bad-static", json={"name": "ada"})
+    assert r.status_code == 200
+    assert unwrap(r.json())["status"] == "after-bad-static"
+    assert "requestBody" in spec["paths"]["/after-bad-static"]["post"]
+
+
 def test_schema_after_duplicate_route_keeps_first_schema(client):
     # /seq is registered twice, each registration followed by its own
     # schema() call. Only the first registration serves requests, so

@@ -23,4 +23,12 @@ new Bolt() {
             :section = $bolt.param("section")
         ])
     })
+
+    @get("/u/:id", func {
+        $bolt.json([:id = $bolt.param("id")])
+    })
+
+    @get("/u/:name", func {
+        $bolt.json([:name = $bolt.param("name")])
+    })
 }

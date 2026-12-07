@@ -62,6 +62,7 @@ _MODULE_PORTS = {
     "test_secure_cookies": 8848,
     "test_error_recovery_meta": 8849,
     "test_ws_connect_gate": 8850,
+    "test_ws_route_identity": 8851,
 }
 
 

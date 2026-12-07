@@ -6,12 +6,16 @@ summary: "Parameter constraints, descriptions, tags, prefixes, and per-route mid
 
 Route modifiers act on the last route registered on the server in this
 process. A failed registration leaves the target untouched, and a
-registration that is not an HTTP app route clears it: after `@static`,
-`@sse`, or `enableDocs()` every modifier is skipped, because there is no
-route to modify. After `@ws`, `before()` and `after()` target the
-WebSocket route's message handler, while `where()`, `whereAll()`,
+registration that is not an HTTP app route clears it, except `@ws` with
+a message handler: after `@static`, `@sse`, or `enableDocs()` every
+modifier is skipped, because there is no route to modify. After `@ws`
+with a message handler, `before()` and `after()` target that
+WebSocket route only, matched by its path as well as its message
+handler, so sharing a message handler across routes does not spread
+the middleware to the earlier routes, while `where()`, `whereAll()`,
 `routeRateLimit()`, and the schema modifiers (`describe()`, `tag()`,
-`schema()`, `schemaParams()`, `schemaResponse()`) are skipped. Only one
+`schema()`, `schemaParams()`, `schemaResponse()`) are skipped. A `@ws`
+without a message handler clears the target. Only one
 live server per process is supported, so the last-route target is kept
 in process state, not per server instance.
 

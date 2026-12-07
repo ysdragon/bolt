@@ -102,6 +102,27 @@ new Bolt() {
     @static("/public5", "tests/static_test")
 
     routeRateLimit(1, 60)
+
+    @post("/bad-static-guarded", func {
+        $bolt.json([:status = "bad-static-guarded"])
+    })
+
+    # An invalid static mount raises and is caught here. The
+    # failed registration must leave the previous route as the
+    # modifier target, so the schema() below still binds to
+    # /bad-static-guarded instead of being skipped.
+    try
+        @static("badpath", "tests/static_test")
+    catch
+        ? "bad static mount rejected as expected"
+    done
+
+    schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
+
+    @post("/after-bad-static", func {
+        $bolt.json([:status = "after-bad-static"])
+    })
+    schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
 }
 
 func chat_on_message()

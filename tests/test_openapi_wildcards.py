@@ -21,3 +21,18 @@ def test_openapi_mixed_wildcard_path_params(client):
     params = spec["paths"][path_key]["get"]["parameters"]
     names = {p["name"] for p in params if p["in"] == "path"}
     assert names == {"id", "section"}
+
+
+def test_openapi_duplicate_param_name_publishes_first_only(client):
+    r = client.get("/openapi.json")
+    assert r.status_code == 200
+    spec = r.json()
+    assert "/u/{id}" in spec["paths"]
+    assert "/u/{name}" not in spec["paths"]
+    params = spec["paths"]["/u/{id}"]["get"]["parameters"]
+    names = {p["name"] for p in params if p["in"] == "path"}
+    assert names == {"id"}
+    # Serving matches the document: the first registration wins.
+    r = client.get("/u/42")
+    assert r.status_code == 200
+    assert r.json() == {"id": "42"}

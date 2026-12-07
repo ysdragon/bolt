@@ -1,7 +1,10 @@
 """Connect gate: the handshake upgrades only when the connect handler
-runs cleanly. A connect handler that raises, or a before middleware
-that aborts the connect event, must refuse the upgrade (503) and
-leave the slot free for later clients."""
+runs cleanly. A before middleware that aborts the connect event, or a
+connect handler or before middleware that answers with a rejection
+response such as forbidden, refuses the upgrade with that response's
+status, while a connect handler that raises, a before middleware that
+raises, or an enqueue or timeout failure refuses it with 503. Refused
+connects leave the slot free for later clients."""
 
 import asyncio
 import time
@@ -46,14 +49,32 @@ def test_connect_handler_error_refuses_upgrade(bolt_server):
 
 
 @pytest.mark.websocket
-def test_aborted_connect_refuses_upgrade(bolt_server):
-    assert asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/gated"))) == 503
+def test_aborted_connect_refuses_upgrade_with_forbidden(bolt_server):
+    assert asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/gated"))) == 403
+
+
+@pytest.mark.websocket
+def test_connect_handler_response_rejection_refuses_upgrade(bolt_server):
+    assert asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/deny"))) == 403
+
+
+@pytest.mark.websocket
+def test_middleware_response_rejection_refuses_upgrade(bolt_server):
+    assert asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/mwdeny"))) == 403
+
+
+@pytest.mark.websocket
+def test_middleware_error_refuses_upgrade_with_unavailable(bolt_server):
+    assert asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/mwboom"))) == 503
 
 
 @pytest.mark.websocket
 def test_refused_connect_frees_the_slot(bolt_server, client):
     asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/boom")))
     asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/gated")))
+    asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/deny")))
+    asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/mwdeny")))
+    asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/mwboom")))
     assert asyncio.run(_connect_status(_ws_url(bolt_server, "/ws/ok"))) == 101
     deadline = time.time() + 5
     while True:
