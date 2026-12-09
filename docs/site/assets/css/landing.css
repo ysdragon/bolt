@@ -1021,12 +1021,15 @@ body.landing svg.ic {
   background: linear-gradient(120deg, #0a1626, #071222);
   text-align: center;
 }
-.ctabox h2 {
+/* Scoped with body.landing so the body.landing h2/p resets
+   (0,1,2) cannot outrank these component rules (0,1,1) and
+   silently drop the margins. */
+body.landing .ctabox h2 {
   margin-bottom: 12px;
   font-size: clamp(1.75rem, 1.4rem + 1.6vw, 2.25rem);
   font-weight: 700;
 }
-.ctabox p {
+body.landing .ctabox p {
   max-width: 620px;
   margin: 0 auto 28px;
   color: var(--text);
