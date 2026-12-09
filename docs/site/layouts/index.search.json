@@ -18,7 +18,7 @@
     "title" .Title
     "url" .RelPermalink
     "section" $section
-    "summary" (.Params.summary | default "")
+    "summary" (.RawSummary | default "")
     "content" (.Plain | truncate 6000)
   ) -}}
 {{- end -}}

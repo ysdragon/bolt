@@ -7,6 +7,9 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ${{ matrix.arch == 'amd64' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
@@ -18,10 +21,10 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v6
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Clone Ring Language
-      uses: actions/checkout@v6
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: ring-lang/ring
         path: ring
@@ -29,7 +32,7 @@ jobs:
         fetch-depth: 1
 
     - name: Cache Rust dependencies
-      uses: actions/cache@v4
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           cargo-cache
@@ -45,7 +48,7 @@ jobs:
           -v ${{ github.workspace }}:/workspace \
           -v ${{ github.workspace }}/cargo-cache:/root/.cargo \
           -w /workspace \
-          alpine:3.23 sh -c '
+          alpine:3.25 sh -c '
             apk add --no-cache cmake make gcc g++ musl-dev fontconfig-dev rust cargo curl python3 clang clang-dev ninja git gn linux-headers
             cd ring/language
             cmake . -DCMAKE_BUILD_TYPE=Release -GNinja
@@ -65,7 +68,7 @@ jobs:
         cp src/rust_src/target/release/libring_bolt.so lib/linux/musl/${{ matrix.arch }}/
 
     - name: Upload artifacts
-      uses: actions/upload-artifact@v6
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ring-bolt-linux-musl-${{ matrix.arch }}
         path: lib/linux/musl/${{ matrix.arch }}/libring_bolt.so

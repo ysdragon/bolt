@@ -3,7 +3,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
   <title>{{ if .IsHome }}{{ .Site.Title }}{{ else }}{{ .Title }} | {{ .Site.Title }}{{ end }}</title>
-  {{- $desc := .Description | default .Params.summary | default (.Summary | plainify | truncate 160) | default "Bolt documentation" -}}
+  {{- $desc := .Description | default .RawSummary | default (.Summary | plainify | truncate 160) | default "Bolt documentation" -}}
   <meta name="description" content="{{ $desc }}" />
   <link rel="canonical" href="{{ .Permalink }}" />
   <meta property="og:type" content="{{ if .IsPage }}article{{ else }}website{{ end }}" />
