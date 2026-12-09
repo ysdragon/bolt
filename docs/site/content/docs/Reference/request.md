@@ -1,5 +1,6 @@
 ---
 title: "Request"
+date: 2026-05-19
 weight: 5
 summary: "HTTP method, path, URL params, query strings, headers, body, and client info"
 ---

@@ -1,5 +1,6 @@
 ---
 title: "Basic Routing"
+date: 2026-05-19
 weight: 1
 summary: "HTTP methods and route prefixes for defining endpoints"
 ---

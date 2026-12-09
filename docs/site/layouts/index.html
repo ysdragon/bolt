@@ -4,14 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
-  <title>Bolt: Fast by default. Simple by design.</title>
-  <meta name="description" content="Bolt is a fast web framework for the Ring programming language, with an Express.js-like DSL and a Rust-powered HTTP engine." />
-  <link rel="canonical" href="{{ .Permalink }}" />
-  <meta property="og:type" content="website" />
-  <meta property="og:title" content="Bolt: Fast by default. Simple by design." />
-  <meta property="og:description" content="Bolt is a fast web framework for the Ring programming language, with an Express.js-like DSL and a Rust-powered HTTP engine." />
-  <meta property="og:url" content="{{ .Permalink }}" />
-  <meta property="og:image" content="{{ "images/logo.png" | absURL }}" />
+  {{ partial "seo.html" . }}
   {{ partial "favicons.html" . }}
   <style>html{background:#0a0f1e;color-scheme:dark}</style>
   <script>if(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: no-preference)").matches){document.documentElement.classList.add("anim");}</script>

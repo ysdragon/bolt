@@ -1,5 +1,6 @@
 ---
 title: "Cookies & Sessions"
+date: 2026-05-19
 weight: 8
 summary: "Cookie management, signed cookies, sessions, and flash messages"
 ---

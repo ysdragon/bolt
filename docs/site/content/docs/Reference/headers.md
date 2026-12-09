@@ -1,5 +1,6 @@
 ---
 title: "Headers"
+date: 2026-05-19
 weight: 7
 summary: "Set response headers and generate ETags"
 ---

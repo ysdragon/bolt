@@ -1,5 +1,6 @@
 ---
 title: "Security"
+date: 2026-05-19
 weight: 14
 summary: "CSRF protection, rate limiting, IP filtering, and TLS"
 ---

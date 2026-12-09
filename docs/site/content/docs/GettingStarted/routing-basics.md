@@ -1,5 +1,6 @@
 ---
 title: "Routing Basics"
+date: 2026-05-19
 weight: 3
 summary: "Learn how to define routes"
 ---

@@ -1,5 +1,6 @@
 ---
 title: "Installation"
+date: 2026-05-19
 weight: 1
 summary: "Install Bolt via Ring Package Manager"
 ---

@@ -1,5 +1,6 @@
 ---
 title: "Validate Class"
+date: 2026-05-19
 weight: 28
 summary: "Input validation for emails, URLs, IPs, UUIDs, strings, and numbers"
 ---

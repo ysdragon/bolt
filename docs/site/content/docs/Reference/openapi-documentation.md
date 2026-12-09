@@ -1,5 +1,6 @@
 ---
 title: "OpenAPI Documentation"
+date: 2026-05-19
 weight: 23
 summary: "Swagger UI, API metadata, custom specs, and auto-generated homepage"
 ---

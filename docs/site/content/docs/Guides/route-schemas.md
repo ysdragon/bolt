@@ -1,5 +1,6 @@
 ---
 title: "Route Schemas"
+date: 2026-12-04
 weight: 21
 summary: "Per-route JSON Schema validation with OpenAPI generation"
 ---

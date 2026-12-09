@@ -1,5 +1,6 @@
 ---
 title: "Route Parameters"
+date: 2026-05-19
 weight: 2
 summary: "URL parameters, route constraints, and query string handling"
 ---

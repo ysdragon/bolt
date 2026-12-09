@@ -1,5 +1,6 @@
 ---
 title: "WebSocket"
+date: 2026-05-19
 weight: 11
 summary: "Real-time WebSocket communication with rooms and broadcasting"
 ---

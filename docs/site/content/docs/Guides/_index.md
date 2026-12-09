@@ -1,5 +1,6 @@
 ---
 title: Guides
+description: "Feature-by-feature Bolt guides with code examples for routing, requests, responses, middleware, uploads, security, WebSockets, and deployment."
 sidebar:
   open: true
 weight: 2

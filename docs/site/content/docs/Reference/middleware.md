@@ -1,5 +1,6 @@
 ---
 title: "Middleware"
+date: 2026-05-19
 weight: 4
 summary: "Before and after request handlers, named middleware"
 ---

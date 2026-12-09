@@ -1,5 +1,6 @@
 ---
 title: "Utility Classes"
+date: 2026-05-19
 weight: 18
 summary: "Hash, Crypto, Validate, Sanitize, Env, and DateTime utilities"
 ---

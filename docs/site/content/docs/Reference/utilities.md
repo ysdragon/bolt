@@ -1,5 +1,6 @@
 ---
 title: "Utilities"
+date: 2026-05-19
 weight: 21
 summary: "UUID generation, timestamps, and URL encoding helpers"
 ---

@@ -1,5 +1,6 @@
 ---
 title: "JSON"
+date: 2026-05-19
 weight: 11
 summary: "Encode, decode, and pretty-print JSON data"
 ---

@@ -1,5 +1,6 @@
 ---
 title: "Caching"
+date: 2026-05-19
 weight: 15
 summary: "In-memory cache and ETag-based HTTP caching"
 ---

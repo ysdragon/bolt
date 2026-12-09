@@ -1,5 +1,6 @@
 ---
 title: "Configuration"
+date: 2026-05-19
 weight: 17
 summary: "Server settings, timeouts, security options, and feature flags"
 ---

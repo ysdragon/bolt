@@ -1,0 +1,56 @@
+{{- $page := . -}}
+{{- $title := "" -}}
+{{- if $page.IsHome -}}
+  {{- $title = "Bolt: Fast by default. Simple by design." -}}
+{{- else -}}
+  {{- $section := $page.CurrentSection -}}
+  {{- $title = $page.Title -}}
+  {{- if and $section (ne $page.Title $section.Title) -}}
+    {{- $title = printf "%s | %s" $title $section.Title -}}
+  {{- end -}}
+  {{- $title = printf "%s | %s" $title $page.Site.Title -}}
+{{- end -}}
+{{- $desc := "" -}}
+{{- if $page.IsHome -}}
+  {{- $desc = $page.Site.Params.description | default "A blazing-fast web framework for the Ring programming language" -}}
+{{- else -}}
+  {{- $desc = $page.Description | default $page.RawSummary | default ($page.Summary | plainify) | default "Bolt documentation" -}}
+  {{- $desc = $desc | plainify | truncate 160 -}}
+{{- end -}}
+<title>{{ $title }}</title>
+<meta name="description" content="{{ $desc }}" />
+{{- if eq $page.Kind "404" }}
+<meta name="robots" content="noindex,follow" />
+{{- else }}
+<meta name="robots" content="index,follow,max-image-preview:large" />
+{{- end }}
+<link rel="canonical" href="{{ $page.Permalink }}" />
+<meta property="og:site_name" content="{{ $page.Site.Title }}" />
+<meta property="og:locale" content="en_US" />
+<meta property="og:type" content="{{ if $page.IsPage }}article{{ else }}website{{ end }}" />
+<meta property="og:title" content="{{ $title }}" />
+<meta property="og:description" content="{{ $desc }}" />
+<meta property="og:url" content="{{ $page.Permalink }}" />
+<meta property="og:image" content="{{ "images/og-cover.png" | absURL }}" />
+<meta property="og:image:type" content="image/png" />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta property="og:image:alt" content="Bolt — fast by default, simple by design" />
+<link rel="alternate" type="application/rss+xml" href="{{ "index.xml" | absURL }}" title="{{ $page.Site.Title }}" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="{{ $title }}" />
+<meta name="twitter:description" content="{{ $desc }}" />
+<meta name="twitter:image" content="{{ "images/og-cover.png" | absURL }}" />
+<meta name="twitter:image:alt" content="Bolt — fast by default, simple by design" />
+{{- if $page.IsPage -}}
+  {{- with $page.CurrentSection }}
+<meta property="article:section" content="{{ .Title }}" />
+  {{- end -}}
+  {{- if not $page.Date.IsZero }}
+<meta property="article:published_time" content="{{ $page.Date.Format "2006-01-02T15:04:05Z07:00" }}" />
+  {{- end -}}
+  {{- if not $page.Lastmod.IsZero }}
+<meta property="article:modified_time" content="{{ $page.Lastmod.Format "2006-01-02T15:04:05Z07:00" }}" />
+  {{- end -}}
+{{- end -}}
+{{ partial "schema.html" (dict "page" $page "desc" $desc) -}}

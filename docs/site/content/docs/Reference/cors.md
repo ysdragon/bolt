@@ -1,5 +1,6 @@
 ---
 title: "CORS"
+date: 2026-05-19
 weight: 18
 summary: "Enable and configure Cross-Origin Resource Sharing"
 ---

@@ -1,5 +1,6 @@
 ---
 title: "Authentication"
+date: 2026-05-19
 weight: 16
 summary: "JWT token creation and verification, Basic Auth encoding and decoding"
 ---

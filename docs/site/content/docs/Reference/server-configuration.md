@@ -1,5 +1,6 @@
 ---
 title: "Server Configuration"
+date: 2026-05-19
 weight: 1
 summary: "Port, host, timeouts, body limits, session and cache capacity, TLS, compression, and logging settings"
 ---

@@ -1,5 +1,6 @@
 ---
 title: "Server Control"
+date: 2026-05-19
 weight: 25
 summary: "Start and stop the server"
 ---

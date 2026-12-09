@@ -1,5 +1,6 @@
 ---
 title: "DateTime Class"
+date: 2026-05-19
 weight: 30
 summary: "Timestamp operations, date formatting, parsing, and arithmetic"
 ---

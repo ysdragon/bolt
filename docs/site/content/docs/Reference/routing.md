@@ -1,5 +1,6 @@
 ---
 title: "Routing"
+date: 2026-05-19
 weight: 2
 summary: "HTTP method routes, static files, error handlers, and custom methods"
 ---

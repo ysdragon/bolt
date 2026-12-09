@@ -1,5 +1,6 @@
 ---
 title: Documentation
+description: "Guides, tutorials, and the complete API reference for the Bolt web framework for Ring."
 sidebar:
   open: true
 ---
