@@ -589,7 +589,9 @@ bolt_func!(bolt_render_file, |p| {
     #[cfg(not(unix))]
     {
         let _ = &dir;
-        env.set_loader(|_name| Ok(None));
+        // minijinja 3 made the loader source type generic, so the
+        // empty loader needs the String type the Unix branch returns.
+        env.set_loader(|_name| Ok(None::<String>));
     }
 
     if let Err(e) = env.add_template(template_name, &template_str) {
