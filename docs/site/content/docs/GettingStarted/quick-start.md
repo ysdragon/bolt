@@ -1,5 +1,6 @@
 ---
 title: "Quick Start"
+date: 2026-05-19
 weight: 2
 summary: "One-line hello world and a real app"
 ---

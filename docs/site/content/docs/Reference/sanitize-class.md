@@ -1,5 +1,6 @@
 ---
 title: "Sanitize Class"
+date: 2026-05-19
 weight: 31
 summary: "HTML and XSS sanitization for user input"
 ---

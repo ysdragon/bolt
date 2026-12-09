@@ -1,5 +1,6 @@
 ---
 title: "Cookies"
+date: 2026-05-19
 weight: 8
 summary: "Get, set, delete, and sign cookies"
 ---

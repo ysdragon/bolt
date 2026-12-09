@@ -1,5 +1,6 @@
 ---
 title: API Reference
+description: "Complete API reference for every Bolt method, class, and parameter, including server configuration, routing, WebSockets, authentication, and security."
 sidebar:
   open: true
 weight: 3

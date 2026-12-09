@@ -1,5 +1,6 @@
 ---
 title: "Route Modifiers"
+date: 2026-05-19
 weight: 3
 summary: "Parameter constraints, descriptions, tags, prefixes, and per-route middleware"
 ---

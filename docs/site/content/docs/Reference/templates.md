@@ -1,5 +1,6 @@
 ---
 title: "Templates"
+date: 2026-05-19
 weight: 12
 summary: "Render inline templates, template strings, and template files with MiniJinja"
 ---

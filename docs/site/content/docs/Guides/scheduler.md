@@ -1,5 +1,6 @@
 ---
 title: "Scheduler"
+date: 2026-12-04
 weight: 22
 summary: "Interval jobs that run Ring handlers on a timer"
 ---

@@ -1,5 +1,6 @@
 ---
 title: "Static Files"
+date: 2026-05-19
 weight: 6
 summary: "Serving static assets like CSS, JavaScript, and images"
 ---

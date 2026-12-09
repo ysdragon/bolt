@@ -1,5 +1,6 @@
 ---
 title: "Server-Sent Events"
+date: 2026-05-19
 weight: 15
 summary: "SSE endpoints for server-push streaming to clients"
 ---

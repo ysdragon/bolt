@@ -1,5 +1,6 @@
 ---
 title: "Error Handling"
+date: 2026-05-19
 weight: 16
 summary: "Global error handlers and custom error responses"
 ---

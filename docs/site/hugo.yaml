@@ -2,6 +2,14 @@ baseURL: https://bolt.ysdragon.com/
 locale: en-us
 title: Bolt
 description: A blazing-fast web framework for Ring
+enableRobotsTXT: true
+enableGitInfo: true
+disableKinds:
+  - taxonomy
+  - term
+
+params:
+  description: "Bolt is a fast web framework for the Ring programming language, with an Express.js-like DSL and a Rust-powered HTTP engine."
 
 caches:
   images:

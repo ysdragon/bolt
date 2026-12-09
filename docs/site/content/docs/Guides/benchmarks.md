@@ -1,5 +1,6 @@
 ---
 title: "Benchmarks"
+date: 2026-05-19
 weight: 0
 summary: "Performance comparison with other frameworks"
 ---

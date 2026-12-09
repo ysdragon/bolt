@@ -1,5 +1,6 @@
 ---
 title: "Response Methods"
+date: 2026-05-19
 weight: 4
 summary: "Text, JSON, file, binary, redirect, and error responses"
 ---

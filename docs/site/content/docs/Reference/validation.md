@@ -1,5 +1,6 @@
 ---
 title: "Validation"
+date: 2026-05-19
 weight: 20
 summary: "JSON Schema validation, parameter validation, and regex matching"
 ---

@@ -1,5 +1,6 @@
 ---
 title: "Your First App"
+date: 2026-05-19
 weight: 2
 summary: "Create a basic Bolt application"
 ---

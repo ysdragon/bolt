@@ -1,5 +1,6 @@
 ---
 title: "Health"
+date: 2026-05-19
 weight: 22
 summary: "Built-in health check endpoint"
 ---

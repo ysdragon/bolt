@@ -1,5 +1,6 @@
 ---
 title: "Response"
+date: 2026-05-19
 weight: 6
 summary: "Send text, JSON, files, binary data, redirects, and error responses"
 ---

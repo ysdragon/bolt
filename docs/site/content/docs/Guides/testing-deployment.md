@@ -1,5 +1,6 @@
 ---
 title: "Testing & Deployment"
+date: 2026-05-19
 weight: 20
 summary: "Testing with curl and production deployment with systemd and nginx"
 ---

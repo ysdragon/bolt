@@ -1,5 +1,6 @@
 ---
 title: "Server-Sent Events"
+date: 2026-05-19
 weight: 12
 summary: "Push real-time updates to clients using SSE"
 ---

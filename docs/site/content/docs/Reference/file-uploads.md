@@ -1,5 +1,6 @@
 ---
 title: "File Uploads"
+date: 2026-05-19
 weight: 10
 summary: "Handle uploaded files, save to disk, and inspect file metadata"
 ---

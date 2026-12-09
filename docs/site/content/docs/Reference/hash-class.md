@@ -1,5 +1,6 @@
 ---
 title: "Hash Class"
+date: 2026-05-19
 weight: 27
 summary: "Secure password hashing with Argon2, bcrypt, and scrypt"
 ---

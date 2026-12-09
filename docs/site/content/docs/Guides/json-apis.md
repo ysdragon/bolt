@@ -1,5 +1,6 @@
 ---
 title: "JSON APIs"
+date: 2026-05-19
 weight: 5
 summary: "Building RESTful APIs with JSON validation"
 ---

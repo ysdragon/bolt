@@ -1,5 +1,6 @@
 ---
 title: "Middleware"
+date: 2026-05-19
 weight: 7
 summary: "Before/after hooks, CORS middleware, and request timing"
 ---

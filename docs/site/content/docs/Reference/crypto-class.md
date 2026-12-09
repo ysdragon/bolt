@@ -1,5 +1,6 @@
 ---
 title: "Crypto Class"
+date: 2026-05-19
 weight: 29
 summary: "AES-256-GCM encryption and HMAC-SHA256 signatures"
 ---

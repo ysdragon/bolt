@@ -1,5 +1,6 @@
 ---
 title: "Sessions"
+date: 2026-05-19
 weight: 9
 summary: "Session storage, flash messages, session management, and secure cookie behavior"
 ---

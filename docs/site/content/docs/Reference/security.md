@@ -1,5 +1,6 @@
 ---
 title: "Security"
+date: 2026-05-19
 weight: 17
 summary: "CSRF protection, SHA-256 hashing, IP whitelisting and blacklisting"
 ---

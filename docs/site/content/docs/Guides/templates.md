@@ -1,5 +1,6 @@
 ---
 title: "Templates"
+date: 2026-05-19
 weight: 10
 summary: "Rendering HTML templates with MiniJinja"
 ---

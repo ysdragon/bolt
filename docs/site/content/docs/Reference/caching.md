@@ -1,5 +1,6 @@
 ---
 title: "Caching"
+date: 2026-05-19
 weight: 13
 summary: "In-memory cache with TTL support for storing and retrieving values"
 ---

@@ -1,5 +1,6 @@
 ---
 title: "Logging"
+date: 2026-05-19
 weight: 24
 summary: "Write log messages at different levels and configure log filtering"
 ---

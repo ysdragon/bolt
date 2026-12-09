@@ -1,5 +1,6 @@
 ---
 title: "Authentication"
+date: 2026-05-19
 weight: 13
 summary: "JWT tokens and Basic Auth for securing routes"
 ---

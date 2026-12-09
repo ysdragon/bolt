@@ -1,5 +1,6 @@
 ---
 title: "Complete Example"
+date: 2026-05-19
 weight: 32
 summary: "Full working Bolt application demonstrating configuration, middleware, routing, and OpenAPI"
 ---

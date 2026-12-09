@@ -1,5 +1,6 @@
 ---
 title: "Rate Limiting"
+date: 2026-05-19
 weight: 19
 summary: "Per-IP and per-route request rate limiting"
 ---

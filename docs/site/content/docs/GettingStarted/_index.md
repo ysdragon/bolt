@@ -1,5 +1,6 @@
 ---
 title: Getting Started
+description: "Install Bolt and build your first Ring web app, from setup and routing basics to a working server."
 sidebar:
   open: true
 weight: 1

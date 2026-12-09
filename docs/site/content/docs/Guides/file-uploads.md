@@ -1,5 +1,6 @@
 ---
 title: "File Uploads"
+date: 2026-05-19
 weight: 9
 summary: "Handling single and multiple file uploads with multipart forms"
 ---

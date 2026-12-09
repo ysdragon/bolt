@@ -1,5 +1,6 @@
 ---
 title: "Env Class"
+date: 2026-05-19
 weight: 26
 summary: "Load and manage environment variables and .env files"
 ---
