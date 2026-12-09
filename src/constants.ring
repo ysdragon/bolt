@@ -8,116 +8,250 @@ $bolt_homepage_template = `<!DOCTYPE html>
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
     <title>{{ name }} v{{ version }}</title>
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 448 512'%3E%3Cpath fill='%23f59e0b' d='M349.4 44.6c5.9-13.7 1.5-29.7-10.6-38.5s-28.6-8-39.9 1.8l-256 224c-10 8.8-13.6 22.9-8.9 35.3S50.7 288 64 288H175.5L98.6 467.4c-5.9 13.7-1.5 29.7 10.6 38.5s28.6 8 39.9-1.8l256-224c10-8.8 13.6-22.9 8.9-35.3s-16.6-20.7-29.9-20.7H272.5L349.4 44.6z'/%3E%3C/svg%3E"/>
+    <meta name="description" content="{{ description }}">
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='64' y2='64' gradientUnits='userSpaceOnUse'%3E%3Cstop stop-color='%2300D2FF'/%3E%3Cstop offset='1' stop-color='%23007BFF'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='29.5' fill='none' stroke='url(%23g)' stroke-width='3'/%3E%3Cg transform='translate(16 16) scale(1.3333)' fill='none' stroke='url(%23g)' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z'/%3E%3C/g%3E%3C/svg%3E">
     <style>
+        :root {
+            --bg: #050810;
+            --surface: #0a0f1e;
+            --text: #f2f7ff;
+            --text-muted: #8b9bb5;
+            --volt: #00d2ff;
+            --volt-deep: #007bff;
+            --spark: #9be8ff;
+            --border: rgba(0, 210, 255, 0.16);
+        }
+
         * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        html, body { min-height: 100%; }
+
         body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
-            color: #e0e0e0;
             min-height: 100vh;
             display: flex;
             flex-direction: column;
             align-items: center;
             justify-content: center;
-            padding: 60px 20px;
+            padding: 56px 20px;
+            overflow-x: hidden;
+            background: var(--bg);
+            color: var(--text);
+            font-family: "Work Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            -webkit-font-smoothing: antialiased;
+            text-rendering: optimizeLegibility;
         }
-        .card {
-            text-align: center;
-            max-width: 600px;
+
+        body::before,
+        body::after {
+            content: "";
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+        }
+
+        body::before {
+            z-index: -2;
+            background:
+                radial-gradient(640px 430px at 50% 34%, rgba(0, 123, 255, 0.32), transparent 70%),
+                radial-gradient(520px 320px at 82% 84%, rgba(0, 210, 255, 0.12), transparent 72%);
+        }
+
+        body::after {
+            z-index: -1;
+            background-image:
+                linear-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+            background-size: 64px 64px;
+            -webkit-mask-image: radial-gradient(ellipse at center, #000 18%, transparent 74%);
+            mask-image: radial-gradient(ellipse at center, #000 18%, transparent 74%);
+        }
+
+        .orbits {
+            position: fixed;
+            inset: 0;
+            z-index: -1;
+            overflow: hidden;
+            pointer-events: none;
+        }
+
+        .orbit {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            border: 1px solid var(--border);
+            border-radius: 50%;
+            transform: translate(-50%, -50%);
+        }
+
+        .orbit-1 { width: 620px; height: 620px; opacity: 0.55; }
+        .orbit-2 { width: 920px; height: 920px; opacity: 0.32; }
+        .orbit-3 { width: 1180px; height: 1180px; opacity: 0.18; }
+
+        .page {
+            position: relative;
             width: 100%;
+            max-width: 680px;
+            text-align: center;
         }
-        .logo svg {
-            width: 80px;
-            height: 80px;
-            fill: #f59e0b;
-            margin-bottom: 16px;
+
+        .logo {
+            display: block;
+            width: 96px;
+            height: 96px;
+            margin: 0 auto 24px;
+            filter: drop-shadow(0 0 32px rgba(0, 210, 255, 0.42));
         }
-        h1 {
-            font-size: 56px;
-            font-weight: 700;
-            background: linear-gradient(90deg, #f59e0b, #fbbf24);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            background-clip: text;
-            margin-bottom: 12px;
-        }
-        .version-badge {
-            display: inline-block;
-            background: rgba(245, 158, 11, 0.15);
-            border: 1px solid rgba(245, 158, 11, 0.3);
-            color: #fbbf24;
-            padding: 6px 20px;
-            border-radius: 20px;
-            font-size: 15px;
+
+        .eyebrow {
+            margin-bottom: 18px;
+            color: var(--text-muted);
+            font-size: 12px;
             font-weight: 600;
-            letter-spacing: 0.5px;
-            margin-bottom: 20px;
+            letter-spacing: 0.18em;
+            text-transform: uppercase;
         }
+
+        h1 {
+            margin-bottom: 14px;
+            color: var(--text);
+            font-size: clamp(3.6rem, 11vw, 5.4rem);
+            font-weight: 700;
+            line-height: 0.92;
+            letter-spacing: -0.045em;
+        }
+
+        .version {
+            display: inline-flex;
+            align-items: center;
+            margin-bottom: 24px;
+            padding: 6px 18px;
+            border: 1px solid rgba(0, 210, 255, 0.28);
+            border-radius: 999px;
+            background: rgba(0, 210, 255, 0.08);
+            color: var(--spark);
+            font-size: 14px;
+            font-weight: 600;
+            letter-spacing: 0.04em;
+        }
+
         .description {
-            color: #94a3b8;
-            font-size: 18px;
-            line-height: 1.6;
-            margin-bottom: 32px;
+            max-width: 540px;
+            margin: 0 auto 32px;
+            color: var(--text-muted);
+            font-size: clamp(1rem, 2.2vw, 1.125rem);
+            line-height: 1.65;
         }
-        .link-btn {
+
+        .button {
             display: inline-flex;
             align-items: center;
             gap: 10px;
-            padding: 14px 32px;
+            padding: 14px 30px;
             border-radius: 12px;
-            font-size: 16px;
-            font-weight: 600;
+            background: linear-gradient(135deg, var(--volt), var(--volt-deep));
+            box-shadow: 0 10px 30px rgba(0, 123, 255, 0.28);
+            color: #021018;
+            font-size: 15px;
+            font-weight: 700;
             text-decoration: none;
-            transition: all 0.2s ease;
+            transition: transform 160ms ease, box-shadow 160ms ease;
         }
-        .link-btn:hover {
+
+        .button:hover {
             transform: translateY(-2px);
-            box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3);
+            box-shadow: 0 16px 38px rgba(0, 123, 255, 0.36);
         }
-        .link-docs {
-            background: linear-gradient(135deg, #3b82f6, #2563eb);
-            color: white;
+
+        .button svg {
+            width: 17px;
+            height: 17px;
+            fill: none;
+            stroke: currentColor;
+            stroke-width: 2;
+            stroke-linecap: round;
+            stroke-linejoin: round;
         }
-        .link-docs svg {
-            width: 18px;
-            height: 18px;
-            fill: currentColor;
+
+        .button:focus-visible,
+        .footer a:focus-visible {
+            outline: 2px solid var(--volt);
+            outline-offset: 3px;
+            border-radius: 6px;
         }
+
         .footer {
-            margin-top: 48px;
+            margin-top: 52px;
             color: #64748b;
-            font-size: 14px;
+            font-size: 13px;
+            line-height: 1.7;
+            text-align: center;
         }
+
+        .footer p + p { margin-top: 4px; }
+
         .footer a {
-            color: #94a3b8;
+            color: var(--spark);
             text-decoration: none;
-            transition: color 0.2s ease;
+            border-bottom: 1px solid transparent;
+            transition: color 160ms ease, border-color 160ms ease;
         }
+
         .footer a:hover {
-            color: #f59e0b;
+            color: var(--volt);
+            border-bottom-color: currentColor;
         }
-        .footer svg {
-            width: 14px;
-            height: 14px;
-            fill: currentColor;
-            vertical-align: middle;
+
+        @media (max-width: 640px) {
+            body { padding: 40px 18px; }
+            .logo { width: 80px; height: 80px; margin-bottom: 20px; }
+            .orbit-1 { width: 440px; height: 440px; }
+            .orbit-2 { width: 700px; height: 700px; }
+            .footer { margin-top: 40px; }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .button,
+            .footer a { transition: none; }
+            .button:hover { transform: none; }
         }
     </style>
 </head>
 <body>
-    <div class="card">
-        <div class="logo"><svg viewBox="0 0 448 512" xmlns="http://www.w3.org/2000/svg"><path d="M349.4 44.6c5.9-13.7 1.5-29.7-10.6-38.5s-28.6-8-39.9 1.8l-256 224c-10 8.8-13.6 22.9-8.9 35.3S50.7 288 64 288H175.5L98.6 467.4c-5.9 13.7-1.5 29.7 10.6 38.5s28.6 8 39.9-1.8l256-224c10-8.8 13.6-22.9 8.9-35.3s-16.6-20.7-29.9-20.7H272.5L349.4 44.6z"/></svg></div>
+    <div class="orbits" aria-hidden="true">
+        <span class="orbit orbit-1"></span>
+        <span class="orbit orbit-2"></span>
+        <span class="orbit orbit-3"></span>
+    </div>
+
+    <main class="page">
+        <svg class="logo" viewBox="0 0 64 64" role="img" aria-label="{{ name }} logo" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+                <linearGradient id="bolt-grad" gradientUnits="userSpaceOnUse" x1="4" y1="4" x2="60" y2="60">
+                    <stop offset="0" stop-color="#00D2FF"/>
+                    <stop offset="1" stop-color="#007BFF"/>
+                </linearGradient>
+            </defs>
+            <circle cx="32" cy="32" r="29.5" fill="none" stroke="url(#bolt-grad)" stroke-width="3"/>
+            <g transform="translate(16 16) scale(1.3333)" fill="none" stroke="url(#bolt-grad)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>
+            </g>
+        </svg>
+
+        <p class="eyebrow">Ring web framework</p>
         <h1>{{ name }}</h1>
-        <div class="version-badge">v{{ version }}</div>
+        <div class="version">v{{ version }}</div>
         <p class="description">{{ description }}</p>
+
 {% if has_docs %}
-        <a href="/docs" class="link-btn link-docs"><svg viewBox="0 0 448 512" xmlns="http://www.w3.org/2000/svg"><path d="M96 0C43 0 0 43 0 96L0 416c0 53 43 96 96 96l288 0 32 0c17.7 0 32-14.3 32-32s-14.3-32-32-32l0-64c17.7 0 32-14.3 32-32l0-320c0-17.7-14.3-32-32-32L384 0 96 0zm0 384l256 0 0 64L96 448c-17.7 0-32-14.3-32-32s14.3-32 32-32zm32-240c0-8.8 7.2-16 16-16l192 0c8.8 0 16 7.2 16 16s-7.2 16-16 16l-192 0c-8.8 0-16-7.2-16-16zm16 48l192 0c8.8 0 16 7.2 16 16s-7.2 16-16 16l-192 0c-8.8 0-16-7.2-16-16s7.2-16 16-16z"/></svg> API Documentation</a>
+        <a class="button" href="/docs">API Documentation<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
 {% endif %}
-    </div>
-    <div class="footer">
-        <p>Built with <a href="https://github.com/ysdragon/bolt"><svg viewBox="0 0 448 512" xmlns="http://www.w3.org/2000/svg"><path d="M349.4 44.6c5.9-13.7 1.5-29.7-10.6-38.5s-28.6-8-39.9 1.8l-256 224c-10 8.8-13.6 22.9-8.9 35.3S50.7 288 64 288H175.5L98.6 467.4c-5.9 13.7-1.5 29.7 10.6 38.5s28.6 8 39.9-1.8l256-224c10-8.8 13.6-22.9 8.9-35.3s-16.6-20.7-29.9-20.7H272.5L349.4 44.6z"/></svg> {{ name }}</a> by <a href="https://github.com/ysdragon"><svg viewBox="0 0 496 512" xmlns="http://www.w3.org/2000/svg"><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8z"/></svg> {{ developer }}</a></p>
-    </div>
+    </main>
+
+    <footer class="footer">
+        <p>Built with <a href="https://github.com/ysdragon/bolt">{{ name }}</a> by <a href="https://github.com/{{ developer }}">{{ developer }}</a></p>
+        <p>© 2026 Youssef Saeed ({{ developer }}). All rights reserved.</p>
+    </footer>
 </body>
 </html>`
