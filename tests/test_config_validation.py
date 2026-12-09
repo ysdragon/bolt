@@ -41,15 +41,21 @@ done
 '''
     env = os.environ.copy()
     # Derive the Ring lib dir from the RING env
-    # var (same convention as build.rs) instead of hardcoding ~/ring,
-    # and keep any LD_LIBRARY_PATH the harness already set.
+    # var (same convention as build.rs) instead of hardcoding ~/ring.
+    # The harness's LD_LIBRARY_PATH comes first: in CI it points at
+    # the freshly built engine, which must win over the committed
+    # prebuilt in lib/linux/amd64. That prebuilt is only refreshed
+    # manually and lags the source, so an older engine would accept
+    # configs the current source rejects. The prebuilt and Ring lib
+    # dirs stay as fallbacks for local runs without a fresh build.
     ring_home = os.environ.get("RING", os.path.expanduser("~/ring"))
-    lib_dirs = [
+    lib_dirs = []
+    if env.get("LD_LIBRARY_PATH"):
+        lib_dirs.append(env["LD_LIBRARY_PATH"])
+    lib_dirs += [
         os.path.join(BOLT_ROOT, "lib", "linux", "amd64"),
         os.path.join(ring_home, "lib"),
     ]
-    if env.get("LD_LIBRARY_PATH"):
-        lib_dirs.append(env["LD_LIBRARY_PATH"])
     env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs)
     script_path = tmp_path / "invalid_config.ring"
     script_path.write_text(script)
