@@ -48,7 +48,7 @@ jobs:
           -v ${{ github.workspace }}:/workspace \
           -v ${{ github.workspace }}/cargo-cache:/root/.cargo \
           -w /workspace \
-          alpine:3.23 sh -c '
+          alpine:3.25 sh -c '
             apk add --no-cache cmake make gcc g++ musl-dev fontconfig-dev rust cargo curl python3 clang clang-dev ninja git gn linux-headers
             cd ring/language
             cmake . -DCMAKE_BUILD_TYPE=Release -GNinja
