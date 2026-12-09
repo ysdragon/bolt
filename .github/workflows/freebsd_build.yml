@@ -7,6 +7,9 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ${{ matrix.arch == 'amd64' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
@@ -21,14 +24,14 @@ jobs:
         #   vm_arch: aarch64
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Clean lib directory
       run: rm -rf lib
 
     - name: Build in FreeBSD VM
       id: freebsd_build
-      uses: vmactions/freebsd-vm@v1
+      uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
       with:
         release: ${{ matrix.release }}
         arch: ${{ matrix.vm_arch }}
@@ -66,7 +69,7 @@ jobs:
           cp src/rust_src/target/release/libring_bolt.so lib/freebsd/${{ matrix.arch }}/
 
     - name: Upload artifacts
-      uses: actions/upload-artifact@v6
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ring-bolt-freebsd-${{ matrix.arch }}
         path: lib/freebsd/${{ matrix.arch }}/libring_bolt.so
