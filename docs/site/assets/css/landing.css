@@ -1027,9 +1027,10 @@ body.landing svg.ic {
   font-weight: 700;
 }
 .ctabox p {
-  max-width: 520px;
+  max-width: 620px;
   margin: 0 auto 28px;
   color: var(--text);
+  text-wrap: balance;
 }
 .ctabox-install {
   margin-top: 20px;
