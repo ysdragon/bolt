@@ -1,4 +1,4 @@
-baseURL: https://ysdragon.github.io/bolt/
+baseURL: https://bolt.ysdragon.com/
 locale: en-us
 title: Bolt
 description: A blazing-fast web framework for Ring
