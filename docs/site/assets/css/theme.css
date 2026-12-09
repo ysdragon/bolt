@@ -1129,6 +1129,23 @@ h4:hover .heading-anchor,
     color: var(--text-mut);
 }
 
+.footer-copyright {
+    margin: 0.15rem 0 0;
+    font-size: 0.82rem;
+    color: var(--text-mut);
+}
+
+.footer-copyright a {
+    color: var(--link);
+    text-decoration: none;
+    border-bottom: 1px solid transparent;
+}
+
+.footer-copyright a:hover {
+    color: var(--link-hover);
+    border-bottom-color: currentColor;
+}
+
 /* Search dialog */
 
 .search-overlay {

@@ -1142,11 +1142,22 @@ body.landing .ctabox p {
 .footer-inner {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 12px 24px;
   justify-content: space-between;
   padding: 32px clamp(20px, 4vw, 48px);
   color: var(--text-mut);
   font-size: 13.5px;
+}
+
+.landing-footer .footer-copyright a {
+  color: var(--spark);
+  text-decoration: none;
+  border-bottom: 1px solid rgba(0, 210, 255, 0.35);
+}
+
+.landing-footer .footer-copyright a:hover {
+  color: var(--volt);
+  border-bottom-color: var(--volt);
 }
 
 /* Scroll reveals and bar growth. The anim class is set before paint only
