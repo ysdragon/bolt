@@ -27,14 +27,14 @@ ok
 ```
 
 ### hash.bcrypt(cPassword)
-Hash a password using bcrypt.
+Hash a password using bcrypt. Passwords must be at most 71 bytes: the bcrypt key material is 72 bytes including the terminating NUL byte, so a password of 72 bytes or more raises an error instead of being truncated.
 
 ```ring
 hashed = hash.bcrypt("mypassword")
 ```
 
 ### hash.verifyBcrypt(cPassword, cHash)
-Verify a password against a bcrypt hash.
+Verify a password against a bcrypt hash. A password of 72 bytes or more never verifies, matching the hashing limit above.
 
 ```ring
 if hash.verifyBcrypt("mypassword", storedHash)

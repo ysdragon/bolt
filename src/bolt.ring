@@ -14,6 +14,10 @@ $bolt_handler_counter = 0
 $bolt_route_prefix = ""
 $bolt_cookie_secret = ""
 $bolt_last_route = ""
+$bolt_last_route_method = ""
+$bolt_last_route_path = ""
+$bolt_last_route_handler = ""
+$bolt_last_route_is_app = 0
 
 /// @class Bolt
 /// @brief Main HTTP server class for the Bolt framework.
@@ -153,20 +157,35 @@ class Bolt {
         // Apply route prefix if set
         cFullPath = $bolt_route_prefix + cPath
 
-        // Register route with Rust
-        aRoutes + [
-            :method = cMethod,
-            :path = cFullPath,
-            :handlerName = cHandlerName
-        ]
-        bolt_route(pHandle, cMethod, cFullPath, cHandlerName)
+        // Register route with Rust first: only a successful
+        // registration is recorded and becomes the target of
+        // the route modifiers below. A failed registration
+        // raises and leaves the tracking untouched.
+        nRouteOk = bolt_route(pHandle, cMethod, cFullPath, cHandlerName)
+        if (!isNull(nRouteOk) && nRouteOk = 1) {
+            aRoutes + [
+                :method = cMethod,
+                :path = cFullPath,
+                :handlerName = cHandlerName
+            ]
 
-        // Store last route for .where() chaining
-        $bolt_last_route = cHandlerName
+            // Store last route for .where() chaining
+            $bolt_last_route = cHandlerName
+            $bolt_last_route_method = cMethod
+            $bolt_last_route_path = cFullPath
+            $bolt_last_route_handler = cHandlerName
+            $bolt_last_route_is_app = 1
+        }
         return self
     }
 
     /// @brief Adds a before middleware to the last registered route.
+    /// @details After a WebSocket route, targets that route only,
+    ///          matched by its path as well as its message handler,
+    ///          so sharing a message handler across routes does not
+    ///          spread the middleware to the earlier routes. After a
+    ///          static mount, an SSE endpoint, or the docs entry,
+    ///          there is no target left, so the call is skipped.
     /// @param cMiddlewareName Name of the middleware handler.
     /// @return Self for chaining.
     /// @code
@@ -175,12 +194,22 @@ class Bolt {
     /// @endcode
     func before(cMiddlewareName) {
         if (!isNull($bolt_last_route)) {
-            bolt_route_before(pHandle, $bolt_last_route, cMiddlewareName)
+            if ($bolt_last_route_is_app = 0 && $bolt_last_route_path != "") {
+                bolt_ws_route_before(pHandle, $bolt_last_route, cMiddlewareName, $bolt_last_route_path)
+            else
+                bolt_route_before(pHandle, $bolt_last_route, cMiddlewareName)
+            }
         }
         return self
     }
 
     /// @brief Adds an after middleware to the last registered route.
+    /// @details After a WebSocket route, targets that route only,
+    ///          matched by its path as well as its message handler,
+    ///          so sharing a message handler across routes does not
+    ///          spread the middleware to the earlier routes. After a
+    ///          static mount, an SSE endpoint, or the docs entry,
+    ///          there is no target left, so the call is skipped.
     /// @param cMiddlewareName Name of the middleware handler.
     /// @return Self for chaining.
     /// @code
@@ -189,12 +218,20 @@ class Bolt {
     /// @endcode
     func after(cMiddlewareName) {
         if (!isNull($bolt_last_route)) {
-            bolt_route_after(pHandle, $bolt_last_route, cMiddlewareName)
+            if ($bolt_last_route_is_app = 0 && $bolt_last_route_path != "") {
+                bolt_ws_route_after(pHandle, $bolt_last_route, cMiddlewareName, $bolt_last_route_path)
+            else
+                bolt_route_after(pHandle, $bolt_last_route, cMiddlewareName)
+            }
         }
         return self
     }
 
     /// @brief Adds rate limiting to the last registered route.
+    /// @details Applies to the last registered HTTP app route
+    ///          only. After a static mount, an SSE endpoint, a
+    ///          WebSocket route, or the docs entry, there is no
+    ///          HTTP route to limit, so the call is skipped.
     /// @param nMax Maximum number of requests allowed.
     /// @param nWindow Time window in seconds.
     /// @return Self for chaining.
@@ -203,13 +240,17 @@ class Bolt {
     /// routeRateLimit(100, 60)
     /// @endcode
     func routeRateLimit(nMax, nWindow) {
-        if (!isNull($bolt_last_route)) {
+        if ($bolt_last_route_is_app = 1 && !isNull($bolt_last_route)) {
             bolt_route_rate_limit(pHandle, $bolt_last_route, nMax, nWindow)
         }
         return self
     }
 
     /// @brief Adds a regex constraint to a route parameter.
+    /// @details Applies to the last registered HTTP app route
+    ///          only. After a static mount, an SSE endpoint, a
+    ///          WebSocket route, or the docs entry, there is no
+    ///          HTTP route to constrain, so the call is skipped.
     /// @param cParamName Name of the route parameter.
     /// @param cPattern Regex pattern to match.
     /// @return Self for chaining.
@@ -218,7 +259,7 @@ class Bolt {
     /// where("id", "[0-9]+")
     /// @endcode
     func where(cParamName, cPattern) {
-        if (!isNull($bolt_last_route)) {
+        if ($bolt_last_route_is_app = 1 && !isNull($bolt_last_route)) {
             bolt_add_constraint(pHandle, $bolt_last_route, cParamName, cPattern)
         }
         return self
@@ -246,9 +287,8 @@ class Bolt {
     /// describe("Get all users")
     /// @endcode
     func describe(cDescription) {
-        if (!isNull($bolt_last_route) && len(aRoutes) > 0) {
-            aLastRoute = aRoutes[len(aRoutes)]
-            bolt_route_describe(pHandle, aLastRoute[:method], aLastRoute[:path], cDescription)
+        if ($bolt_last_route_is_app = 1 && $bolt_last_route_handler = $bolt_last_route) {
+            bolt_route_describe(pHandle, $bolt_last_route_method, $bolt_last_route_path, cDescription)
         }
         return self
     }
@@ -261,9 +301,67 @@ class Bolt {
     /// tag("Users")
     /// @endcode
     func tag(cTag) {
-        if (!isNull($bolt_last_route) && len(aRoutes) > 0) {
-            aLastRoute = aRoutes[len(aRoutes)]
-            bolt_route_tag(pHandle, aLastRoute[:method], aLastRoute[:path], cTag)
+        if ($bolt_last_route_is_app = 1 && $bolt_last_route_handler = $bolt_last_route) {
+            bolt_route_tag(pHandle, $bolt_last_route_method, $bolt_last_route_path, cTag)
+        }
+        return self
+    }
+
+    /// @brief Sets a JSON Schema for the last registered route's request body.
+    /// @details Requests with a body that fails the schema get a 400
+    ///          JSON response with error details and the handler does
+    ///          not run. The schema also appears in the generated
+    ///          OpenAPI document. Raises an error when the schema is
+    ///          not valid JSON or not a valid JSON Schema.
+    /// @param cJson JSON Schema as a JSON string.
+    /// @return Self for chaining.
+    /// @code
+    /// @post("/users", func { ... })
+    /// schema('{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}}}')
+    /// @endcode
+    func schema(cJson) {
+        if ($bolt_last_route_is_app = 1 && $bolt_last_route_handler = $bolt_last_route) {
+            bolt_route_body_schema(pHandle, $bolt_last_route_method, $bolt_last_route_path, cJson)
+        }
+        return self
+    }
+
+    /// @brief Sets a JSON Schema for the last registered route's path and query params.
+    /// @details Path params and query params are merged into one object
+    ///          with string values and checked against the schema.
+    ///          Requests that fail get a 400 JSON response with error
+    ///          details and the handler does not run. The schema also
+    ///          feeds the generated OpenAPI document. Raises an error
+    ///          when the schema is not valid JSON or not a valid
+    ///          JSON Schema.
+    /// @param cJson JSON Schema (object) as a JSON string.
+    /// @return Self for chaining.
+    /// @code
+    /// @get("/users/:id", func { ... })
+    /// schemaParams('{"type":"object","properties":{"id":{"type":"string","pattern":"^[0-9]+$"},"verbose":{"type":"string","enum":["0","1"]}}}')
+    /// @endcode
+    func schemaParams(cJson) {
+        if ($bolt_last_route_is_app = 1 && $bolt_last_route_handler = $bolt_last_route) {
+            bolt_route_params_schema(pHandle, $bolt_last_route_method, $bolt_last_route_path, cJson)
+        }
+        return self
+    }
+
+    /// @brief Declares a response JSON Schema for the last registered route.
+    /// @details Used by the generated OpenAPI document only; responses
+    ///          are not checked against it at runtime. Raises an error
+    ///          when the schema is not valid JSON or not a valid
+    ///          JSON Schema.
+    /// @param nStatus HTTP status code the schema describes.
+    /// @param cJson JSON Schema as a JSON string.
+    /// @return Self for chaining.
+    /// @code
+    /// @post("/users", func { ... })
+    /// schemaResponse(201, '{"type":"object","properties":{"id":{"type":"integer"}}}')
+    /// @endcode
+    func schemaResponse(nStatus, cJson) {
+        if ($bolt_last_route_is_app = 1 && $bolt_last_route_handler = $bolt_last_route) {
+            bolt_route_response_schema(pHandle, $bolt_last_route_method, $bolt_last_route_path, nStatus, cJson)
         }
         return self
     }
@@ -315,7 +413,22 @@ class Bolt {
     /// @param cUrlPath URL path prefix (e.g., "/static").
     /// @param cDirPath Directory path to serve files from.
     func @static(cUrlPath, cDirPath) {
-        bolt_static(pHandle, cUrlPath, cDirPath)
+        // Only a successful registration clears the target. A
+        // failed registration leaves the previous route untouched,
+        // the same rule addRoute() applies to route registration.
+        nStaticOk = bolt_static(pHandle, cUrlPath, cDirPath)
+        if (!isNull(nStaticOk) && nStaticOk = 1) {
+            // A static mount is not an HTTP app route, so it must
+            // not leave a route modifier pointing at the previous
+            // HTTP route. Clear the whole target: the other modifier
+            // families read the handler name directly and have no
+            // app-route check of their own.
+            $bolt_last_route = ""
+            $bolt_last_route_method = ""
+            $bolt_last_route_path = ""
+            $bolt_last_route_handler = ""
+            $bolt_last_route_is_app = 0
+        }
     }
 
     // ========================================
@@ -408,8 +521,33 @@ class Bolt {
             }
         }
 
-        bolt_ws_route(pHandle, cPath, cConnect, cMessage, cDisconnect)
-        if cMessage != "" { $bolt_last_route = cMessage }
+        // Only a successful registration retargets or clears the
+        // target. A failed registration leaves the previous route
+        // untouched, the same rule addRoute() applies to route
+        // registration.
+        nWsOk = bolt_ws_route(pHandle, cPath, cConnect, cMessage, cDisconnect)
+        if (!isNull(nWsOk) && nWsOk = 1) {
+            // A WebSocket registration is not an HTTP app route, so
+            // the schema family must not point at the previous HTTP
+            // route. The message handler stays the target for
+            // before() and after(), which the server also runs for
+            // WebSocket events, and the route path is kept with it so
+            // before() and after() attach to this route only when the
+            // message handler is shared. With no message handler there
+            // is no target left, so the previous route is cleared instead.
+            $bolt_last_route_is_app = 0
+            if cMessage != "" {
+                $bolt_last_route = cMessage
+                $bolt_last_route_method = ""
+                $bolt_last_route_path = cPath
+                $bolt_last_route_handler = cMessage
+            else
+                $bolt_last_route = ""
+                $bolt_last_route_method = ""
+                $bolt_last_route_path = ""
+                $bolt_last_route_handler = ""
+            }
+        }
         return self
     }
 
@@ -665,25 +803,32 @@ class Bolt {
         return bolt_req_cookie(pHandle, cName)
     }
 
-    /// @brief Sets a cookie with default path ("/").
+    /// @brief Sets a cookie with secure defaults: Path=/; HttpOnly; SameSite=Lax.
+    /// @details HttpOnly means JavaScript cannot read the cookie. Use
+    ///          setCookieEx() with custom options when a JS-readable
+    ///          cookie is required.
     /// @param cName Cookie name.
     /// @param cValue Cookie value.
     func setCookie(cName, cValue) {
-        bolt_set_cookie(pHandle, cName, cValue, "Path=/")
+        bolt_set_cookie(pHandle, cName, cValue, "Path=/; HttpOnly; SameSite=Lax", 0)
     }
 
     /// @brief Sets a cookie with custom options.
+    /// @details The options are used exactly as written: the
+    ///          automatic Secure flag (under TLS or
+    ///          forceSecureCookies()) is not added, so include
+    ///          "Secure" in the options when the cookie needs it.
     /// @param cName Cookie name.
     /// @param cValue Cookie value.
     /// @param cOptions Cookie options string (e.g., "Path=/; Max-Age=3600").
     func setCookieEx(cName, cValue, cOptions) {
-        bolt_set_cookie(pHandle, cName, cValue, cOptions)
+        bolt_set_cookie(pHandle, cName, cValue, cOptions, 1)
     }
 
     /// @brief Deletes a cookie by name.
     /// @param cName Cookie name to delete.
     func deleteCookie(cName) {
-        bolt_set_cookie(pHandle, cName, "", "Path=/; Max-Age=0")
+        bolt_set_cookie(pHandle, cName, "", "Path=/; HttpOnly; SameSite=Lax; Max-Age=0", 0)
     }
 
     // ========================================
@@ -893,10 +1038,14 @@ class Bolt {
     // ========================================
 
     /// @brief Sets a response header.
+    /// @details An invalid name or value answers 400 and returns 0;
+    ///          that rejection cannot be replaced by a later
+    ///          response in the same handler.
     /// @param cName Header name.
     /// @param cValue Header value.
+    /// @return 1 when the header was accepted, 0 when it was rejected.
     func setHeader(cName, cValue) {
-        bolt_set_header(pHandle, cName, cValue)
+        return bolt_set_header(pHandle, cName, cValue)
     }
 
     // ========================================
@@ -957,12 +1106,20 @@ class Bolt {
     }
 
     /// @brief Creates a JSON true boolean value.
+    /// @details The returned sentinel string is a per-process SECRET:
+    ///          any string equal to it encodes as JSON `true`. Never
+    ///          log it or send it to clients, or they can forge
+    ///          booleans in encoded output.
     /// @return JSON true sentinel (encodes as `true` in JSON).
     func jsonTrue() {
         return bolt_json_true()
     }
 
     /// @brief Creates a JSON false boolean value.
+    /// @details The returned sentinel string is a per-process SECRET:
+    ///          any string equal to it encodes as JSON `false`. Never
+    ///          log it or send it to clients, or they can forge
+    ///          booleans in encoded output.
     /// @return JSON false sentinel (encodes as `false` in JSON).
     func jsonFalse() {
         return bolt_json_false()
@@ -1044,8 +1201,11 @@ class Bolt {
     // Server Configuration
     // ========================================
 
-    /// @brief Sets the request timeout in milliseconds.
-    /// @param nMs Timeout in milliseconds.
+    /// @brief Sets the request handler deadline in milliseconds.
+    /// @details Requests exceeding the deadline get a 504. Actix's
+    ///          request-read timeout follows this value but is capped
+    ///          at 60 seconds, so slow clients cannot pin workers.
+    /// @param nMs Timeout in milliseconds (positive, at most 1 year).
     func setTimeout(nMs) {
         bolt_set_timeout(pHandle, nMs)
     }
@@ -1061,38 +1221,47 @@ class Bolt {
         bolt_force_secure_cookies(pHandle, 1)
     }
 
+    /// @brief Use UUIDv4 request IDs (globally unique across processes and
+    ///        restarts) instead of the default process-tagged counter. Call
+    ///        before listen; the default (12-hex process tag + counter hex)
+    ///        is already unique across restarts/instances and monotonic,
+    ///        which is all log correlation needs.
+    func requestIdUuid() {
+        bolt_request_id_uuid(pHandle, 1)
+    }
+
     /// @brief Sets the maximum number of multipart form fields.
-    /// @param nMaxFields Maximum number of fields (default: 1000).
+    /// @param nMaxFields Maximum number of fields (default: 1000). 0–4294967295; out-of-range raises.
     func setMultipartFieldCountLimit(nMaxFields) {
         bolt_set_multipart_field_count_limit(pHandle, nMaxFields)
     }
 
     /// @brief Sets the maximum size per multipart form field.
-    /// @param nBytes Maximum field size in bytes (default: 10MB).
+    /// @param nBytes Maximum field size in bytes (default: 10MB). 0–4294967295; out-of-range raises.
     func setMultipartFieldSizeLimit(nBytes) {
         bolt_set_multipart_field_size_limit(pHandle, nBytes)
     }
 
     /// @brief Sets the maximum number of session entries.
-    /// @param nMaxEntries Maximum session count.
+    /// @param nMaxEntries Maximum session count. 0–4294967295; out-of-range raises.
     func setSessionCapacity(nMaxEntries) {
         bolt_set_session_capacity(pHandle, nMaxEntries)
     }
 
     /// @brief Sets the session time-to-live.
-    /// @param nSeconds Session TTL in seconds.
+    /// @param nSeconds Session TTL in seconds. 0–4294967295; out-of-range raises.
     func setSessionTTL(nSeconds) {
         bolt_set_session_ttl(pHandle, nSeconds)
     }
 
     /// @brief Sets the maximum number of cache entries.
-    /// @param nCapacity Maximum cache count.
+    /// @param nCapacity Maximum cache count. 0–4294967295; out-of-range raises.
     func setCacheCapacity(nCapacity) {
         bolt_set_cache_capacity(pHandle, nCapacity)
     }
 
     /// @brief Sets the cache time-to-live.
-    /// @param nSeconds Cache TTL in seconds.
+    /// @param nSeconds Cache TTL in seconds. 0–4294967295; out-of-range raises.
     func setCacheTTL(nSeconds) {
         bolt_set_cache_ttl(pHandle, nSeconds)
     }
@@ -1116,13 +1285,13 @@ class Bolt {
     }
 
     /// @brief Sets the maximum number of concurrent WebSocket connections.
-    /// @param nMax Maximum total connections (default: 1000).
+    /// @param nMax Maximum total connections (default: 1000). 0–4294967295; out-of-range raises.
     func setWsMaxConnections(nMax) {
         bolt_ws_max_connections(pHandle, nMax)
     }
 
-    /// @brief Sets the maximum WebSocket connections per client IP.
-    /// @param nMax Maximum connections per IP (default: 10).
+    /// @brief Sets the maximum WebSocket connections per IP (IPv6 clients are aggregated by /64).
+    /// @param nMax Maximum connections per IP (default: 10). 0–4294967295; out-of-range raises.
     func setWsMaxPerIp(nMax) {
         bolt_ws_max_per_ip(pHandle, nMax)
     }
@@ -1144,7 +1313,7 @@ class Bolt {
     // ========================================
 
     /// @brief Enables CSRF protection with a secret key. Must be called before defining routes.
-    /// @param cSecret HMAC secret key used to sign CSRF tokens.
+    /// @param cSecret HMAC secret key used to sign CSRF tokens (at least 32 bytes).
     func enableCsrf(cSecret) {
         bolt_enable_csrf(pHandle, cSecret)
     }
@@ -1154,6 +1323,77 @@ class Bolt {
     /// or _csrf form field.
     func csrfAutoVerify() {
         bolt_csrf_auto_verify(pHandle)
+    }
+
+    // ========================================
+    // Scheduled Jobs
+    // ========================================
+
+    /// @brief Runs a handler every N seconds.
+    /// @details The handler runs on the server VM thread, so a long
+    ///          job delays request handling the same way a long
+    ///          request handler does. The first run happens after
+    ///          one full interval. Handler errors are recorded and
+    ///          never stop the server.
+    /// @param nSeconds Interval in seconds (positive integer).
+    /// @param fHandler Function or handler name string.
+    /// @return Job id number.
+    /// @code
+    /// every(60, func { $bolt.log("tick") })
+    /// @endcode
+    func every(nSeconds, fHandler) {
+        if (isString(fHandler)) {
+            cHandlerName = fHandler
+        else
+            $bolt_handler_counter++
+            cHandlerName = "bolt_job_" + $bolt_handler_counter
+        }
+        return bolt_cron_every(pHandle, nSeconds, cHandlerName)
+    }
+
+    /// @brief Runs a named handler every N seconds.
+    /// @details Registering the same name again replaces the old
+    ///          job. The handler runs on the server VM thread, so
+    ///          a long job delays request handling the same way a
+    ///          long request handler does. The first run happens
+    ///          after one full interval. Handler errors are
+    ///          recorded and never stop the server.
+    /// @param cName Job name.
+    /// @param nSeconds Interval in seconds (positive integer).
+    /// @param fHandler Function or handler name string.
+    /// @return Job id number.
+    /// @code
+    /// cron("cleanup", 300, func { $bolt.log("cleaning") })
+    /// @endcode
+    func cron(cName, nSeconds, fHandler) {
+        if (isString(fHandler)) {
+            cHandlerName = fHandler
+        else
+            $bolt_handler_counter++
+            cHandlerName = "bolt_job_" + $bolt_handler_counter
+        }
+        return bolt_cron_named(pHandle, cName, nSeconds, cHandlerName)
+    }
+
+    /// @brief Cancels a scheduled job by id.
+    /// @param nId Job id returned by every() or cron().
+    /// @return 1 if the job was cancelled, else 0.
+    func cancelJob(nId) {
+        return bolt_cron_cancel(pHandle, nId)
+    }
+
+    /// @brief Removes a scheduled job by name.
+    /// @param cName Job name given to cron().
+    /// @return 1 if the job was removed, else 0.
+    func removeJob(cName) {
+        return bolt_cron_remove(pHandle, cName)
+    }
+
+    /// @brief Lists all scheduled jobs.
+    /// @return List of job lists, each with :id, :name, :interval,
+    ///         :runs and :lastError entries.
+    func listJobs() {
+        return bolt_cron_list(pHandle)
     }
 
     // ========================================
@@ -1223,7 +1463,22 @@ class Bolt {
     /// @brief Registers a Server-Sent Events (SSE) endpoint.
     /// @param cPath URL path for the SSE endpoint.
     func @sse(cPath) {
-        bolt_sse_route(pHandle, cPath, "")
+        // Only a successful registration clears the target. A
+        // failed registration leaves the previous route untouched,
+        // the same rule addRoute() applies to route registration.
+        nSseOk = bolt_sse_route(pHandle, cPath, "")
+        if (!isNull(nSseOk) && nSseOk = 1) {
+            // An SSE registration is not an HTTP app route, so it
+            // must not leave a route modifier pointing at the
+            // previous HTTP route. Clear the whole target: the other
+            // modifier families read the handler name directly and
+            // have no app-route check of their own.
+            $bolt_last_route = ""
+            $bolt_last_route_method = ""
+            $bolt_last_route_path = ""
+            $bolt_last_route_handler = ""
+            $bolt_last_route_is_app = 0
+        }
     }
 
     /// @brief Broadcasts data to all SSE clients on a path.
@@ -1304,6 +1559,9 @@ class Bolt {
     // ========================================
 
     /// @brief Enables the auto-generated OpenAPI spec and /docs endpoint.
+    /// @details The /docs endpoints honor the IP whitelist/blacklist.
+    ///          When both lists are empty (the default), every client
+    ///          is allowed; configure the lists to restrict access.
     func enableDocs() {
         for aRoute in aRoutes {
             if (aRoute[:path] = "/docs") {
@@ -1316,6 +1574,16 @@ class Bolt {
             :path = "/docs",
             :handlerName = "bolt_openapi_docs"
         ]
+        // The docs entry is generated, not an application
+        // route, so it must never become a modifier target.
+        // Clear the whole target: the other modifier families
+        // read the handler name directly and have no app-route
+        // check of their own.
+        $bolt_last_route = ""
+        $bolt_last_route_method = ""
+        $bolt_last_route_path = ""
+        $bolt_last_route_handler = ""
+        $bolt_last_route_is_app = 0
         return self
     }
 
@@ -1328,6 +1596,9 @@ class Bolt {
     }
 
     /// @brief Sets a custom OpenAPI spec JSON.
+    /// @details The spec must be valid JSON (invalid input raises) and
+    ///          at most 1 MiB. `servers`, `externalDocs` and external
+    ///          `$ref` URLs are stripped before serving.
     /// @param cSpecJson OpenAPI spec as JSON string.
     func setOpenApiSpec(cSpecJson) {
         bolt_openapi_spec(pHandle, cSpecJson)
@@ -1515,6 +1786,13 @@ class Bolt {
         bolt_rate_limit(nMax, nWindow)
     }
 
+    /// @brief Sets the tracked-IP cap for the global rate limiter.
+    /// At the cap, requests are DENIED (fail-closed).
+    /// @param nCap Integer between 1 and 10000000 (default 200000).
+    func setRateLimitCap(nCap) {
+        bolt_set_rate_limit_cap(nCap)
+    }
+
     /// @brief Checks if the current request exceeds the per-IP rate limit.
     /// @return True (1) if allowed, false (0) if limited.
     func checkRateLimit() {
@@ -1620,6 +1898,18 @@ class Bolt {
         bolt_stop(pHandle)
     }
 
+    /// @brief Releases the server object. Safe to call more than
+    /// once: the handle is nulled after the first release.
+    /// Call only AFTER bolt_listen returns (server stopped); the handle is
+    /// unusable afterwards. Typical apps create one server per process, so
+    /// skipping this leaks a bounded amount only.
+    func free() {
+        if (!isNull(pHandle))
+            bolt_free(pHandle)
+            pHandle = NULL
+        ok
+    }
+
 }
 
 // ========================================
@@ -1637,16 +1927,19 @@ class Bolt {
 class Env {
 
     /// @brief Initializes the Env class and loads .env from current directory.
+    /// Only allowed before bolt_listen.
     func init() {
         bolt_env_load()
     }
 
     /// @brief Loads .env file from the current directory.
+    /// Only allowed before bolt_listen.
     func loadEnv() {
         bolt_env_load()
     }
 
     /// @brief Loads environment variables from a specific file.
+    /// Only allowed before bolt_listen.
     /// @param cPath Path to the env file.
     func loadFile(cPath) {
         bolt_env_load_file(cPath)
@@ -1865,8 +2158,9 @@ class Crypto {
     /// @brief Decrypts AES-256-GCM ciphertext.
     /// @param cCiphertext Base64-encoded ciphertext.
     /// @param cKey Decryption key (must match the encryption key).
-    /// @return Decrypted plaintext string; raises an error on a wrong key,
-    ///         corrupted data, or invalid base64.
+    /// @return Base64-encoded plaintext (decode with bolt_base64_decode(cDecrypted));
+    ///         raises an error on a wrong key, corrupted data, or invalid
+    ///         base64.
     func aesDecrypt(cCiphertext, cKey) {
         return bolt_aes_decrypt(cCiphertext, cKey)
     }

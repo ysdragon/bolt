@@ -26,7 +26,7 @@ setHost("127.0.0.1")
 ```
 
 ### setTimeout(nMs)
-Set request timeout in milliseconds. Must be a positive, finite number; zero, negative, NaN, or infinite values are rejected.
+Set the request handler deadline in milliseconds. Must be a positive, finite number; zero, negative, NaN, or infinite values are rejected. Actix's request-read timeout follows this value but is capped at 60 seconds, so a large handler deadline does not let slow clients pin workers.
 
 ```ring
 setTimeout(30000)  # 30 seconds
@@ -87,7 +87,7 @@ enableTls("cert.pem", "key.pem")
 ```
 
 ### enableCompression() / disableCompression()
-Enable or disable response compression (brotli/gzip).
+Enable or disable response compression (brotli/gzip). Call before listen; calling after the server has started raises an error.
 
 ```ring
 enableCompression()
@@ -165,4 +165,11 @@ Force the `Secure` flag on session cookies even when TLS is not enabled. Useful 
 
 ```ring
 forceSecureCookies()
+```
+
+### requestIdUuid()
+Use UUIDv4 `X-Request-Id` values (globally unique across processes and restarts) instead of the default process-tagged monotonic counter. The default (12-hex process tag + counter hex) is already unique across restarts and instances and monotonic, which is all log correlation needs; UUID mode costs more per request. Call before listen; pre-listen configuration only. `$bolt.requestId()` always matches the response header.
+
+```ring
+requestIdUuid()
 ```

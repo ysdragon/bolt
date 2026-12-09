@@ -6,15 +6,21 @@ load "bolt.ring"
 hash = new Hash
 
 env = new Env()
-cJwtSecret = env.getOr("JWT_SECRET", "change-this-to-a-real-secret-32chars!!")
-if env.getVar("JWT_SECRET") = ""
-    ? "WARNING: JWT_SECRET not set, using insecure default"
+cJwtSecret = env.getVar("JWT_SECRET")
+if cJwtSecret = ""
+    # Demo-safe: random per-process secret. Tokens die on restart; never a
+    # public constant. Production MUST set JWT_SECRET (>= 32 bytes).
+    cJwtSecret = "demo-" + bolt_uuid() + "-" + bolt_uuid()
+    ? "WARNING: JWT_SECRET not set; using a RANDOM per-process demo secret."
+ok
+if len(cJwtSecret) < 32
+    raise("JWT_SECRET must be at least 32 bytes")
 ok
 
-cAdminPass = env.getOr("ADMIN_PASS", "admin123")
-cUserPass = env.getOr("USER_PASS", "user123")
-if env.getVar("ADMIN_PASS") = "" or env.getVar("USER_PASS") = ""
-    ? "WARNING: ADMIN_PASS/USER_PASS not set, using insecure defaults"
+cAdminPass = env.getVar("ADMIN_PASS")
+cUserPass = env.getVar("USER_PASS")
+if cAdminPass = "" or cUserPass = ""
+    raise("Set ADMIN_PASS and USER_PASS environment variables before running this example")
 ok
 
 cAdminHash = hash.argon2(cAdminPass)
@@ -70,6 +76,7 @@ new Bolt() {
             ])
         ok
     })
+    routeRateLimit(5, 60)
     
     # Protected route - requires valid JWT
     # curl http://localhost:3000/protected -H "Authorization: Bearer YOUR_TOKEN_HERE"
@@ -144,12 +151,17 @@ new Bolt() {
         cToken = substr(cAuth, 8)
         
         if $bolt.jwtVerify(cToken, cJwtSecret)
-            # Issue new token
+            aClaims = $bolt.jwtDecode(cToken, cJwtSecret)
+            if aClaims = NULL
+                $bolt.jsonWithStatus(401, [:error = "Invalid token"])
+                return
+            ok
+            # Re-issue the PRESENTED identity - never elevate.
             cNewToken = $bolt.jwtEncodeExp([
-                :sub = "admin",
-                :role = "admin"
+                :sub = aClaims[:sub],
+                :role = aClaims[:role]
             ], cJwtSecret, 3600)
-            
+
             $bolt.json([
                 :success = true,
                 :token = cNewToken
@@ -196,6 +208,7 @@ new Bolt() {
             $bolt.unauthorized()
         ok
     })
+    routeRateLimit(5, 60)
 
     # REMOVED: /basic-encode endpoint exposed credentials in URL/response
     # Use a secure offline tool or base64 command instead:

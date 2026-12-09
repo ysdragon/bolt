@@ -32,3 +32,15 @@ def test_roundtrip_preserves_booleans(client):
     assert '"active":true' in data["restored"]
     assert '"disabled":false' in data["restored"]
     assert '"count":1' in data["restored"]
+
+
+def test_raw_query_sentinel_not_coerced(client):
+    # The old fixed sentinel arriving as user input must stay
+    # a string (markers are now random per process).
+    for sentinel in ("__JSON_TRUE__", "__JSON_FALSE__"):
+        r = client.get("/echo-query", params={"admin": sentinel})
+        data = r.json()
+        if "Ok" in data:
+            data = data["Ok"]
+        assert data["admin"] == sentinel, f"{sentinel} was coerced: {data}"
+        assert isinstance(data["admin"], str)

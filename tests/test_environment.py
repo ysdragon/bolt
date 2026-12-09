@@ -20,14 +20,31 @@ def test_env_set(client):
     assert unwrap(r.json())["set"] == 1
 
 
-def test_env_load_file(client):
-    r = client.get("/env/load-file")
+def test_env_prestart_load_works(client):
+    # Loading BEFORE bolt_listen is allowed; the value must persist.
+    r = client.get("/env/preloaded")
     assert r.status_code == 200
     assert unwrap(r.json())["value"] == "loaded_from_file"
 
 
-def test_env_load_env(client):
+def test_env_load_file_blocked_after_start(client):
+    # Dotenv loaders mutate environ; refused once listening.
+    r = client.get("/env/load-file")
+    assert r.status_code == 200
+    data = unwrap(r.json())
+    assert data["blocked"] == 1
+    assert "after server has started" in data["error"].lower()
+
+
+def test_env_load_env_blocked_after_start(client):
     r = client.get("/env/load-env")
     assert r.status_code == 200
     data = unwrap(r.json())
-    assert data["home"] != ""
+    assert data["blocked"] == 1
+    assert "after server has started" in data["error"].lower()
+
+
+def test_env_load_blocked_after_start(client):
+    # Env.init() auto-loads .env, so construction itself must fail post-start.
+    r = client.get("/env-load-after-start")
+    assert unwrap(r.json())["ok"] == -1

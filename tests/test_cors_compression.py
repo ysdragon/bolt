@@ -46,3 +46,21 @@ def test_compression_disabled(client):
     assert r.status_code == 200
     data = unwrap(r.json())
     assert data["message"] == "no compress"
+
+
+def test_wildcard_cors_methods_restricted(client):
+    # Wildcard CORS must not preflight arbitrary verbs.
+    r = client.options("/data", headers={
+        "Origin": "https://evil.example",
+        "Access-Control-Request-Method": "PURGE",
+    })
+    assert "PURGE" not in r.headers.get("access-control-allow-methods", "")
+
+
+def test_wildcard_cors_headers_restricted(client):
+    r = client.options("/data", headers={
+        "Origin": "https://evil.example",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "X-Evil-Header",
+    })
+    assert "x-evil-header" not in r.headers.get("access-control-allow-headers", "").lower()

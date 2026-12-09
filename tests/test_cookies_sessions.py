@@ -92,3 +92,11 @@ def test_flash_is_one_read(client):
     assert r.status_code == 200
     data = unwrap(r.json())
     assert data["has_flash"] == 0 or data["message"] == ""
+
+
+def test_set_cookie_secure_defaults(client):
+    # Plain setCookie now defaults to HttpOnly + SameSite=Lax.
+    r = client.get("/set-default-cookie")
+    sc = r.headers.get("set-cookie", "")
+    assert "HttpOnly" in sc
+    assert "SameSite=Lax" in sc

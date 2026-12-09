@@ -10,6 +10,12 @@ new Bolt() {
         $bolt.json([:status = "ok"])
     })
 
+    # Raw user input must never be coerced into a boolean,
+    # even if it equals the OLD fixed sentinel strings.
+    @get("/echo-query", func {
+        $bolt.json([:admin = $bolt.query("admin")])
+    })
+
     @get("/flags", func {
         data = [
             :active   = $bolt.jsonTrue(),

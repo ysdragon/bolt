@@ -1,0 +1,35 @@
+<header class="site-header">
+  <nav class="nav-inner" aria-label="Primary">
+    <button class="icon-btn nav-menu-btn" type="button" data-sidebar-toggle aria-expanded="false" aria-controls="sidebar" aria-label="Open navigation">
+      {{ partial "icon.html" (dict "name" "menu") }}
+    </button>
+    <a class="logo" href="{{ .Site.Home.RelPermalink }}">
+      <img src="{{ "logo.svg" | relURL }}" alt="" width="32" height="32" />
+      <span>{{ .Site.Title }}</span>
+    </a>
+    <ul class="nav-links">
+      {{- range .Site.Menus.main -}}
+        {{- if .URL -}}
+          <li>
+            <a href="{{ .URL }}"{{ if hasPrefix .URL "http" }} target="_blank" rel="noreferrer"{{ end }}>
+              {{- with .Params.icon }}{{ partial "icon.html" (dict "name" .) }}{{ end -}}
+              <span>{{ .Name }}</span>
+            </a>
+          </li>
+        {{- else if .Page -}}
+          <li><a href="{{ .Page.RelPermalink }}"{{ if eq $.RelPermalink .Page.RelPermalink }} aria-current="page"{{ end }}>{{ .Name }}</a></li>
+        {{- end -}}
+      {{- end -}}
+    </ul>
+    <span class="nav-spacer"></span>
+    <button class="search-btn" type="button" data-search-open aria-haspopup="dialog">
+      {{ partial "icon.html" (dict "name" "search") }}
+      <span class="search-btn-label">Search</span>
+      <kbd class="search-kbd">Ctrl K</kbd>
+    </button>
+    <button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="Switch color theme">
+      <span class="theme-icon-sun">{{ partial "icon.html" (dict "name" "sun") }}</span>
+      <span class="theme-icon-moon">{{ partial "icon.html" (dict "name" "moon") }}</span>
+    </button>
+  </nav>
+</header>

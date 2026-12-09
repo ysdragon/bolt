@@ -17,13 +17,16 @@ s = new Sanitize
 crypto = new Crypto
 dt = new DateTime
 
-cJwtSecret = env.getOr("JWT_SECRET", "change-me-in-production")
-if env.getVar("JWT_SECRET") = ""
-    ? "WARNING: JWT_SECRET not set, using insecure default"
+cJwtSecret = env.getVar("JWT_SECRET")
+if cJwtSecret = ""
+    raise("JWT_SECRET must be set; refusing to use a public default")
 ok
-cEncryptionKey = env.getOr("ENCRYPTION_KEY", "bolt-demo-change-me-in-production!!")
-if env.getVar("ENCRYPTION_KEY") = ""
-    ? "WARNING: ENCRYPTION_KEY not set, using insecure default"
+if len(cJwtSecret) < 32
+    raise("JWT_SECRET must be at least 32 bytes")
+ok
+cEncryptionKey = env.getVar("ENCRYPTION_KEY")
+if cEncryptionKey = ""
+    raise("ENCRYPTION_KEY must be set; refusing to use a public default")
 ok
 aUsers = []
 nNextId = 1
@@ -44,10 +47,15 @@ new Bolt() {
     corsOrigin("http://localhost:8080")
     enableCompression()
     enableLogging()
-    setCookieSecret(env.getOr("COOKIE_SECRET", "cookie-secret-32-chars-min!"))
-    if env.getVar("COOKIE_SECRET") = ""
-        ? "WARNING: COOKIE_SECRET not set, using insecure default"
+    cCookieSecret = env.getVar("COOKIE_SECRET")
+    if cCookieSecret = ""
+        cCookieSecret = "demo-" + bolt_uuid() + "-" + bolt_uuid()
+        ? "WARNING: COOKIE_SECRET not set; using a RANDOM per-process demo secret."
     ok
+    if len(cCookieSecret) < 32
+        raise("COOKIE_SECRET must be at least 32 bytes")
+    ok
+    setCookieSecret(cCookieSecret)
 
     setDocsInfo("Bolt Demo API", "1.0.0", "A full-featured demo combining all Bolt capabilities")
     enableDocs()

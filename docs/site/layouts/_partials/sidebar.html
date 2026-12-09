@@ -1,0 +1,42 @@
+{{- /* Docs sidebar tree: sections ordered by weight, pages by weight.
+       Section open state honors `sidebar.open` front matter (default open);
+       the section containing the current page is always open. */ -}}
+{{- $current := . -}}
+{{- $docs := .Site.GetPage "/docs" -}}
+<aside class="sidebar" id="sidebar" aria-label="Documentation">
+  <div class="sidebar-head">
+    <span class="sidebar-title">Documentation</span>
+    <button class="icon-btn sidebar-close" type="button" data-sidebar-close aria-label="Close navigation">
+      {{ partial "icon.html" (dict "name" "x") }}
+    </button>
+  </div>
+  <nav class="sidebar-nav" aria-label="Documentation pages">
+    <ul class="side-tree">
+      {{- range $docs.Sections.ByWeight -}}
+        {{- $section := . -}}
+        {{- $isCurrentSection := eq $current.CurrentSection.RelPermalink $section.RelPermalink -}}
+        {{- $open := true -}}
+        {{- with $section.Params.sidebar -}}
+          {{- if isset . "open" }}{{ $open = .open }}{{ end -}}
+        {{- end -}}
+        {{- if $isCurrentSection }}{{ $open = true }}{{ end -}}
+        <li class="side-section">
+          <div class="side-section-head">
+            <a class="side-section-link{{ if eq $current.RelPermalink $section.RelPermalink }} active{{ end }}" href="{{ $section.RelPermalink }}"{{ if eq $current.RelPermalink $section.RelPermalink }} aria-current="page"{{ end }}>{{ $section.Title }}</a>
+            <button class="side-toggle" type="button" data-side-toggle aria-expanded="{{ $open }}" aria-label="Toggle {{ $section.Title }} section">
+              {{ partial "icon.html" (dict "name" "chevron-down") }}
+            </button>
+          </div>
+          <ul class="side-pages"{{ if not $open }} hidden{{ end }}>
+            {{- range $section.Pages.ByWeight -}}
+              <li>
+                <a class="side-link{{ if eq $current.RelPermalink .RelPermalink }} active{{ end }}" href="{{ .RelPermalink }}"{{ if eq $current.RelPermalink .RelPermalink }} aria-current="page"{{ end }}>{{ .Title }}</a>
+              </li>
+            {{- end -}}
+          </ul>
+        </li>
+      {{- end -}}
+    </ul>
+  </nav>
+</aside>
+<div class="sidebar-scrim" data-sidebar-scrim hidden></div>

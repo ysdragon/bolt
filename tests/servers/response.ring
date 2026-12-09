@@ -72,6 +72,36 @@ new Bolt() {
         $bolt.send(content)
     })
 
+    @get("/encoding/redirect-bad", func {
+        $bolt.setHeader("Content-Encoding", "gzip")
+        $bolt.redirect("/bad" + char(10) + "url")
+    })
+
+    @get("/encoding/header-bad", func {
+        $bolt.setHeader("Content-Encoding", "gzip")
+        $bolt.setHeader("Bad Name", "value")
+    })
+
+    $nHeaderOk = -1
+
+    @get("/header-bad-then-json", func {
+        $bolt.setHeader("Bad Name", "value")
+        $bolt.json([:ok = 1])
+    })
+
+    @get("/header-bad-return", func {
+        $nHeaderOk = $bolt.setHeader("Bad Name", "value")
+    })
+
+    @get("/header-good-return", func {
+        $nHeaderOk = $bolt.setHeader("X-Good", "value")
+        $bolt.json([:ok = $nHeaderOk])
+    })
+
+    @get("/header-return-read", func {
+        $bolt.json([:ok = $nHeaderOk])
+    })
+
     @post("/echo-body", func {
         $bolt.json([:received = $bolt.body()])
     })

@@ -6,13 +6,25 @@ on:
     branches: [ master ]
     paths:
     - '**.rs'
+    - '**.ring'
+    - '**.c'
+    - '**.h'
     - '**/Cargo.toml'
     - '**/Cargo.lock'
+    - 'tests/**'
+    - 'lib/**'
+    - '.github/workflows/test.yml'
   pull_request:
     paths:
     - '**.rs'
+    - '**.ring'
+    - '**.c'
+    - '**.h'
     - '**/Cargo.toml'
     - '**/Cargo.lock'
+    - 'tests/**'
+    - 'lib/**'
+    - '.github/workflows/test.yml'
 
 jobs:
   test:
@@ -32,7 +44,7 @@ jobs:
       with:
         repository: ring-lang/ring
         path: ring
-        ref: master
+        ref: v1.28
         fetch-depth: 1
 
     - name: Build and Install Ring Language
@@ -63,3 +75,164 @@ jobs:
       env:
         LD_LIBRARY_PATH: ${{ env.RING }}/lib
       run: cargo test
+
+  # The pytest integration suite must run in CI, against the
+  # freshly built engine and a pinned Ring (v1.28). It builds the
+  # engine from source instead of using the committed prebuilt in
+  # lib/linux/amd64: that prebuilt is only refreshed by a manual
+  # main.yml dispatch, so it can lag the source and miss a new
+  # native function, which fails every server at startup.
+  integration:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v6
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake build-essential
+
+    - name: Clone Ring Language (pinned)
+      uses: actions/checkout@v6
+      with:
+        repository: ring-lang/ring
+        path: ring
+        ref: v1.28
+        fetch-depth: 1
+
+    - name: Build and Install Ring
+      run: |
+        cd ring/language
+        cmake . -DCMAKE_BUILD_TYPE=Release
+        make -j2 install
+
+    - name: Locate Ring runtime and install bolt.ring shim
+      run: |
+        RING_BIN=$(find "$PWD/ring" -type f -name ring -path '*bin*' | head -1)
+        RING_LIB=$(dirname "$(find "$PWD/ring" -name 'libring.so' | head -1)")
+        if [ -z "$RING_BIN" ] || [ -z "$RING_LIB" ]; then
+          echo "Could not locate ring binary/libring.so"; exit 1
+        fi
+        echo "RING_BIN=$RING_BIN" >> $GITHUB_ENV
+        echo "RING_LIB=$RING_LIB" >> $GITHUB_ENV
+        echo "$(dirname "$RING_BIN")" >> $GITHUB_PATH
+        mkdir -p "$(dirname "$RING_BIN")/load"
+        echo "load \"$PWD/lib.ring\"" > "$(dirname "$RING_BIN")/load/bolt.ring"
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache cargo registry and build
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          src/rust_src/target
+        key: ${{ runner.os }}-cargo-${{ hashFiles('src/rust_src/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-
+
+    - name: Set RING environment variable
+      run: echo "RING=$(pwd)/ring" >> $GITHUB_ENV
+
+    - name: Build engine from source
+      working-directory: src/rust_src
+      env:
+        LD_LIBRARY_PATH: ${{ env.RING_LIB }}
+      run: cargo build --release
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Install test deps
+      run: pip install -r tests/requirements.txt
+
+    - name: Run integration suite against freshly built engine
+      working-directory: tests
+      env:
+        LD_LIBRARY_PATH: ${{ github.workspace }}/src/rust_src/target/release:${{ env.RING_LIB }}
+        RING_CMD: ${{ env.RING_BIN }}
+      run: python -m pytest -q
+
+  # Builds the engine with the test-only panic hook and runs the
+  # callback-panic suite that the plain-build job would otherwise skip.
+  callback-panic:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v6
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake build-essential
+
+    - name: Clone Ring Language (pinned)
+      uses: actions/checkout@v6
+      with:
+        repository: ring-lang/ring
+        path: ring
+        ref: v1.28
+        fetch-depth: 1
+
+    - name: Build and Install Ring
+      run: |
+        cd ring/language
+        cmake . -DCMAKE_BUILD_TYPE=Release
+        make -j2 install
+
+    - name: Set RING environment variable
+      run: echo "RING=$(pwd)/ring" >> $GITHUB_ENV
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache cargo registry and build
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          src/rust_src/target
+        key: ${{ runner.os }}-cargo-test-hooks-${{ hashFiles('src/rust_src/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-test-hooks-
+
+    - name: Build engine with test hooks
+      working-directory: src/rust_src
+      env:
+        LD_LIBRARY_PATH: ${{ env.RING }}/lib
+      run: cargo build --release --features test-hooks
+
+    - name: Install bolt.ring shim
+      run: |
+        RING_BIN=$(find "$PWD/ring" -type f -name ring -path '*bin*' | head -1)
+        if [ -z "$RING_BIN" ]; then
+          echo "Could not locate ring binary"; exit 1
+        fi
+        echo "RING_BIN=$RING_BIN" >> $GITHUB_ENV
+        echo "$(dirname "$RING_BIN")" >> $GITHUB_PATH
+        mkdir -p "$(dirname "$RING_BIN")/load"
+        echo "load \"$PWD/lib.ring\"" > "$(dirname "$RING_BIN")/load/bolt.ring"
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Install test deps
+      run: pip install -r tests/requirements.txt
+
+    - name: Run callback panic suite
+      working-directory: tests
+      env:
+        LD_LIBRARY_PATH: ${{ github.workspace }}/src/rust_src/target/release:${{ env.RING }}/lib
+        RING_CMD: ${{ env.RING_BIN }}
+        BOLT_TEST_HOOKS: "1"
+      run: python -m pytest -q test_callback_panic.py

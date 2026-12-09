@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Bolt app icon">
+  <defs>
+    <linearGradient id="bolt-grad" gradientUnits="userSpaceOnUse" x1="4" y1="4" x2="60" y2="60">
+      <stop offset="0" stop-color="#00D2FF"/>
+      <stop offset="1" stop-color="#007BFF"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#0A0F1E"/>
+  <g transform="translate(32 32) scale(0.72) translate(-32 -32)">
+    <circle cx="32" cy="32" r="29.5" fill="none" stroke="url(#bolt-grad)" stroke-width="3.2"/>
+    <g transform="translate(16 16) scale(1.3333)" fill="none" stroke="url(#bolt-grad)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>
+    </g>
+  </g>
+</svg>

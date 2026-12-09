@@ -1,11 +1,23 @@
-// Bolt Framework
-// A blazing-fast HTTP framework for Ring
-// Copyright (c) 2026, Youssef Saeed
+//! Bolt Framework - a blazing-fast HTTP framework for Ring.
+//! Copyright (c) 2026, Youssef Saeed.
 
-#![allow(unused_doc_comments)]
-#![allow(clippy::manual_range_contains)]
+#![expect(
+    unused_doc_comments,
+    reason = "Ring-facing docs are kept as plain comments for generated bindings"
+)]
+#![expect(
+    clippy::manual_range_contains,
+    reason = "explicit range checks are clearer in generated bindings"
+)]
+#![allow(
+    clippy::wildcard_imports,
+    reason = "ring_func! macros expand in modules that rely on the ring_lang_rs prelude"
+)]
 
 use ring_lang_rs::*;
+
+#[macro_use]
+mod panic_guard;
 
 mod modules;
 mod server;
@@ -20,16 +32,36 @@ pub use modules::sanitize::*;
 pub use modules::validate::*;
 pub use server::*;
 
-// Type identifiers for Ring C pointers
+/// Type identifier used to tag Ring C pointers to `HttpServer`.
 pub const HTTP_SERVER_TYPE: &[u8] = b"HttpServer\0";
 
-// Register all functions with Ring
-ring_libinit! {
+/// Registers every Bolt function with the Ring VM.
+#[unsafe(no_mangle)]
+pub extern "C" fn ringlib_init(state: ring_lang_rs::RingState) {
+    // A panic must not unwind out of this entry point into the VM's C
+    // frames; registration failures are logged instead.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        register_all(state);
+        panic_guard::register_test_hooks(state);
+    }));
+    if let Err(payload) = result {
+        panic_guard::report_panic("library initialization", &*payload);
+    }
+}
+
+/// Registers every exported function with the Ring VM.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Ring init must register every exported function in one ABI entry point"
+)]
+fn register_all(state: ring_lang_rs::RingState) {
+    ring_libinit!(@cfg state [ ] {
     // Server functions
     "bolt_new" => bolt_new,
     "bolt_listen" => bolt_listen,
     "bolt_set_host" => bolt_set_host,
     "bolt_stop" => bolt_stop,
+    "bolt_free" => bolt_free,
     "bolt_route" => bolt_route,
     "bolt_static" => bolt_static,
     "bolt_use" => bolt_use,
@@ -101,6 +133,7 @@ ring_libinit! {
 
     // Rate Limiting
     "bolt_rate_limit" => bolt_rate_limit,
+    "bolt_set_rate_limit_cap" => bolt_set_rate_limit_cap,
     "bolt_check_rate_limit" => bolt_check_rate_limit,
     "bolt_route_rate_limit" => bolt_route_rate_limit,
 
@@ -110,6 +143,8 @@ ring_libinit! {
     // Per-Route Middleware
     "bolt_route_before" => bolt_route_before,
     "bolt_route_after" => bolt_route_after,
+    "bolt_ws_route_before" => bolt_ws_route_before,
+    "bolt_ws_route_after" => bolt_ws_route_after,
 
     // Basic Auth
     "bolt_basic_auth_decode" => bolt_basic_auth_decode,
@@ -167,6 +202,7 @@ ring_libinit! {
     "bolt_set_timeout" => bolt_set_timeout,
     "bolt_set_body_limit" => bolt_set_body_limit,
     "bolt_force_secure_cookies" => bolt_force_secure_cookies,
+    "bolt_request_id_uuid" => bolt_request_id_uuid,
     "bolt_set_multipart_field_count_limit" => bolt_set_multipart_field_count_limit,
     "bolt_set_multipart_field_size_limit" => bolt_set_multipart_field_size_limit,
     "bolt_set_session_capacity" => bolt_set_session_capacity,
@@ -184,6 +220,13 @@ ring_libinit! {
     "bolt_verify_csrf" => bolt_verify_csrf,
 
     "bolt_health_status" => bolt_health_status,
+
+    // Scheduled jobs
+    "bolt_cron_every" => bolt_cron_every,
+    "bolt_cron_named" => bolt_cron_named,
+    "bolt_cron_cancel" => bolt_cron_cancel,
+    "bolt_cron_remove" => bolt_cron_remove,
+    "bolt_cron_list" => bolt_cron_list,
 
     // JSON Schema Validation
     "bolt_validate_json" => bolt_validate_json,
@@ -210,6 +253,9 @@ ring_libinit! {
     "bolt_route_describe" => bolt_route_describe,
     "bolt_route_tag" => bolt_route_tag,
     "bolt_add_constraint" => bolt_add_constraint,
+    "bolt_route_body_schema" => bolt_route_body_schema,
+    "bolt_route_params_schema" => bolt_route_params_schema,
+    "bolt_route_response_schema" => bolt_route_response_schema,
 
     // Route Constraints (Regex validation)
     "bolt_validate_param" => bolt_validate_param,
@@ -292,4 +338,5 @@ ring_libinit! {
     "bolt_escape_js_dq" => bolt_escape_js_dq,
     "bolt_escape_url" => bolt_escape_url,
 
+    });
 }

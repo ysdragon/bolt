@@ -1,12 +1,13 @@
 # Compression & Caching - Performance Optimization
-# Run: ring 25_compression_cache.ring
+# Set ADMIN_KEY to a private value first; startup exits when it is unset:
+#   ADMIN_KEY=<private value> ring 25_compression_cache.ring
 
 load "bolt.ring"
 
 env = new Env()
-cAdminKey = env.getOr("ADMIN_KEY", "change-me-admin-key")
-if env.getVar("ADMIN_KEY") = ""
-    ? "WARNING: ADMIN_KEY not set, using insecure default"
+cAdminKey = env.getVar("ADMIN_KEY")
+if cAdminKey = ""
+    raise("ADMIN_KEY must be set; refusing to use a public default")
 ok
 
 new Bolt() {
@@ -161,7 +162,7 @@ new Bolt() {
         $bolt.json([:action = "clear", :message = "All cache entries cleared"])
     })
 
-    # Toggle compression
+    # Compression is configured at startup and cannot be toggled at runtime.
     # curl http://localhost:3000/compression/off
     @get("/compression/off", func {
         # Require admin auth
@@ -171,8 +172,7 @@ new Bolt() {
             return
         ok
 
-        $bolt.disableCompression()
-        $bolt.json([:compression = false, :message = "Compression disabled"])
+        $bolt.json([:compression = true, :message = "Compression is set at startup; restart without enableCompression() to disable it"])
     })
 
     # curl http://localhost:3000/compression/on
@@ -184,8 +184,7 @@ new Bolt() {
             return
         ok
 
-        $bolt.enableCompression()
-        $bolt.json([:compression = true, :message = "Compression enabled"])
+        $bolt.json([:compression = true, :message = "Compression is enabled from startup in this example"])
     })
 
     @get("/", func {
@@ -266,10 +265,9 @@ new Bolt() {
     </div>
 
     <div class="card">
-        <h2>Toggle Compression</h2>
-        <p>Disable compression (requires admin key):</p>
+        <h2>Compression Setting</h2>
+        <p>Compression is configured at startup with enableCompression() and cannot be toggled at runtime. These endpoints report the startup setting (requires admin key):</p>
         <pre>curl http://localhost:3000/compression/off -H "X-Admin-Key: YOUR_ADMIN_KEY"</pre>
-        <p>Enable compression:</p>
         <pre>curl http://localhost:3000/compression/on -H "X-Admin-Key: YOUR_ADMIN_KEY"</pre>
     </div>
 

@@ -6,12 +6,14 @@ load "bolt.ring"
 new Bolt() {
     port = 3000
 
-    # Load cookie secret from environment variable
+    # Load cookie secret from environment variable (fail-closed demo default)
     env = new Env()
-    setCookieSecret(env.getOr("COOKIE_SECRET", "change-me-in-production-32chars!!"))
-    if env.getVar("COOKIE_SECRET") = ""
-        ? "WARNING: COOKIE_SECRET not set, using insecure default"
+    cCookieSecret = env.getVar("COOKIE_SECRET")
+    if cCookieSecret = ""
+        cCookieSecret = "demo-" + bolt_uuid() + "-" + bolt_uuid()
+        ? "WARNING: COOKIE_SECRET not set; using a RANDOM per-process demo secret."
     ok
+    setCookieSecret(cCookieSecret)
 
     # Set a signed cookie
     # curl -i -c cookies.txt http://localhost:3000/set-signed

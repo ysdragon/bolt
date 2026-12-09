@@ -49,6 +49,28 @@ def test_upload_save(client):
     assert unwrap(r.json())["saved"] == 1
 
 
+def test_upload_save_refuses_symlink_target(client, tmp_path):
+    """Regression (round-3 CODE 2): a symlink planted at the save target
+    must not redirect the upload outside the working directory."""
+    import os
+
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"original outside content")
+    link = os.path.join(os.path.dirname(__file__), "upload_test_evil.txt")
+    if os.path.lexists(link):
+        os.unlink(link)
+    os.symlink(outside, link)
+    try:
+        files = {"file": ("evil.txt", io.BytesIO(b"pwned"), "text/plain")}
+        r = client.post("/upload/save", files=files)
+        # fileSave raises a Ring error on symlink targets; the handler
+        # resumes after the call with an unset result, so saved != 1.
+        assert unwrap(r.json())["saved"] != 1
+        assert outside.read_bytes() == b"original outside content"
+    finally:
+        os.unlink(link)
+
+
 def test_form_fields(client):
     r = client.post("/form", data={"username": "alice", "email": "alice@test.com"})
     assert r.status_code == 200

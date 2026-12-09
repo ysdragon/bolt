@@ -2,6 +2,9 @@
 name = "ring-bolt"
 version = "1.0.0"
 edition = "2024"
+# Actix-web 4.20 requires 1.89; the old 1.85 claim
+# was unbuildable against the locked dependency set.
+rust-version = "1.89"
 authors = ["Youssef Saeed"]
 description = "Bolt - A blazing-fast HTTP framework for Ring programming language"
 license = "MIT"
@@ -11,40 +14,69 @@ readme = "README.md"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Test-only callbacks (a deliberately panicking Ring function) used by
+# the integration tests to prove the panic boundary end to end.
+test-hooks = []
+
+[build-dependencies]
+cc = "1.13"
+
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# panic=unwind is REQUIRED. Handler dispatch wraps ring_vm_callfunction
+# in catch_unwind, and every Ring callback runs behind the panic
+# boundary in src/panic_guard.rs, which turns a callback panic into a
+# Ring error before it can unwind through the VM's C frames. Both
+# boundaries only work with unwinding panics. Do not switch this to
+# "abort".
+panic = "unwind"
 strip = true
 overflow-checks = false
 
 [dependencies]
 actix-cors = "0.7"
-actix-files = "0.6"
-actix-multipart = "0.7"
-actix-web = { version = "4.14", features = ["rustls-0_23", "macros"] }
+actix-files = "0.7"
+actix-multipart = "0.8"
+actix-web = { version = "4.21", features = ["rustls-0_23", "macros"] }
 actix-ws = "0.4"
-aes-gcm = "0.10"
-ammonia = "4.1"
-argon2 = "0.5"
-base64 = "0.22"
-bytes = "1"
+# The zeroize features across the AES-GCM stack make dropping a cipher
+# wipe its expanded round keys. The direct aes/cipher/ctr/ghash entries
+# exist only to unify those features onto the versions aes-gcm already
+# pulls in; nothing here calls them directly.
+aes = { version = "0.9", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+cipher = { version = "0.5", features = ["zeroize"] }
+ctr = { version = "0.10", features = ["zeroize"] }
+ghash = { version = "0.6", features = ["zeroize"] }
+ammonia = "4.2"
+argon2 = "0.6"
+base64 = "0.23"
+bytes = "1.12"
 bcrypt = "0.19"
 chrono = "0.4"
-cookie = { version = "0.18", features = ["signed", "key-expansion"] }
+cookie = { version = "0.18", features = ["signed", "key-expansion", "percent-encode"] }
 dashmap = "6.2"
 dotenvy = "0.15"
 futures-util = "0.3"
 governor = "0.10"
 hex = "0.4"
-hmac = "0.12"
-html-escape = "0.2"
+hmac = "0.13"
+html-escape = "0.3"
 ipnetwork = "0.21"
-jsonschema = "0.46"
-jsonwebtoken = { version = "10.4", features = ["rust_crypto"] }
+# Default features off: they enable HTTP and file retrieval of external
+# $ref targets, which pulls reqwest into the build. Schemas here only
+# use local references, so retrieval stays disabled and an external
+# $ref fails schema compilation instead of fetching. All drafts and
+# the built-in formats are always compiled in; the idna feature keeps
+# the idn-email and idn-hostname formats validating (the idna crate is
+# already in the tree through actix-web).
+jsonschema = { version = "0.64", default-features = false, features = ["idna"] }
+jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
 mime_guess = "2.0"
-minijinja = { version = "2.21", features = ["fuel"] }
+minijinja = { version = "3.1", features = ["fuel", "serde"] }
 moka = { version = "0.12", features = ["sync"] }
 parking_lot = "0.12"
 regex = "1.13"
@@ -54,13 +86,90 @@ rustls-pemfile = "2.2"
 scrypt = { version = "0.12", features = ["password-hash", "phc", "getrandom"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
 subtle = "2.6"
-tokio = { version = "1.53", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 form_urlencoded = "1.2"
 urlencoding = "2.1"
-utoipa = { version = "5.5", features = ["actix_extras"] }
-utoipa-swagger-ui = { version = "9.0", features = ["actix-web"] }
-uuid = { version = "1.24", features = ["v4"] }
+utoipa = { version = "6.0", features = ["actix_extras"] }
+utoipa-swagger-ui = { version = "10.0", features = ["actix-web"] }
+uuid = { version = "1.29", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
+
+# Clippy lint configuration
+#
+# Makes clippy enforce the style rules that a machine can check.
+# Everything is "warn"; make CI strict with:
+#
+#     cargo clippy --all-targets --all-features -- -D warnings
+#
+# Silence a lint locally with a reason, which the config below requires:
+#
+#     #[expect(clippy::unwrap_used, reason = "the regex is a literal and always compiles")]
+#
+# Lints marked [lib] fit libraries; applications can drop them.
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"          # each unsafe op needs its own unsafe block
+missing_debug_implementations = "warn"   # every public type implements Debug
+missing_docs = "warn"                    # [lib] document every public item
+unreachable_pub = "warn"                 # pub items that aren't actually exported
+rust_2018_idioms = { level = "warn", priority = -1 } # 2018-edition idioms, e.g. Formatter<'_>
+
+[lints.clippy]
+# Groups first, at lower priority so the individual settings below win.
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Panics: return errors, and give every intentional panic a reason.
+unwrap_used = "warn"                     # use ?, or expect("why this cannot fail")
+expect_used = "allow"                    # expect with a reason is the sanctioned form
+panic_in_result_fn = "warn"              # a fn returning Result shouldn't also panic
+missing_panics_doc = "warn"              # [lib] document reachable panics under # Panics
+missing_errors_doc = "warn"              # [lib] document failures under # Errors
+missing_assert_message = "warn"          # assert! says what went wrong (quiet inside #[test])
+
+# Suppressions must explain themselves and expire when no longer needed.
+allow_attributes = "warn"                # prefer #[expect] over #[allow] (needs rust-version 1.81+)
+allow_attributes_without_reason = "warn" # every suppression says why (needs rust-version 1.81+)
+
+# Unsafe must be justified.
+undocumented_unsafe_blocks = "warn"      # // SAFETY: comment on every unsafe block
+multiple_unsafe_ops_per_block = "warn"   # one unsafe operation per block
+
+# API shape.
+fn_params_excessive_bools = "warn"       # bool parameters: use an enum or two methods
+struct_excessive_bools = "warn"          # many bool fields: use an enum or bitflags
+clone_on_ref_ptr = "warn"                # write Rc::clone(&x) so cheap clones are visible
+redundant_clone = "warn"                 # a clone whose original is never used again
+rc_buffer = "warn"                       # Rc<String> / Rc<Vec<T>>: use Rc<str> / Rc<[T]>
+
+# Evolution.
+exhaustive_enums = "warn"                # [lib] exported enums are #[non_exhaustive] (quiet in binaries)
+
+# Idioms.
+string_add = "warn"                      # build strings with format! or push_str, not +
+wildcard_imports = "warn"                # no glob imports (use super::* in tests is allowed)
+
+# Output and debugging leftovers.
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"                    # [lib] libraries log, they don't print
+print_stderr = "warn"                    # [lib] libraries log, they don't print
+
+# Casts that silently lose information.
+as_conversions = "warn"                  # prefer From / TryFrom
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+
+# Pedantic lints that are mostly noise in practice.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"               # a leaf module named after its main item is fine
+enum_glob_use = "allow"                  # use Enum::* inside a function that matches on it

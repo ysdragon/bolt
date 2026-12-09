@@ -71,3 +71,47 @@ def test_session_capacity_limit(client):
     assert r.status_code == 200
     data = unwrap(r.json())
     assert data["found"] == True
+
+
+# Post-start configuration must raise.
+POST_START_SETTERS = [
+    "enable-csrf",
+    "csrf-auto",
+    "proxy-whitelist",
+    "session-capacity",
+    "session-ttl",
+    "cache-capacity",
+    "cache-ttl",
+    "request-id-uuid",
+    "multipart-fields",
+    "multipart-size",
+]
+
+
+@pytest.mark.parametrize("setter", POST_START_SETTERS)
+def test_setter_after_start_raises(client, setter):
+    r = client.get(f"/{setter}-after-start")
+    assert r.status_code == 200
+    assert unwrap(r.json())["ok"] == 0, f"{setter} was accepted after start"
+
+
+# Values above u32::MAX must raise at the FFI boundary.
+# 2^32 used to truncate to 0 (rate limit became a 1-request burst) or
+# saturate to usize::MAX / u64::MAX (SSE cap disabled, JWT exp overflow).
+@pytest.mark.parametrize("route", [
+    "rate-limit-huge-rejected",
+    "sse-max-huge-rejected",
+    "jwt-ttl-huge-rejected",
+])
+def test_out_of_range_config_raises(client, route):
+    r = client.get(f"/{route}")
+    assert r.status_code == 200
+    assert unwrap(r.json())["ok"] == 0, f"{route}: out-of-range value was accepted"
+
+
+def test_force_secure_cookies_appends_secure(client):
+    # forceSecureCookies() adds Secure when absent.
+    r = client.get("/force-secure-cookie")
+    sc = r.headers.get("set-cookie", "")
+    assert "Secure" in sc
+    assert "HttpOnly" in sc

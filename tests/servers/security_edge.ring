@@ -11,7 +11,7 @@ new Bolt() {
         $bolt.json([:status = "ok"])
     })
 
-    enableCsrf("csrf-edge-secret")
+    enableCsrf("csrf-edge-secret-0123456789abcdef")
 
     @get("/csrf/token", func {
         $bolt.json([:csrf_token = $bolt.csrfToken()])
@@ -74,6 +74,21 @@ new Bolt() {
 
     @post("/csrf/auto-protected", func {
         $bolt.json([:success = 1])
+    })
+
+    # Custom verbs must also require CSRF tokens.
+    @route("PURGE", "/csrf/purge", func {
+        $bolt.json([:purged = 1])
+    })
+
+    # CR/LF/NUL in header values or redirect URLs must be
+    # rejected cleanly (400), never injected into the response.
+    @get("/crlf-header", func {
+        $bolt.setHeader("X-Test", $bolt.query("v"))
+    })
+
+    @get("/crlf-redirect", func {
+        $bolt.redirect($bolt.query("u"))
     })
 
     csrfAutoVerify()

@@ -1,0 +1,15 @@
+{{- /* Code block with Storm Grid chrome: language label + copy button.
+       Highlighting stays Chroma (dracula, inline styles) via the
+       transform helper; JS wires the copy button. */ -}}
+{{- $result := transform.HighlightCodeBlock . -}}
+<div class="code-block">
+  <div class="code-head">
+    <span class="code-lang">{{ .Type | default "text" }}</span>
+    <button class="code-copy" type="button" data-code-copy aria-label="Copy code">
+      {{ partial "icon.html" (dict "name" "copy" "class" "icon-copy") }}
+      {{ partial "icon.html" (dict "name" "check" "class" "icon-check") }}
+      <span class="code-copy-label">Copy</span>
+    </button>
+  </div>
+  {{ $result.Wrapped }}
+</div>

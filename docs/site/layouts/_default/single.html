@@ -1,0 +1,18 @@
+{{ define "main" }}
+<div class="docs-layout">
+  {{- partial "sidebar.html" . -}}
+  <div class="docs-main">
+    <main id="content" class="docs-content">
+      {{- partial "breadcrumbs.html" . -}}
+      {{- with .Parent }}{{ if not .IsHome }}<p class="page-eyebrow">{{ .Title }}</p>{{ end }}{{ end -}}
+      <h1>{{ .Title }}</h1>
+      {{- with .Params.summary }}<p class="page-summary">{{ . }}</p>{{ end -}}
+      <div class="content">
+        {{ .Content }}
+      </div>
+      {{- partial "prev-next.html" . -}}
+    </main>
+    {{- partial "toc.html" . -}}
+  </div>
+</div>
+{{ end }}

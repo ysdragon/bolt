@@ -33,13 +33,13 @@ A `*` segment matches the rest of the URL path (including `/`), enabling
 catch-all routes such as SPA fallbacks, proxies, or custom 404 handlers.
 
 ```ring
-# Named wildcard — capture the matched tail
+# Named wildcard - capture the matched tail
 @get("/files/*path", func {
     # /files/a/b/c.txt → path = "a/b/c.txt"
     $bolt.json([:path = $bolt.param("path")])
 })
 
-# Anonymous wildcard — match anything, no param captured
+# Anonymous wildcard - match anything, no param captured
 @get("/*", func {
     $bolt.html(renderTemplate("index.html"))
 })

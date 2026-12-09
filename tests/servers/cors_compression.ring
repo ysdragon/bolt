@@ -27,8 +27,8 @@ new Bolt() {
         $bolt.json([:cors = "disabled"])
     })
 
+    # Compression is fixed at startup; it cannot be toggled per request.
     @get("/no-compress", func {
-        $bolt.disableCompression()
         $bolt.json([:message = "no compress"])
     })
 }

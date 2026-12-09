@@ -17,6 +17,9 @@ def test_global_after_middleware(client):
 def test_named_global_middleware(client):
     r = client.get("/plain")
     assert r.status_code == 200
+    # @use("namedGlobalMiddleware") must actually execute; before the fix the
+    # name was stored but never read, so this header was absent.
+    assert r.headers.get("x-named-global") == "executed"
 
 
 def test_per_route_before(client):

@@ -1,0 +1,17 @@
+<footer class="site-footer">
+  <div class="footer-inner">
+    <a class="logo" href="{{ .Site.Home.RelPermalink }}">
+      <img src="{{ "logo.svg" | relURL }}" alt="" width="28" height="28" />
+      <span>{{ .Site.Title }}</span>
+    </a>
+    <p class="footer-tag">A fast web framework for the Ring programming language.</p>
+    <nav class="footer-links" aria-label="Footer">
+      <a href="{{ "docs/" | relURL }}">Documentation</a>
+      <a href="{{ "docs/gettingstarted/" | relURL }}">Getting Started</a>
+      <a href="{{ "docs/guides/" | relURL }}">Guides</a>
+      <a href="{{ "docs/reference/" | relURL }}">API Reference</a>
+      <a href="https://github.com/ysdragon/bolt" target="_blank" rel="noreferrer">GitHub</a>
+    </nav>
+    <p class="footer-meta">MIT licensed. Requires Ring 1.28+.</p>
+  </div>
+</footer>

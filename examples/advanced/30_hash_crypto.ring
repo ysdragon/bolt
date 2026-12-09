@@ -9,9 +9,9 @@ crypto = new Crypto
 # Load encryption key from environment (must be 32 chars)
 # NEVER use sequential/weak keys in production
 env = new Env()
-cEncryptionKey = env.getOr("ENCRYPTION_KEY", "bolt-demo-change-me-in-production!!")
-if env.getVar("ENCRYPTION_KEY") = ""
-    ? "WARNING: ENCRYPTION_KEY not set, using insecure default"
+cEncryptionKey = env.getVar("ENCRYPTION_KEY")
+if cEncryptionKey = ""
+    raise("ENCRYPTION_KEY must be set; refusing to use a public default")
 ok
 
 new Bolt() {

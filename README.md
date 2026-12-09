@@ -23,7 +23,7 @@ Bolt brings modern web development to Ring. It pairs an **Express.js-like DSL** 
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
 One line is all it takes:
 
@@ -65,11 +65,12 @@ ring app.ring
 
 ---
 
-## ✨ Features
+## Features
 
 **Routing & HTTP**
 - All HTTP methods: `@get`, `@post`, `@put`, `@patch`, `@delete`, `@head`, `@options`
-- URL parameters (`:id`), query strings, and regex constraints (`where()`)
+- URL parameters (`:id`), wildcard catch-all segments (`*name`), query strings, and regex constraints (`where()`)
+- Per-route JSON Schemas (`schema()`, `schemaParams()`, `schemaResponse()`) with runtime validation and OpenAPI generation
 - Route prefixes for clean API versioning (`prefix()` / `endPrefix()`)
 - Static file serving with automatic MIME detection
 
@@ -96,21 +97,22 @@ ring app.ring
 
 **Developer Experience**
 - Auto-generated OpenAPI docs at `/docs`
+- Built-in scheduler for interval jobs (`every()`, `cron()`)
 - Built-in brotli/gzip compression
 - Request logging with configurable levels
 - Homepage helper for instant landing pages
 
 **Utilities**
-- `Hash` — Argon2id, bcrypt, scrypt
-- `Crypto` — AES-256-GCM, HMAC-SHA256
-- `Validate` — Email, URL, IP, UUID, regex, JSON Schema
-- `Sanitize` — HTML / XSS safe output
-- `Env` — `.env` file loading
-- `DateTime` — Formatting, parsing, arithmetic
+- `Hash` - Argon2id, bcrypt, scrypt
+- `Crypto` - AES-256-GCM, HMAC-SHA256
+- `Validate` - Email, URL, IP, UUID, regex, JSON Schema
+- `Sanitize` - HTML / XSS safe output
+- `Env` - `.env` file loading
+- `DateTime` - Formatting, parsing, arithmetic
 
 ---
 
-## 📊 Benchmarks
+## Benchmarks
 
 Hello-world endpoint tested with `wrk -t16 -c1000 -d30s` on a dedicated server with AMD Ryzen 9 9950X (32 CPUs, 128 GiB RAM), Ubuntu 26.04.
 
@@ -121,7 +123,7 @@ Hello-world endpoint tested with `wrk -t16 -c1000 -d30s` on a dedicated server w
 | ASP.NET | .NET | 1,859,957 | 617.27us | 3.2x faster |
 | Gin | Go | 1,126,549 | 1.08ms | 1.9x faster |
 | Fiber | Go | 1,034,599 | 1.29ms | 1.8x faster |
-| **Bolt** | **Ring/Rust** | **584,918** | **1.62ms** | **—** |
+| **Bolt** | **Ring/Rust** | **584,918** | **1.62ms** | **-** |
 | Bun | JS | 430,449 | 2.41ms | 1.4x slower |
 | Elysia | Bun | 396,082 | 2.70ms | 1.5x slower |
 | NestJS+Fastify/Node | JS | 128,475 | 21.58ms | 4.6x slower |
@@ -132,19 +134,19 @@ Hello-world endpoint tested with `wrk -t16 -c1000 -d30s` on a dedicated server w
 
 ---
 
-## 📦 Installation
+## Installation
 
 ```bash
 ringpm install bolt from ysdragon
 ```
 
 **Requirements**
-- Ring 1.27+
+- Ring 1.28+
 - Pre-built binaries included for Windows, Linux (glibc / musl), macOS, and FreeBSD
 
 ---
 
-## 🎯 Examples
+## Examples
 
 | # | Example | What it shows |
 |---|---------|-------------|
@@ -159,14 +161,14 @@ Browse the full set in [`examples/`](examples/).
 
 ---
 
-## 📚 Documentation
+## Documentation
 
-- [Usage Guide](docs/USAGE.md) — Feature-by-feature guide with complete code examples
-- [API Reference](docs/API.md) — Every method, every class, every parameter
+- [Usage Guide](docs/USAGE.md) - Feature-by-feature guide with complete code examples
+- [API Reference](docs/API.md) - Every method, every class, every parameter
 
 ---
 
-## ⚙️ Common Configuration
+## Common Configuration
 
 ```ring
 new Bolt() {
@@ -194,12 +196,12 @@ new Bolt() {
 
 ---
 
-## 🤝 Contributing
+## Contributing
 
 Issues and pull requests are welcome!
 
 ---
 
-## 📄 License
+## License
 
-MIT License — see [LICENSE](LICENSE) for details.
+MIT License - see [LICENSE](LICENSE) for details.

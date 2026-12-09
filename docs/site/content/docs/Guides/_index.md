@@ -22,5 +22,7 @@ Learn how to build web applications with Bolt.
 {{< card link="security" title="Security" subtitle="CSRF, rate limiting, IP filtering, TLS" icon="shield-check" >}}
 {{< card link="caching" title="Caching" subtitle="In-memory cache and ETags" icon="database" >}}
 {{< card link="utility-classes" title="Utility Classes" subtitle="Hash, Crypto, Validate, Sanitize, Env, DateTime" icon="adjustments" >}}
+{{< card link="route-schemas" title="Route Schemas" subtitle="Per-route JSON Schema validation" icon="check-circle" >}}
+{{< card link="scheduler" title="Scheduler" subtitle="Interval jobs on a timer" icon="clock" >}}
 {{< card link="benchmarks" title="Benchmarks" subtitle="Performance comparison with other frameworks" icon="chart-bar" >}}
 {{< /cards >}}
