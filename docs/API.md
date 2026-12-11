@@ -1048,9 +1048,13 @@ Render template from file and send as response.
 - Autoescaping is ON for every template extension (HTML escaping of all
   `{{ value }}` output). Use MiniJinja's `|safe` filter only for trusted HTML.
 - `{% include %}` names are confined to the template's own directory:
-  absolute names, `..`, NUL bytes, and symlinks escaping the directory are
-  rejected. On platforms without `openat`, includes are disabled rather
-  than checked and then opened by name.
+  absolute names, `..`, NUL bytes, and symlink or reparse-point components
+  are rejected. On platforms without `openat` (Windows), includes are
+  read by name behind the same checks: the canonicalized file must stay
+  under the canonicalized template directory, and on Windows the opened
+  file handle's final path is verified to stay under the base before any
+  bytes are read. Keep template directories under trusted deployment
+  control: includes can load any file placed inside them.
 - `..` components and NUL bytes in `cFilepath` are rejected. Absolute paths
   are allowed by design - **never pass user input as the template path**.
 
