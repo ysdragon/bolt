@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import sys
 
 BOLT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -42,21 +43,29 @@ done
     env = os.environ.copy()
     # Derive the Ring lib dir from the RING env
     # var (same convention as build.rs) instead of hardcoding ~/ring.
-    # The harness's LD_LIBRARY_PATH comes first: in CI it points at
-    # the freshly built engine, which must win over the committed
-    # prebuilt in lib/linux/amd64. That prebuilt is only refreshed
+    # The harness's library path comes first: in CI it points at the
+    # freshly built engine, which must win over the committed prebuilt
+    # shipped in lib/<os>/<arch>. That prebuilt is only refreshed
     # manually and lags the source, so an older engine would accept
     # configs the current source rejects. The prebuilt and Ring lib
     # dirs stay as fallbacks for local runs without a fresh build.
+    # Both LD_LIBRARY_PATH and DYLD_LIBRARY_PATH are set (each loader
+    # ignores the other's), and on Windows the engine is found via the
+    # inherited PATH instead.
     ring_home = os.environ.get("RING", os.path.expanduser("~/ring"))
-    lib_dirs = []
-    if env.get("LD_LIBRARY_PATH"):
-        lib_dirs.append(env["LD_LIBRARY_PATH"])
+    platform_lib = {"win32": ("windows", "amd64"), "darwin": ("macos", "arm64")}.get(
+        sys.platform, ("linux", "amd64")
+    )
+    lib_dirs = [
+        env[var] for var in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH") if env.get(var)
+    ]
     lib_dirs += [
-        os.path.join(BOLT_ROOT, "lib", "linux", "amd64"),
+        os.path.join(BOLT_ROOT, "lib", *platform_lib),
         os.path.join(ring_home, "lib"),
     ]
-    env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs)
+    lib_path = os.pathsep.join(lib_dirs)
+    env["LD_LIBRARY_PATH"] = lib_path
+    env["DYLD_LIBRARY_PATH"] = lib_path
     script_path = tmp_path / "invalid_config.ring"
     script_path.write_text(script)
     ring_cmd = os.environ.get("RING_CMD", "ring")

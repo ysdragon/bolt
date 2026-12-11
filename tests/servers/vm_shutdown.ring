@@ -12,11 +12,16 @@ new Bolt() {
         ok
         # Stay in flight until the test creates the release file, so
         # SIGTERM is guaranteed to arrive mid-handler. The poll is
-        # bounded (200 x 50 ms) so the handler cannot hang forever.
+        # bounded so the handler cannot hang forever. The bound must
+        # be huge because syssleep() is a no-op where the libc headers
+        # do not define _POSIX_C_SOURCE >= 199309L (Ring os_e.c falls
+        # through to returning 0 there: musl and FreeBSD builds); on
+        # those platforms only the release-file check ends the loop,
+        # while elsewhere syssleep(50) paces checks to 50 ms.
         cRelease = sysget("BOLT_TEST_RELEASE")
         nTries = 0
         nReleased = 0
-        while nTries < 200 and nReleased = 0
+        while nTries < 50000000 and nReleased = 0
             if cRelease != ""
                 if fexists(cRelease)
                     nReleased = 1

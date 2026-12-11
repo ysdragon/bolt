@@ -1,10 +1,17 @@
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 
 import httpx
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="needs POSIX process-group SIGTERM semantics",
+)
 
 
 def test_listen_returns_after_vm_thread_stops(tmp_path):

@@ -254,6 +254,60 @@ fn openat_nofollow_mode(
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
+/// Outcome of stat-ing one walked component without following it.
+#[cfg(unix)]
+enum ComponentStat {
+    /// The component is a symbolic link.
+    Symlink,
+    /// The component exists and is not a link; carries its
+    /// `(st_dev, st_ino)` identity for comparison with the opened
+    /// directory handle.
+    Identity(libc::dev_t, libc::ino_t),
+    /// The component could not be stat-ed (missing, or a name the
+    /// platform rejects); the subsequent open reports the error.
+    Missing,
+}
+
+/// Stat `name` relative to an open directory descriptor without
+/// following a symlink at `name` (`fstatat` with
+/// `AT_SYMLINK_NOFOLLOW`).
+///
+/// Kernel refusal of a symlink opened with `O_NOFOLLOW|O_DIRECTORY`
+/// reports different errnos per platform (ENOTDIR on Linux, other
+/// codes on BSDs), so the walk checks the link itself here instead
+/// of classifying the open error, and compares the opened handle
+/// identity so a component swapped between this check and the
+/// open is still refused.
+#[cfg(unix)]
+fn component_stat(dir_fd: std::os::unix::io::RawFd, name: &std::ffi::OsStr) -> ComponentStat {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_name) = std::ffi::CString::new(name.as_bytes()) else {
+        return ComponentStat::Missing;
+    };
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `stat` is plain-old-data and zero-initialized;
+    // `c_name` is a valid NUL-terminated path for the duration of
+    // the call, and `dir_fd` is an open directory descriptor owned
+    // by the caller.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            c_name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return ComponentStat::Missing;
+    }
+    if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
+        ComponentStat::Symlink
+    } else {
+        ComponentStat::Identity(stat.st_dev, stat.st_ino)
+    }
+}
+
 /// Write `data` inside the working directory without following any
 /// symlink in the path.
 ///
@@ -318,6 +372,10 @@ fn write_upload_confined(
             Some(dir) => dir.as_raw_fd(),
             None => base.as_raw_fd(),
         };
+        let checked = component_stat(parent_fd, component);
+        if matches!(checked, ComponentStat::Symlink) {
+            return Err(UploadWriteError::Symlink);
+        }
         #[cfg(target_os = "linux")]
         let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY;
         #[cfg(not(target_os = "linux"))]
@@ -333,6 +391,18 @@ fn write_upload_confined(
                 UploadWriteError::Io
             }
         })?;
+        if let ComponentStat::Identity(dev, ino) = checked {
+            // The component may have been swapped between the stat
+            // above and this open; the opened handle must be the
+            // directory that was checked, by identity.
+            let mut opened: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `opened` is plain-old-data and zero-initialized;
+            // `dir` owns the descriptor for the duration of the call.
+            let rc = unsafe { libc::fstat(dir.as_raw_fd(), &mut opened) };
+            if rc != 0 || opened.st_dev != dev || opened.st_ino != ino {
+                return Err(UploadWriteError::Symlink);
+            }
+        }
         current = Some(dir);
     }
     let parent_fd = match &current {

@@ -29,6 +29,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -60,7 +64,7 @@ jobs:
       run: echo "RING=$(pwd)/ring" >> $GITHUB_ENV
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
     - name: Cache cargo registry and build
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -125,7 +129,7 @@ jobs:
         echo "load \"$PWD/lib.ring\"" > "$(dirname "$RING_BIN")/load/bolt.ring"
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
     - name: Cache cargo registry and build
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -194,7 +198,7 @@ jobs:
       run: echo "RING=$(pwd)/ring" >> $GITHUB_ENV
 
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
     - name: Cache cargo registry and build
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -239,3 +243,444 @@ jobs:
         RING_CMD: ${{ env.RING_BIN }}
         BOLT_TEST_HOOKS: "1"
       run: python -m pytest -q test_callback_panic.py
+
+  # Native compile + unit tests on Windows and macOS. The Ubuntu jobs
+  # above never compile cfg(windows) or BSD-Unix code, which is how the
+  # minijinja 3 loader breakage reached Windows unnoticed. Single
+  # native arch per OS here; the full release matrix stays manual in
+  # main.yml.
+  test-windows:
+    name: test (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Clone Ring Language (pinned)
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ring-lang/ring
+        path: ring
+        ref: v1.28
+        fetch-depth: 1
+
+    - name: Build Ring Language (x64)
+      shell: cmd
+      run: |
+        cd ring\language
+        cmake . -A x64
+        cmake --build . --config Release
+        cmake --install . --config Release
+
+    - name: Locate Ring runtime
+      shell: pwsh
+      run: |
+        $roots = @("$env:GITHUB_WORKSPACE\ring", "$env:ProgramFiles\ring", "C:\ring") | Where-Object { Test-Path $_ }
+        $ringExe = $roots |
+          ForEach-Object { Get-ChildItem -Path $_ -Recurse -Filter ring.exe -File -ErrorAction SilentlyContinue } |
+          Where-Object { $_.DirectoryName -like '*bin*' } |
+          Select-Object -First 1
+        if (-not $ringExe) { throw "ring.exe not found under: $($roots -join ', ')" }
+        $ringLibDirs = Get-ChildItem -Path $roots -Recurse -File -ErrorAction SilentlyContinue |
+          Where-Object { $_.Name -in @('libring.dll', 'ring.dll') } |
+          Select-Object -ExpandProperty DirectoryName -Unique
+        foreach ($dir in @($ringExe.DirectoryName) + $ringLibDirs) {
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        }
+        "RING=$env:GITHUB_WORKSPACE\ring" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "RING_BIN=$($ringExe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: "src/rust_src -> target"
+
+    - name: Run tests
+      working-directory: src/rust_src
+      run: cargo test
+
+  test-macos:
+    name: test (macos)
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Clone Ring Language (pinned)
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ring-lang/ring
+        path: ring
+        ref: v1.28
+        fetch-depth: 1
+
+    - name: Build and Install Ring
+      run: |
+        cd ring/language
+        cmake . -DCMAKE_BUILD_TYPE=Release
+        make -j2 install
+
+    - name: Locate Ring runtime
+      run: |
+        RING_BIN=$(find "$PWD/ring" -type f -name ring -path '*bin*' | head -1)
+        RING_LIB=$(dirname "$(find "$PWD/ring" -name 'libring.dylib' | head -1)")
+        if [ -z "$RING_BIN" ] || [ -z "$RING_LIB" ]; then
+          echo "Could not locate ring binary/libring.dylib"; exit 1
+        fi
+        echo "RING=$PWD/ring" >> $GITHUB_ENV
+        echo "RING_BIN=$RING_BIN" >> $GITHUB_ENV
+        echo "RING_LIB=$RING_LIB" >> $GITHUB_ENV
+        echo "$(dirname "$RING_BIN")" >> $GITHUB_PATH
+        echo "$RING_LIB" >> $GITHUB_PATH
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+    - name: Cache cargo registry and build
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          src/rust_src/target
+        key: ${{ runner.os }}-cargo-${{ hashFiles('src/rust_src/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-
+
+    - name: Run tests
+      working-directory: src/rust_src
+      env:
+        DYLD_LIBRARY_PATH: ${{ env.RING_LIB }}:${{ github.workspace }}/src/rust_src/target/debug/deps
+      run: cargo test
+
+  # Full pytest integration on Windows and macOS against the freshly
+  # built engine, mirroring the Ubuntu integration job. The two
+  # POSIX-signal modules skip themselves on Windows (see
+  # tests/conftest.py).
+  integration-windows:
+    name: integration (windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Clone Ring Language (pinned)
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ring-lang/ring
+        path: ring
+        ref: v1.28
+        fetch-depth: 1
+
+    - name: Build Ring Language (x64)
+      shell: cmd
+      run: |
+        cd ring\language
+        cmake . -A x64
+        cmake --build . --config Release
+        cmake --install . --config Release
+
+    - name: Locate Ring runtime
+      shell: pwsh
+      run: |
+        $roots = @("$env:GITHUB_WORKSPACE\ring", "$env:ProgramFiles\ring", "C:\ring") | Where-Object { Test-Path $_ }
+        $ringExe = $roots |
+          ForEach-Object { Get-ChildItem -Path $_ -Recurse -Filter ring.exe -File -ErrorAction SilentlyContinue } |
+          Where-Object { $_.DirectoryName -like '*bin*' } |
+          Select-Object -First 1
+        if (-not $ringExe) { throw "ring.exe not found under: $($roots -join ', ')" }
+        $ringLibDirs = Get-ChildItem -Path $roots -Recurse -File -ErrorAction SilentlyContinue |
+          Where-Object { $_.Name -in @('libring.dll', 'ring.dll') } |
+          Select-Object -ExpandProperty DirectoryName -Unique
+        foreach ($dir in @($ringExe.DirectoryName) + $ringLibDirs) {
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        }
+        "RING=$env:GITHUB_WORKSPACE\ring" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "RING_BIN=$($ringExe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+    - name: Install bolt.ring shim
+      shell: pwsh
+      run: |
+        $loadDir = Join-Path (Split-Path $env:RING_BIN) 'load'
+        New-Item -ItemType Directory -Force -Path $loadDir | Out-Null
+        $base = $env:GITHUB_WORKSPACE -replace '\\', '/'
+        Set-Content -Path (Join-Path $loadDir 'bolt.ring') -Value ('load "' + $base + '/lib.ring"') -Encoding utf8
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: "src/rust_src -> target"
+
+    - name: Build engine from source
+      working-directory: src/rust_src
+      run: cargo build --release
+
+    - name: Put freshly built engine on PATH
+      shell: pwsh
+      run: |
+        "$env:GITHUB_WORKSPACE\src\rust_src\target\release" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.12'
+
+    - name: Install test deps
+      run: pip install -r tests/requirements.txt
+
+    - name: Run integration suite against freshly built engine
+      working-directory: tests
+      env:
+        RING_CMD: ${{ env.RING_BIN }}
+        PYTHONUTF8: '1'
+      run: python -m pytest -q
+
+  integration-macos:
+    name: integration (macos)
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Clone Ring Language (pinned)
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ring-lang/ring
+        path: ring
+        ref: v1.28
+        fetch-depth: 1
+
+    - name: Build and Install Ring
+      run: |
+        cd ring/language
+        cmake . -DCMAKE_BUILD_TYPE=Release
+        make -j2 install
+
+    - name: Locate Ring runtime and install bolt.ring shim
+      run: |
+        RING_BIN=$(find "$PWD/ring" -type f -name ring -path '*bin*' | head -1)
+        RING_LIB=$(dirname "$(find "$PWD/ring" -name 'libring.dylib' | head -1)")
+        if [ -z "$RING_BIN" ] || [ -z "$RING_LIB" ]; then
+          echo "Could not locate ring binary/libring.dylib"; exit 1
+        fi
+        echo "RING=$PWD/ring" >> $GITHUB_ENV
+        echo "RING_BIN=$RING_BIN" >> $GITHUB_ENV
+        echo "RING_LIB=$RING_LIB" >> $GITHUB_ENV
+        echo "$(dirname "$RING_BIN")" >> $GITHUB_PATH
+        mkdir -p "$(dirname "$RING_BIN")/load"
+        echo "load \"$PWD/lib.ring\"" > "$(dirname "$RING_BIN")/load/bolt.ring"
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+    - name: Cache cargo registry and build
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          src/rust_src/target
+        key: ${{ runner.os }}-cargo-${{ hashFiles('src/rust_src/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-
+
+    - name: Build engine from source
+      working-directory: src/rust_src
+      env:
+        DYLD_LIBRARY_PATH: ${{ env.RING_LIB }}
+      run: cargo build --release
+
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.12'
+
+    - name: Install test deps
+      run: pip install -r tests/requirements.txt
+
+    - name: Run integration suite against freshly built engine
+      working-directory: tests
+      env:
+        DYLD_LIBRARY_PATH: ${{ github.workspace }}/src/rust_src/target/release:${{ env.RING_LIB }}
+        RING_CMD: ${{ env.RING_BIN }}
+      run: python -m pytest -q
+
+  # Alpine (musl) and FreeBSD complete the platform matrix. Alpine runs
+  # in a container on the Ubuntu runner (amd64 only here; the arm64
+  # release build stays in main.yml) and uses apk rust, whose
+  # x86_64-alpine-linux-musl triple supports cdylib (rustup's stock
+  # musl target does not). FreeBSD has no hosted runner, so
+  # one VM job runs cargo test and then the pytest suite in a single
+  # boot instead of paying the VM startup twice.
+  test-alpine:
+    name: test (alpine)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Clone Ring Language (pinned)
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ring-lang/ring
+        path: ring
+        ref: v1.28
+        fetch-depth: 1
+
+    - name: Cache Rust dependencies
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          cargo-cache
+          src/rust_src/target
+        key: alpine-amd64-cargo-${{ hashFiles('src/rust_src/Cargo.lock') }}
+        restore-keys: |
+          alpine-amd64-cargo-
+
+    - name: Build Ring and run cargo test in Alpine container
+      run: |
+        mkdir -p cargo-cache
+        for attempt in 1 2 3; do docker pull alpine:3.25 && break; echo "docker pull failed (attempt $attempt), retrying"; sleep 5; done
+        docker run --rm \
+          -v ${{ github.workspace }}:/workspace \
+          -v ${{ github.workspace }}/cargo-cache:/root/.cargo \
+          -w /workspace \
+          alpine:3.25 sh -c '
+            set -e
+            apk add --no-cache cmake make gcc g++ musl-dev fontconfig-dev curl python3 rust cargo clang clang-dev ninja git gn linux-headers
+            cd ring/language
+            cmake . -DCMAKE_BUILD_TYPE=Release -GNinja
+            ninja install
+            cd ../..
+            export RING=/workspace/ring
+            RING_LIB=$(dirname "$(find "$PWD/ring" /usr/local -name libring.so 2>/dev/null | head -1)")
+            if [ -z "$RING_LIB" ] || [ "$RING_LIB" = "." ]; then echo "libring.so not found"; exit 1; fi
+            export LD_LIBRARY_PATH="$RING_LIB"
+            # apk rust targets x86_64-alpine-linux-musl, which supports
+            # cdylib; the rustup x86_64-unknown-linux-musl target cannot produce one.
+            cd src/rust_src
+            cargo test
+            chmod -R a+r /root/.cargo /workspace/src/rust_src/target
+          '
+
+  integration-alpine:
+    name: integration (alpine)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Clone Ring Language (pinned)
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ring-lang/ring
+        path: ring
+        ref: v1.28
+        fetch-depth: 1
+
+    - name: Cache Rust dependencies
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          cargo-cache
+          src/rust_src/target
+        key: alpine-amd64-cargo-${{ hashFiles('src/rust_src/Cargo.lock') }}
+        restore-keys: |
+          alpine-amd64-cargo-
+
+    - name: Build engine and run integration suite in Alpine container
+      run: |
+        mkdir -p cargo-cache
+        for attempt in 1 2 3; do docker pull alpine:3.25 && break; echo "docker pull failed (attempt $attempt), retrying"; sleep 5; done
+        docker run --rm \
+          -v ${{ github.workspace }}:/workspace \
+          -v ${{ github.workspace }}/cargo-cache:/root/.cargo \
+          -w /workspace \
+          alpine:3.25 sh -c '
+            set -e
+            apk add --no-cache cmake make gcc g++ musl-dev fontconfig-dev curl python3 py3-pip rust cargo clang clang-dev ninja git gn linux-headers
+            cd ring/language
+            cmake . -DCMAKE_BUILD_TYPE=Release -GNinja
+            ninja install
+            cd ../..
+            export RING=/workspace/ring
+            RING_BIN=$(find "$PWD/ring" /usr/local -type f -name ring -path "*bin*" 2>/dev/null | head -1)
+            RING_LIB=$(dirname "$(find "$PWD/ring" /usr/local -name libring.so 2>/dev/null | head -1)")
+            if [ -z "$RING_BIN" ] || [ -z "$RING_LIB" ] || [ "$RING_LIB" = "." ]; then echo "ring runtime not found"; exit 1; fi
+            export LD_LIBRARY_PATH="$RING_LIB"
+            mkdir -p "$(dirname "$RING_BIN")/load"
+            echo "load \"$PWD/lib.ring\"" > "$(dirname "$RING_BIN")/load/bolt.ring"
+            # apk rust targets x86_64-alpine-linux-musl, which supports
+            # cdylib; the rustup x86_64-unknown-linux-musl target cannot produce one.
+            cd src/rust_src
+            cargo build --release
+            cd ../..
+            python3 -m pip install --break-system-packages -r tests/requirements.txt
+            cd tests
+            LD_LIBRARY_PATH="$PWD/../src/rust_src/target/release:$RING_LIB" RING_CMD="$RING_BIN" python3 -m pytest -q
+            chmod -R a+r /root/.cargo /workspace/src/rust_src/target
+          '
+
+  freebsd:
+    name: test+integration (freebsd)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Build Ring, run cargo test and integration suite in FreeBSD VM
+      uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+      with:
+        release: "15.1"
+        arch: amd64
+        usesh: true
+        sync: rsync
+        mem: 4096
+        prepare: |
+          pkg install -y cmake git ninja pkgconf curl fontconfig python3
+
+        run: |
+          set -e
+          git clone --branch v1.28 --depth 1 https://github.com/ring-lang/ring.git ring
+          export RING=$(pwd)/ring
+          cd ring/language
+          cmake . -DCMAKE_BUILD_TYPE=Release -GNinja
+          ninja install
+          cd ../..
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          . "$HOME/.cargo/env"
+          RING_LIB=$(dirname "$(find "$PWD/ring" /usr/local -name 'libring.so' 2>/dev/null | head -1)")
+          if [ -z "$RING_LIB" ] || [ "$RING_LIB" = "." ]; then echo "libring.so not found"; exit 1; fi
+          export LD_LIBRARY_PATH="$RING_LIB"
+          cd src/rust_src
+          cargo test
+          cargo build --release
+          cd ../..
+          RING_BIN=$(find "$PWD/ring" /usr/local -type f -name ring -path '*bin*' 2>/dev/null | head -1)
+          if [ -z "$RING_BIN" ]; then echo "ring binary not found"; exit 1; fi
+          mkdir -p "$(dirname "$RING_BIN")/load"
+          echo "load \"$PWD/lib.ring\"" > "$(dirname "$RING_BIN")/load/bolt.ring"
+          python3 -m venv /tmp/bolt-venv
+          /tmp/bolt-venv/bin/python -m pip install -r tests/requirements.txt
+          cd tests
+          LD_LIBRARY_PATH="$PWD/../src/rust_src/target/release:$RING_LIB" RING_CMD="$RING_BIN" /tmp/bolt-venv/bin/python -m pytest -q
