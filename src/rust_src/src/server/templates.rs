@@ -70,7 +70,6 @@ bolt_func!(bolt_render_template, |p| {
 /// Returns `None` when the name is empty, contains a NUL byte, is
 /// absolute, or contains a parent-directory component. Only real `..`
 /// components are rejected, so a name like "my..partial.html" is fine.
-#[cfg(unix)]
 fn include_components(name: &str) -> Option<Vec<std::ffi::OsString>> {
     if name.contains('\0') {
         return None;
@@ -215,8 +214,146 @@ fn read_confined_include(base: &std::fs::File, name: &str) -> Option<String> {
     None
 }
 
+/// Whether filesystem metadata describes a Windows reparse point
+/// (symlink, junction, or mount point).
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` (Win32): the entry redirects to
+    /// another path and must not be followed for includes.
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Whether the final path of an opened Windows file stays under
+/// `canonical_base`.
+///
+/// Works on the handle, not the name that opened it: the final path
+/// resolves every link the open followed, so a component swapped for
+/// a junction to outside between the caller's by-name checks and the
+/// open is refused here instead of read.
+#[cfg(windows)]
+fn opened_file_stays_under(file: &std::fs::File, canonical_base: &std::path::Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+
+    let mut buffer = vec![0u16; 260];
+    let written = loop {
+        let Ok(capacity) = u32::try_from(buffer.len()) else {
+            return false;
+        };
+        // SAFETY: `file` owns the handle for the duration of the call,
+        // and `buffer` is a valid writable `u16` slice whose length
+        // (`capacity`) matches the slice passed to the API.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                capacity,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        };
+        if len == 0 {
+            return false;
+        }
+        let Ok(len) = usize::try_from(len) else {
+            return false;
+        };
+        if len < buffer.len() {
+            break len;
+        }
+        // The buffer was too small and `len` is the required size
+        // including the terminating NUL; grow and retry.
+        buffer.resize(len, 0);
+    };
+    let final_path = std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..written]));
+    final_path.starts_with(canonical_base)
+}
+
+/// Read an include by name from inside `base_dir`, for platforms
+/// without `openat`.
+///
+/// Windows has no handle-relative path walk, so includes there used
+/// to be disabled outright — every `{% extends %}` then failed and
+/// file-based pages rendered blank. This keeps the Unix loader's
+/// contract by name instead: each component is refused when it is a
+/// symlink or reparse point, the canonicalized file must stay under
+/// the canonicalized base, and the opened file itself is checked, so
+/// the bytes read come from a file verified to be inside the base.
+/// Returns `None` for an invalid name, a missing file, a link
+/// anywhere in the path, or a final component that is not a file.
+#[cfg(any(not(unix), test))]
+fn read_confined_include_by_name(base_dir: &std::path::Path, name: &str) -> Option<String> {
+    use std::io::Read;
+    use std::path::Path;
+
+    let components = include_components(name)?;
+    let base_path = if base_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base_dir
+    };
+
+    let mut candidate = base_path.to_path_buf();
+    for component in &components {
+        candidate.push(component);
+        let metadata = candidate.symlink_metadata().ok()?;
+        if metadata.file_type().is_symlink() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            if is_reparse_point(&metadata) {
+                return None;
+            }
+        }
+    }
+
+    let canonical_base = base_path.canonicalize().ok()?;
+    if !candidate.canonicalize().ok()?.starts_with(&canonical_base) {
+        return None;
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        /// `FILE_FLAG_OPEN_REPARSE_POINT` (Win32): open the link itself
+        /// instead of following it, so the opened-file check below can
+        /// refuse a reparse point swapped in at the final component
+        /// after the walk above.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(&candidate).ok()?;
+
+    #[cfg(windows)]
+    {
+        if is_reparse_point(&file.metadata().ok()?)
+            || !opened_file_stays_under(&file, &canonical_base)
+        {
+            return None;
+        }
+    }
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+
+    let mut content = String::new();
+    file.read_to_string(&mut content).ok()?;
+    Some(content)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::read_confined_include_by_name;
     #[cfg(unix)]
     use super::{open_include_base, read_confined_include};
     #[cfg(unix)]
@@ -442,6 +579,83 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn test_read_confined_include_by_name() {
+        let dir = std::env::temp_dir().join(format!("bolt-template-byname-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("partial.html"), "x").unwrap();
+        std::fs::write(dir.join("my..partial.html"), "y").unwrap();
+        std::fs::write(dir.join("sub").join("partial.html"), "nested").unwrap();
+
+        // Plain and nested includes resolve inside the base, and
+        // ".." as a substring is not traversal.
+        assert_eq!(
+            read_confined_include_by_name(&dir, "partial.html").as_deref(),
+            Some("x"),
+            "plain include must resolve"
+        );
+        assert_eq!(
+            read_confined_include_by_name(&dir, "my..partial.html").as_deref(),
+            Some("y"),
+            "'..' substring must not be treated as traversal"
+        );
+        assert_eq!(
+            read_confined_include_by_name(&dir, "sub/partial.html").as_deref(),
+            Some("nested"),
+            "nested include must resolve"
+        );
+        // Traversal, absolute, and NUL names are refused; a missing
+        // file is a plain not-found.
+        for name in [
+            "../secret",
+            "sub/../../secret",
+            "/etc/passwd",
+            "a\u{0}b",
+            "missing.html",
+        ] {
+            assert!(
+                read_confined_include_by_name(&dir, name).is_none(),
+                "include {name:?} must be refused"
+            );
+        }
+        // An empty base (bare template filename) means the current
+        // directory: a missing file there is still just not-found.
+        assert!(
+            read_confined_include_by_name(
+                std::path::Path::new(""),
+                "bolt-definitely-missing-include.html"
+            )
+            .is_none(),
+            "missing file under empty base must be not-found"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_confined_include_by_name_symlink_refused() {
+        let dir =
+            std::env::temp_dir().join(format!("bolt-template-byname-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("real.html"), "real").unwrap();
+        std::os::unix::fs::symlink(dir.join("real.html"), dir.join("link.html")).unwrap();
+
+        // The by-name reader refuses symlinks like the Unix walk:
+        // links are never followed for includes.
+        assert!(
+            read_confined_include_by_name(&dir, "link.html").is_none(),
+            "symlinked include must be refused"
+        );
+        assert_eq!(
+            read_confined_include_by_name(&dir, "real.html").as_deref(),
+            Some("real"),
+            "real file must still resolve"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// bolt_render_file(server, filepath, data) → render template file with MiniJinja
@@ -571,9 +785,9 @@ bolt_func!(bolt_render_file, |p| {
     // Confine includes to the template's own directory. When the
     // base directory cannot be opened, includes are disabled instead
     // of allowed. On Unix each include is opened by walking from the
-    // base directory descriptor without following symlinks; platforms
-    // without openat disable includes rather than checking a path and
-    // then opening it by name.
+    // base directory descriptor without following symlinks; other
+    // platforms read by name behind the same confinement checks (see
+    // read_confined_include_by_name), so inheritance works there too.
     #[cfg(unix)]
     {
         let include_base = open_include_base(&dir);
@@ -583,15 +797,12 @@ bolt_func!(bolt_render_file, |p| {
                 .and_then(|base| read_confined_include(base, name)))
         });
     }
-    // Without openat there is no race-free way to confine a path walk
-    // here. Fail closed: templates still render, but includes are
-    // disabled rather than checked and then opened by name.
+    // No openat on this platform (Windows): confine by name with
+    // symlink/reparse refusal, canonical containment, and an
+    // opened-handle final-path check, mirroring the Unix walk.
     #[cfg(not(unix))]
     {
-        let _ = &dir;
-        // minijinja 3 made the loader source type generic, so the
-        // empty loader needs the String type the Unix branch returns.
-        env.set_loader(|_name| Ok(None::<String>));
+        env.set_loader(move |name| Ok(read_confined_include_by_name(&dir, name)));
     }
 
     if let Err(e) = env.add_template(template_name, &template_str) {
