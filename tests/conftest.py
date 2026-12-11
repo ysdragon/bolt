@@ -111,6 +111,39 @@ def ring_cmd():
     return os.environ.get("RING_CMD", "ring")
 
 
+def _spawn_kwargs():
+    # POSIX: a new session per server so teardown can signal the
+    # whole group. Windows has no setsid/preexec_fn; a new process
+    # group plus terminate()/kill() is the equivalent path below.
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"preexec_fn": os.setsid}
+
+
+def _signal_server(proc, force=False):
+    # The signal constant is selected inside the platform branch:
+    # SIGKILL does not exist on Windows, so evaluating it at a call
+    # site would raise AttributeError before this helper runs.
+    if os.name == "nt":
+        if force:
+            proc.kill()
+        else:
+            proc.terminate()
+        return
+    os.killpg(
+        os.getpgid(proc.pid), signal.SIGKILL if force else signal.SIGTERM
+    )
+
+
+def _stop_server(proc):
+    _signal_server(proc)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        _signal_server(proc, force=True)
+        proc.wait()
+
+
 @pytest.fixture
 def bolt_server(ring_cmd, request):
     module_name = request.module.__name__
@@ -125,6 +158,9 @@ def bolt_server(ring_cmd, request):
     env = os.environ.copy()
     env["BOLT_TEST_PORT"] = str(port)
     env["BOLT_TEST_DIR"] = TEST_DIR
+    # Environment tests read HOME; Windows has no HOME by default.
+    if os.name == "nt" and not env.get("HOME"):
+        env["HOME"] = env.get("USERPROFILE", TEST_DIR)
 
     proc = subprocess.Popen(
         [ring_cmd, server_file],
@@ -132,7 +168,7 @@ def bolt_server(ring_cmd, request):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
-        preexec_fn=os.setsid,
+        **_spawn_kwargs(),
     )
 
     base_url = f"http://127.0.0.1:{port}"
@@ -169,7 +205,7 @@ def bolt_server(ring_cmd, request):
         time.sleep(0.25)
 
     if not started:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        _signal_server(proc, force=True)
         pytest.fail(f"Server at {base_url} never became ready")
 
     if proc.poll() is not None:
@@ -181,12 +217,7 @@ def bolt_server(ring_cmd, request):
 
     yield base_url
 
-    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        proc.wait()
+    _stop_server(proc)
 
 
 @pytest.fixture

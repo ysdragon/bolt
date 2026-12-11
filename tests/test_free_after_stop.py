@@ -2,7 +2,15 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import time
+
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="needs POSIX process-group SIGTERM semantics",
+)
 
 
 def test_free_after_stop_releases_server(tmp_path):
