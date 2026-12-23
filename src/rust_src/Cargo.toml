@@ -41,7 +41,7 @@ actix-cors = "0.7"
 actix-files = "0.7"
 actix-multipart = "0.8"
 actix-web = { version = "4.21", features = ["rustls-0_23", "macros"] }
-actix-ws = "0.4"
+actix-ws = "0.5"
 # The zeroize features across the AES-GCM stack make dropping a cipher
 # wipe its expanded round keys. The direct aes/cipher/ctr/ghash entries
 # exist only to unify those features onto the versions aes-gcm already
